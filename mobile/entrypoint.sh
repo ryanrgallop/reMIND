@@ -8,7 +8,7 @@ Usage: omi-build-android [options]
 Options:
   --api-url <url>        Optional default backend URL (e.g. https://omi.example.com).
                          Omit to build a universal APK where users enter their server URL in-app.
-  --app-name <name>      Launcher app name (default: Self-Host Omi for dev flavor)
+  --app-name <name>      Launcher app name (default: reMIND for dev flavor)
   --mode <mode>          release | profile | debug (default: release)
   --flavor <flavor>      dev | prod (default: dev)
   --arch <arch>          arm64 | arm32 | x86_64 | all (default: arm64)

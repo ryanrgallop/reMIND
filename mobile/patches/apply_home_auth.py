@@ -37,3 +37,37 @@ receipt_text = receipt_text.replace(
 assert receipt_text.count("FirebaseAuth.instance.currentUser?.uid") == 2
 receipt_text = receipt_text.replace("FirebaseAuth.instance.currentUser?.uid", "AuthService.instance.currentUid")
 edit_receipt.write_text(receipt_text, encoding="utf-8")
+
+home_page = home_dir / "page.dart"
+home_text = home_page.read_text(encoding="utf-8")
+assert "import 'package:omi/ui/selfhost/remind_brand.dart';" not in home_text
+home_text = home_text.replace(
+    "import 'package:omi/backend/preferences.dart';",
+    "import 'package:omi/backend/preferences.dart';\nimport 'package:omi/env/env.dart';\nimport 'package:omi/ui/selfhost/remind_brand.dart';",
+    1,
+)
+old_stack = """                  child: Stack(
+                    children: [
+                      Column(
+                        children: [
+                          HomeTabSwitcher(
+                            trailing: onHome ? null : _buildTasksActions(context),"""
+new_stack = """                  child: Stack(
+                    children: [
+                      if (Env.selfhosted)
+                        const Positioned(
+                          top: 0,
+                          left: 0,
+                          right: 0,
+                          height: 148,
+                          child: RemindTopSheen(),
+                        ),
+                      Column(
+                        children: [
+                          HomeTabSwitcher(
+                            trailing: onHome
+                                ? (Env.selfhosted ? const RemindServerStatusPill() : null)
+                                : _buildTasksActions(context),"""
+assert old_stack in home_text
+home_text = home_text.replace(old_stack, new_stack, 1)
+home_page.write_text(home_text, encoding="utf-8")

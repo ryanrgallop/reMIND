@@ -82,6 +82,8 @@ RUN for patch in /tmp/mobile-patches/*.patch; do \
     python3 /tmp/mobile-patches/apply_home_auth.py && \
     rm -rf /tmp/mobile-patches
 
+COPY mobile/assets/fonts/ /src/omi/app/assets/fonts/
+
 WORKDIR /src/omi/app
 RUN flutter pub get
 

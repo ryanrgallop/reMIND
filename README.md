@@ -132,7 +132,7 @@ This outputs `dist/omi-selfhost-dev-release.apk` (`arm64` release build by defau
   ```
   Use `adb install -r` to upgrade an existing install signed with the same keystore. For local emulator or USB debugging against `http://127.0.0.1:8000`, run `adb reverse tcp:8000 tcp:8000` and enter `http://127.0.0.1:8000` in the app (or pass `--api-url http://127.0.0.1:8000`).
 - **Via direct file transfer:** Copy `dist/omi-selfhost-dev-release.apk` to your phone, open it in the Android Files app, allow **Install unknown apps** when prompted, and confirm install.
-- Launch **Self-Host Omi**, verify or enter your server URL, register or sign in with email and password against `/v1/auth/*`, and complete onboarding.
+- Launch **reMIND**, verify or enter your server URL, register or sign in with email and password against `/v1/auth/*`, and complete onboarding.
 
 See [mobile/README.md](mobile/README.md) for custom release keystores, `--arch` options, and the GitHub Actions workflow template (`.github/workflows/build-android.yml`).
 

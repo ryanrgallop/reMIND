@@ -1,0 +1,1395 @@
+diff --git a/app/android/app/build.gradle b/app/android/app/build.gradle
+index 49e09e2..41b6f57 100644
+--- a/app/android/app/build.gradle
++++ b/app/android/app/build.gradle
+@@ -83,7 +83,7 @@ android {
+         dev {
+             dimension "flavor-type"
+             applicationId "com.friend.ios.dev"
+-            resValue "string", "app_name", (project.findProperty('omiAppName') ?: System.getenv('OMI_APP_NAME') ?: 'Self-Host Omi').toString()
++            resValue "string", "app_name", (project.findProperty('omiAppName') ?: System.getenv('OMI_APP_NAME') ?: 'reMIND').toString()
+         }
+     }
+ 
+diff --git a/app/android/app/src/dev/res/drawable-v21/launch_background.xml b/app/android/app/src/dev/res/drawable-v21/launch_background.xml
+new file mode 100644
+index 0000000..b282be0
+--- /dev/null
++++ b/app/android/app/src/dev/res/drawable-v21/launch_background.xml
+@@ -0,0 +1,7 @@
++<?xml version="1.0" encoding="utf-8"?>
++<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
++    <item>
++        <color android:color="#080716"/>
++    </item>
++    <item android:drawable="@drawable/ic_splash_remind" android:gravity="center" android:width="180dp" android:height="180dp"/>
++</layer-list>
+diff --git a/app/android/app/src/dev/res/drawable/ic_launcher_selfhost_bg.xml b/app/android/app/src/dev/res/drawable/ic_launcher_selfhost_bg.xml
+index a8eb754..a81b6e6 100644
+--- a/app/android/app/src/dev/res/drawable/ic_launcher_selfhost_bg.xml
++++ b/app/android/app/src/dev/res/drawable/ic_launcher_selfhost_bg.xml
+@@ -1,13 +1,24 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <vector xmlns:android="http://schemas.android.com/apk/res/android"
++    xmlns:aapt="http://schemas.android.com/aapt"
+     android:width="108dp"
+     android:height="108dp"
+     android:viewportWidth="108"
+     android:viewportHeight="108">
+   <path
+-      android:fillColor="#0F172A"
++      android:fillColor="#080716"
+       android:pathData="M0,0h108v108h-108z"/>
+-  <path
+-      android:fillColor="#162238"
+-      android:pathData="M54,10 A44,44 0 1,0 54,98 A44,44 0 1,0 54,10 Z"/>
++  <path android:pathData="M0,0h108v108h-108z">
++    <aapt:attr name="android:fillColor">
++      <gradient
++          android:type="radial"
++          android:centerX="54"
++          android:centerY="49"
++          android:gradientRadius="56">
++        <item android:offset="0.0" android:color="#5CE04F9E"/>
++        <item android:offset="0.58" android:color="#24EA6A2A"/>
++        <item android:offset="1.0" android:color="#00080716"/>
++      </gradient>
++    </aapt:attr>
++  </path>
+ </vector>
+diff --git a/app/android/app/src/dev/res/drawable/ic_launcher_selfhost_fg.xml b/app/android/app/src/dev/res/drawable/ic_launcher_selfhost_fg.xml
+index 72c9c08..15aed39 100644
+--- a/app/android/app/src/dev/res/drawable/ic_launcher_selfhost_fg.xml
++++ b/app/android/app/src/dev/res/drawable/ic_launcher_selfhost_fg.xml
+@@ -1,27 +1,50 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <vector xmlns:android="http://schemas.android.com/apk/res/android"
++    xmlns:aapt="http://schemas.android.com/aapt"
+     android:width="108dp"
+     android:height="108dp"
+     android:viewportWidth="108"
+     android:viewportHeight="108">
+   <path
+       android:fillColor="#00000000"
+-      android:strokeColor="#F8FAFC"
+-      android:strokeWidth="4.2"
+-      android:pathData="M54,28 A26,26 0 1,0 54,80 A26,26 0 1,0 54,28 Z"/>
++      android:strokeColor="#A638E8FF"
++      android:strokeWidth="2.3"
++      android:strokeLineCap="round"
++      android:pathData="M54,24 L54,31 M80,39 L74,42.5 M80,69 L74,65.5 M54,84 L54,77 M28,69 L34,65.5 M28,39 L34,42.5"/>
+   <path
+-      android:fillColor="#38BDF8"
+-      android:pathData="M46,42 L62,42 Q66,42 66,46 L66,62 Q66,66 62,66 L46,66 Q42,66 42,62 L42,46 Q42,42 46,42 Z"/>
++      android:fillColor="#00000000"
++      android:strokeWidth="3.6"
++      android:strokeLineJoin="round"
++      android:pathData="M54,31 L74,42.5 L74,65.5 L54,77 L34,65.5 L34,42.5 Z">
++    <aapt:attr name="android:strokeColor">
++      <gradient
++          android:type="linear"
++          android:startX="30"
++          android:startY="30"
++          android:endX="78"
++          android:endY="78">
++        <item android:offset="0.0" android:color="#FFEA6A2A"/>
++        <item android:offset="0.55" android:color="#FFE04F9E"/>
++        <item android:offset="1.0" android:color="#FF38E8FF"/>
++      </gradient>
++    </aapt:attr>
++  </path>
+   <path
+       android:fillColor="#00000000"
+-      android:strokeColor="#0F172A"
++      android:strokeColor="#FFEA6A2A"
+       android:strokeWidth="2.8"
+       android:strokeLineCap="round"
+-      android:pathData="M48,50 L60,50"/>
++      android:pathData="M43,54 A11,11 0 0,1 65,54"/>
+   <path
+       android:fillColor="#00000000"
+-      android:strokeColor="#0F172A"
+-      android:strokeWidth="2.8"
++      android:strokeColor="#C838E8FF"
++      android:strokeWidth="2.0"
+       android:strokeLineCap="round"
+-      android:pathData="M48,58 L60,58"/>
++      android:pathData="M40.5,61 L67.5,61"/>
++  <path
++      android:fillColor="#FFEA6A2A"
++      android:pathData="M54,48.6 A5.4,5.4 0 1,0 54,59.4 A5.4,5.4 0 1,0 54,48.6 Z"/>
++  <path
++      android:fillColor="#FF38E8FF"
++      android:pathData="M54,19.4 A2.6,2.6 0 1,0 54,24.6 A2.6,2.6 0 1,0 54,19.4 Z M82,35.4 A2.6,2.6 0 1,0 82,40.6 A2.6,2.6 0 1,0 82,35.4 Z M82,67.4 A2.6,2.6 0 1,0 82,72.6 A2.6,2.6 0 1,0 82,67.4 Z M54,83.4 A2.6,2.6 0 1,0 54,88.6 A2.6,2.6 0 1,0 54,83.4 Z M26,67.4 A2.6,2.6 0 1,0 26,72.6 A2.6,2.6 0 1,0 26,67.4 Z M26,35.4 A2.6,2.6 0 1,0 26,40.6 A2.6,2.6 0 1,0 26,35.4 Z"/>
+ </vector>
+diff --git a/app/android/app/src/dev/res/drawable/ic_launcher_selfhost_mono.xml b/app/android/app/src/dev/res/drawable/ic_launcher_selfhost_mono.xml
+index 29e0506..1ad1cb5 100644
+--- a/app/android/app/src/dev/res/drawable/ic_launcher_selfhost_mono.xml
++++ b/app/android/app/src/dev/res/drawable/ic_launcher_selfhost_mono.xml
+@@ -7,10 +7,22 @@
+   <path
+       android:fillColor="#00000000"
+       android:strokeColor="#FFFFFF"
+-      android:strokeWidth="4.2"
+-      android:pathData="M54,28 A26,26 0 1,0 54,80 A26,26 0 1,0 54,28 Z"/>
++      android:strokeWidth="2.3"
++      android:strokeLineCap="round"
++      android:pathData="M54,24 L54,31 M80,39 L74,42.5 M80,69 L74,65.5 M54,84 L54,77 M28,69 L34,65.5 M28,39 L34,42.5"/>
++  <path
++      android:fillColor="#00000000"
++      android:strokeColor="#FFFFFF"
++      android:strokeWidth="3.6"
++      android:strokeLineJoin="round"
++      android:pathData="M54,31 L74,42.5 L74,65.5 L54,77 L34,65.5 L34,42.5 Z"/>
++  <path
++      android:fillColor="#00000000"
++      android:strokeColor="#FFFFFF"
++      android:strokeWidth="2.6"
++      android:strokeLineCap="round"
++      android:pathData="M43,54 A11,11 0 0,1 65,54 M40.5,61 L67.5,61"/>
+   <path
+       android:fillColor="#FFFFFF"
+-      android:fillType="evenOdd"
+-      android:pathData="M46,42 L62,42 Q66,42 66,46 L66,62 Q66,66 62,66 L46,66 Q42,66 42,62 L42,46 Q42,42 46,42 Z M47.5,48.6 L60.5,48.6 L60.5,51.4 L47.5,51.4 Z M47.5,56.6 L60.5,56.6 L60.5,59.4 L47.5,59.4 Z"/>
++      android:pathData="M54,48.6 A5.4,5.4 0 1,0 54,59.4 A5.4,5.4 0 1,0 54,48.6 Z M54,19.4 A2.6,2.6 0 1,0 54,24.6 A2.6,2.6 0 1,0 54,19.4 Z M82,35.4 A2.6,2.6 0 1,0 82,40.6 A2.6,2.6 0 1,0 82,35.4 Z M82,67.4 A2.6,2.6 0 1,0 82,72.6 A2.6,2.6 0 1,0 82,67.4 Z M54,83.4 A2.6,2.6 0 1,0 54,88.6 A2.6,2.6 0 1,0 54,83.4 Z M26,67.4 A2.6,2.6 0 1,0 26,72.6 A2.6,2.6 0 1,0 26,67.4 Z M26,35.4 A2.6,2.6 0 1,0 26,40.6 A2.6,2.6 0 1,0 26,35.4 Z"/>
+ </vector>
+diff --git a/app/android/app/src/dev/res/drawable/ic_splash_remind.xml b/app/android/app/src/dev/res/drawable/ic_splash_remind.xml
+new file mode 100644
+index 0000000..beaef8e
+--- /dev/null
++++ b/app/android/app/src/dev/res/drawable/ic_splash_remind.xml
+@@ -0,0 +1,56 @@
++<?xml version="1.0" encoding="utf-8"?>
++<vector xmlns:android="http://schemas.android.com/apk/res/android"
++    xmlns:aapt="http://schemas.android.com/aapt"
++    android:width="288dp"
++    android:height="288dp"
++    android:viewportWidth="288"
++    android:viewportHeight="288">
++  <group
++      android:translateX="72"
++      android:translateY="72"
++      android:scaleX="1.333"
++      android:scaleY="1.333">
++    <path
++        android:fillColor="#00000000"
++        android:strokeColor="#A638E8FF"
++        android:strokeWidth="2.3"
++        android:strokeLineCap="round"
++        android:pathData="M54,24 L54,31 M80,39 L74,42.5 M80,69 L74,65.5 M54,84 L54,77 M28,69 L34,65.5 M28,39 L34,42.5"/>
++    <path
++        android:fillColor="#00000000"
++        android:strokeWidth="3.6"
++        android:strokeLineJoin="round"
++        android:pathData="M54,31 L74,42.5 L74,65.5 L54,77 L34,65.5 L34,42.5 Z">
++      <aapt:attr name="android:strokeColor">
++        <gradient
++            android:type="linear"
++            android:startX="30"
++            android:startY="30"
++            android:endX="78"
++            android:endY="78">
++          <item android:offset="0.0" android:color="#FFEA6A2A"/>
++          <item android:offset="0.55" android:color="#FFE04F9E"/>
++          <item android:offset="1.0" android:color="#FF38E8FF"/>
++        </gradient>
++      </aapt:attr>
++    </path>
++    <path
++        android:fillColor="#00000000"
++        android:strokeColor="#FFEA6A2A"
++        android:strokeWidth="2.8"
++        android:strokeLineCap="round"
++        android:pathData="M43,54 A11,11 0 0,1 65,54"/>
++    <path
++        android:fillColor="#00000000"
++        android:strokeColor="#C838E8FF"
++        android:strokeWidth="2.0"
++        android:strokeLineCap="round"
++        android:pathData="M40.5,61 L67.5,61"/>
++    <path
++        android:fillColor="#FFEA6A2A"
++        android:pathData="M54,48.6 A5.4,5.4 0 1,0 54,59.4 A5.4,5.4 0 1,0 54,48.6 Z"/>
++    <path
++        android:fillColor="#FF38E8FF"
++        android:pathData="M54,19.4 A2.6,2.6 0 1,0 54,24.6 A2.6,2.6 0 1,0 54,19.4 Z M82,35.4 A2.6,2.6 0 1,0 82,40.6 A2.6,2.6 0 1,0 82,35.4 Z M82,67.4 A2.6,2.6 0 1,0 82,72.6 A2.6,2.6 0 1,0 82,67.4 Z M54,83.4 A2.6,2.6 0 1,0 54,88.6 A2.6,2.6 0 1,0 54,83.4 Z M26,67.4 A2.6,2.6 0 1,0 26,72.6 A2.6,2.6 0 1,0 26,67.4 Z M26,35.4 A2.6,2.6 0 1,0 26,40.6 A2.6,2.6 0 1,0 26,35.4 Z"/>
++  </group>
++</vector>
+diff --git a/app/android/app/src/dev/res/values-night-v31/styles.xml b/app/android/app/src/dev/res/values-night-v31/styles.xml
+new file mode 100644
+index 0000000..85e495e
+--- /dev/null
++++ b/app/android/app/src/dev/res/values-night-v31/styles.xml
+@@ -0,0 +1,17 @@
++<?xml version="1.0" encoding="utf-8"?>
++<resources>
++    <style name="LaunchTheme" parent="@android:style/Theme.Light.NoTitleBar">
++        <item name="android:windowBackground">@drawable/launch_background</item>
++        <item name="android:forceDarkAllowed">false</item>
++        <item name="android:windowFullscreen">false</item>
++        <item name="android:windowDrawsSystemBarBackgrounds">false</item>
++        <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
++        <item name="android:windowSplashScreenBackground">#080716</item>
++        <item name="android:windowSplashScreenAnimatedIcon">@drawable/ic_splash_remind</item>
++        <item name="android:windowOptOutEdgeToEdgeEnforcement">true</item>
++    </style>
++    <style name="NormalTheme" parent="@android:style/Theme.Light.NoTitleBar">
++        <item name="android:windowBackground">?android:colorBackground</item>
++        <item name="android:windowOptOutEdgeToEdgeEnforcement">true</item>
++    </style>
++</resources>
+diff --git a/app/android/app/src/dev/res/values-v31/styles.xml b/app/android/app/src/dev/res/values-v31/styles.xml
+new file mode 100644
+index 0000000..85e495e
+--- /dev/null
++++ b/app/android/app/src/dev/res/values-v31/styles.xml
+@@ -0,0 +1,17 @@
++<?xml version="1.0" encoding="utf-8"?>
++<resources>
++    <style name="LaunchTheme" parent="@android:style/Theme.Light.NoTitleBar">
++        <item name="android:windowBackground">@drawable/launch_background</item>
++        <item name="android:forceDarkAllowed">false</item>
++        <item name="android:windowFullscreen">false</item>
++        <item name="android:windowDrawsSystemBarBackgrounds">false</item>
++        <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
++        <item name="android:windowSplashScreenBackground">#080716</item>
++        <item name="android:windowSplashScreenAnimatedIcon">@drawable/ic_splash_remind</item>
++        <item name="android:windowOptOutEdgeToEdgeEnforcement">true</item>
++    </style>
++    <style name="NormalTheme" parent="@android:style/Theme.Light.NoTitleBar">
++        <item name="android:windowBackground">?android:colorBackground</item>
++        <item name="android:windowOptOutEdgeToEdgeEnforcement">true</item>
++    </style>
++</resources>
+diff --git a/app/lib/pages/onboarding/auth.dart b/app/lib/pages/onboarding/auth.dart
+index 56fd12b..23ba1e6 100644
+--- a/app/lib/pages/onboarding/auth.dart
++++ b/app/lib/pages/onboarding/auth.dart
+@@ -12,6 +12,7 @@ import 'package:omi/env/env.dart';
+ import 'package:omi/pages/onboarding/widgets/onboarding_card.dart';
+ import 'package:omi/providers/auth_provider.dart';
+ import 'package:omi/services/auth/selfhost_auth_service.dart';
++import 'package:omi/ui/selfhost/remind_brand.dart';
+ import 'package:omi/ui/ui.dart';
+ import 'package:omi/utils/l10n_extensions.dart';
+ 
+@@ -190,20 +191,45 @@ class _AuthComponentState extends State<AuthComponent> {
+                 child: provider.loading ? const Center(child: OmiSpinner(size: OmiSpinnerSize.small)) : null,
+               ),
+ 
+-              // Title text
+-              Text(
+-                provider.isSelfhostAuth ? 'Self-Host Omi' : context.l10n.speakTranscribeSummarize,
+-                style: TextStyle(
+-                  color: OmiColors.textPrimary,
+-                  fontSize: 32,
+-                  fontWeight: FontWeight.bold,
+-                  height: 1.2,
+-                  fontFamily: 'Manrope',
++              if (provider.isSelfhostAuth) ...[
++                const RemindGradientFrame(
++                  borderRadius: 18,
++                  strokeWidth: 1.4,
++                  child: RemindBrandMark(size: 54),
++                ),
++                const SizedBox(height: 12),
++                Text(
++                  'reMIND',
++                  style: TextStyle(
++                    color: OmiColors.textPrimary,
++                    fontSize: 36,
++                    fontWeight: FontWeight.w400,
++                    height: 1.05,
++                    fontFamily: 'InstrumentSerif',
++                  ),
++                  textAlign: TextAlign.center,
++                ),
++                const SizedBox(height: 4),
++                Text(
++                  'PRIVATE VOICE & MEMORY NODE',
++                  style: OmiType.monoCaption.copyWith(color: OmiColors.cyber, letterSpacing: 1.1),
++                  textAlign: TextAlign.center,
++                ),
++              ] else
++                // Title text
++                Text(
++                  context.l10n.speakTranscribeSummarize,
++                  style: TextStyle(
++                    color: OmiColors.textPrimary,
++                    fontSize: 32,
++                    fontWeight: FontWeight.bold,
++                    height: 1.2,
++                    fontFamily: 'Manrope',
++                  ),
++                  textAlign: TextAlign.center,
+                 ),
+-                textAlign: TextAlign.center,
+-              ),
+ 
+-              SizedBox(height: provider.isSelfhostAuth ? 20 : 32),
++              SizedBox(height: provider.isSelfhostAuth ? 18 : 32),
+ 
+               // Where the sign-in buttons start; toasts float above it.
+               SizedBox(key: _buttonsTop, width: double.infinity),
+@@ -443,8 +469,15 @@ class _AuthComponentState extends State<AuthComponent> {
+                     ],
+                   ),
+                 ),
+-              ] else
+-                const SizedBox(height: 12),
++              ] else ...[
++                const SizedBox(height: 14),
++                Text(
++                  'NO CLOUD TELEMETRY · LOCAL AUTH',
++                  textAlign: TextAlign.center,
++                  style: OmiType.monoCaption.copyWith(color: OmiColors.textTertiary, letterSpacing: 0.9),
++                ),
++                const SizedBox(height: 8),
++              ],
+             ],
+           ),
+         );
+@@ -460,69 +493,67 @@ class _AuthComponentState extends State<AuthComponent> {
+ 
+     if (!_editingServerUrl && currentUrl.isNotEmpty) {
+       final statusColor = _probingServer
+-          ? OmiColors.textTertiary
+-          : (probe?.healthy == true ? OmiColors.success : OmiColors.warning);
++          ? OmiColors.gold
++          : (probe?.healthy == true ? OmiColors.cyber : OmiColors.warning);
+       final statusText = _probingServer
+-          ? 'Checking server...'
++          ? 'CHECKING SERVER...'
+           : (probe?.healthy == true
+-              ? 'Connected (${probe!.latencyMs} ms)${isHttps ? ' · HTTPS' : ' · HTTP'}'
++              ? '${isHttps ? 'HTTPS' : 'HTTP'} · ${probe!.latencyMs}ms'
+               : (_serverError ?? 'Tap Change to check server'));
+ 
+-      return Container(
+-        width: double.infinity,
+-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+-        decoration: BoxDecoration(
+-          color: OmiColors.surface1,
+-          borderRadius: BorderRadius.circular(14),
+-          border: Border.all(color: OmiColors.border),
+-        ),
+-        child: Row(
+-          children: [
+-            Icon(
+-              isHttps ? Icons.lock_outline : Icons.dns_outlined,
+-              size: 18,
+-              color: statusColor,
+-            ),
+-            const SizedBox(width: 10),
+-            Expanded(
+-              child: Column(
+-                crossAxisAlignment: CrossAxisAlignment.start,
+-                children: [
+-                  Text(
+-                    hostLabel,
+-                    maxLines: 1,
+-                    overflow: TextOverflow.ellipsis,
+-                    style: TextStyle(
+-                      color: OmiColors.textPrimary,
+-                      fontSize: 13,
+-                      fontWeight: FontWeight.w600,
+-                      fontFamily: 'Manrope',
++      return RemindGradientFrame(
++        borderRadius: 14,
++        strokeWidth: 1.0,
++        child: Container(
++          width: double.infinity,
++          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
++          color: OmiColors.surface2,
++          child: Row(
++            children: [
++              Container(
++                width: 8,
++                height: 8,
++                decoration: BoxDecoration(
++                  color: statusColor,
++                  shape: BoxShape.circle,
++                  boxShadow: [BoxShadow(color: statusColor.withValues(alpha: 0.55), blurRadius: 6)],
++                ),
++              ),
++              const SizedBox(width: 10),
++              Expanded(
++                child: Column(
++                  crossAxisAlignment: CrossAxisAlignment.start,
++                  children: [
++                    Text(
++                      hostLabel,
++                      maxLines: 1,
++                      overflow: TextOverflow.ellipsis,
++                      style: OmiType.mono.copyWith(color: OmiColors.textPrimary, fontSize: 13),
+                     ),
+-                  ),
+-                  const SizedBox(height: 2),
+-                  Text(
+-                    statusText,
+-                    maxLines: 2,
+-                    overflow: TextOverflow.ellipsis,
+-                    style: TextStyle(
+-                      color: statusColor,
+-                      fontSize: 11,
+-                      fontFamily: 'Manrope',
++                    const SizedBox(height: 2),
++                    Text(
++                      statusText,
++                      maxLines: 2,
++                      overflow: TextOverflow.ellipsis,
++                      style: OmiType.monoCaption.copyWith(color: statusColor),
+                     ),
+-                  ),
+-                ],
++                  ],
++                ),
+               ),
+-            ),
+-            TextButton(
+-              onPressed: provider.loading || _probingServer
+-                  ? null
+-                  : () => setState(() {
+-                        _editingServerUrl = true;
+-                        _serverError = null;
+-                      }),
+-              child: const Text('Change'),
+-            ),
+-          ],
++              TextButton(
++                onPressed: provider.loading || _probingServer
++                    ? null
++                    : () => setState(() {
++                          _editingServerUrl = true;
++                          _serverError = null;
++                        }),
++                child: Text(
++                  'CHANGE',
++                  style: OmiType.monoCaption.copyWith(color: OmiColors.hermes, fontWeight: FontWeight.w600),
++                ),
++              ),
++            ],
++          ),
+         ),
+       );
+     }
+diff --git a/app/lib/pages/onboarding/widgets/onboarding_card.dart b/app/lib/pages/onboarding/widgets/onboarding_card.dart
+index a45070f..163a142 100644
+--- a/app/lib/pages/onboarding/widgets/onboarding_card.dart
++++ b/app/lib/pages/onboarding/widgets/onboarding_card.dart
+@@ -1,5 +1,6 @@
+ import 'package:flutter/material.dart';
+ 
++import 'package:omi/env/env.dart';
+ import 'package:omi/ui/omi_tokens.dart';
+ 
+ /// The black bottom card every first-run step sits in, pinned to the bottom of the step.
+@@ -27,13 +28,22 @@ class OnboardingCard extends StatelessWidget {
+ 
+   @override
+   Widget build(BuildContext context) {
++    final cardDecoration = Env.selfhosted
++        ? BoxDecoration(
++            color: OmiColors.surface1.withValues(alpha: 0.96),
++            borderRadius: const BorderRadius.vertical(top: Radius.circular(OmiRadius.xl)),
++            border: Border(
++              top: BorderSide(color: OmiColors.cyber.withValues(alpha: 0.42), width: 1.2),
++            ),
++          )
++        : BoxDecoration(
++            color: OmiColors.surface0,
++            borderRadius: const BorderRadius.vertical(top: Radius.circular(OmiRadius.xl)),
++          );
+     return Container(
+       width: double.infinity,
+       padding: padding,
+-      decoration: BoxDecoration(
+-        color: OmiColors.surface0,
+-        borderRadius: const BorderRadius.vertical(top: Radius.circular(OmiRadius.xl)),
+-      ),
++      decoration: cardDecoration,
+       child: SafeArea(
+         top: false,
+         child: Column(
+diff --git a/app/lib/pages/onboarding/wrapper.dart b/app/lib/pages/onboarding/wrapper.dart
+index b4a0fd0..b485f14 100644
+--- a/app/lib/pages/onboarding/wrapper.dart
++++ b/app/lib/pages/onboarding/wrapper.dart
+@@ -49,6 +49,8 @@ import 'package:omi/utils/l10n_extensions.dart';
+ import 'package:omi/utils/other/temp.dart';
+ import 'package:omi/app_globals.dart';
+ import 'package:omi/core/app_shell.dart';
++import 'package:omi/env/env.dart';
++import 'package:omi/ui/selfhost/remind_brand.dart';
+ import 'package:omi/ui/ui.dart';
+ import 'package:omi/utils/auth/clear_user_state.dart';
+ 
+@@ -553,6 +555,9 @@ class _OnboardingWrapperState extends State<OnboardingWrapper> with TickerProvid
+   }
+ 
+   Widget _background() {
++    if (Env.selfhosted) {
++      return const RemindHorizonBackdrop(showGrid: true);
++    }
+     final media = MediaQuery.of(context);
+     return FadeTransition(
+       opacity: _backgroundFadeAnimation,
+diff --git a/app/lib/pages/settings/selfhost_server_page.dart b/app/lib/pages/settings/selfhost_server_page.dart
+index fb9b075..f9a6f00 100644
+--- a/app/lib/pages/settings/selfhost_server_page.dart
++++ b/app/lib/pages/settings/selfhost_server_page.dart
+@@ -6,6 +6,7 @@ import 'package:omi/env/env.dart';
+ import 'package:omi/pages/settings/sign_out.dart';
+ import 'package:omi/services/auth/selfhost_auth_service.dart';
+ import 'package:omi/services/auth_service.dart';
++import 'package:omi/ui/selfhost/remind_brand.dart';
+ import 'package:omi/ui/ui.dart';
+ 
+ class SelfhostServerPage extends StatefulWidget {
+@@ -38,9 +39,9 @@ class _SelfhostServerPageState extends State<SelfhostServerPage> {
+   }
+ 
+   String _registrationSummary(SelfhostAuthMode mode) {
+-    if (mode.canRegister) return 'Open';
+-    if (mode.singleUser) return 'Locked (single user)';
+-    return 'Closed';
++    if (mode.canRegister) return 'OPEN';
++    if (mode.singleUser) return 'SINGLE USER';
++    return 'CLOSED';
+   }
+ 
+   @override
+@@ -52,87 +53,162 @@ class _SelfhostServerPageState extends State<SelfhostServerPage> {
+     final String statusTitle;
+     final Color statusColor;
+     if (_testing) {
+-      statusTitle = 'Checking...';
+-      statusColor = OmiColors.textTertiary;
++      statusTitle = 'PROBING...';
++      statusColor = OmiColors.gold;
+     } else if (probe == null) {
+-      statusTitle = rawUrl.isEmpty ? 'Not configured' : 'Unknown';
++      statusTitle = rawUrl.isEmpty ? 'NOT SET' : 'UNKNOWN';
+       statusColor = OmiColors.textTertiary;
+     } else if (probe.healthy) {
+-      statusTitle = 'Connected (${probe.latencyMs} ms)';
+-      statusColor = OmiColors.success;
++      statusTitle = 'OK · ${probe.latencyMs}ms';
++      statusColor = OmiColors.cyber;
+     } else {
+-      statusTitle = 'Unreachable';
++      statusTitle = 'UNREACHABLE';
+       statusColor = OmiColors.danger;
+     }
+ 
+     return Scaffold(
+       key: const ValueKey('settings_page_selfhost_server'),
+       appBar: AppBar(leading: const OmiBackButton(), title: const Text('Server')),
+-      body: ListView(
+-        padding: const EdgeInsets.fromLTRB(OmiSpacing.lg, OmiSpacing.lg, OmiSpacing.lg, OmiSpacing.xxl),
++      body: Stack(
+         children: [
+-          OmiSettingsGroup(
+-            header: 'Connection',
++          const Positioned(top: 0, left: 0, right: 0, height: 150, child: RemindTopSheen()),
++          ListView(
++            padding: const EdgeInsets.fromLTRB(OmiSpacing.lg, OmiSpacing.lg, OmiSpacing.lg, OmiSpacing.xxl),
+             children: [
+-              OmiSettingsRow(
+-                leading: Icon(Icons.circle, size: 12, color: statusColor),
+-                title: 'Status',
+-                value: statusTitle,
+-                subtitle: probe != null && !probe.healthy ? probe.error : null,
+-                showChevron: false,
+-              ),
+-              OmiSettingsRow(
+-                leading: const FaIcon(FontAwesomeIcons.server),
+-                title: 'Server URL',
+-                subtitle: rawUrl.isEmpty ? 'Not configured' : rawUrl,
+-                showChevron: false,
+-                onTap: rawUrl.isEmpty ? null : () => OmiClipboard.copy(context, rawUrl, what: 'Server URL'),
++              RemindGradientFrame(
++                borderRadius: OmiRadius.lg,
++                strokeWidth: 1.2,
++                child: Container(
++                  color: OmiColors.surface1,
++                  padding: const EdgeInsets.all(OmiSpacing.md),
++                  child: Column(
++                    crossAxisAlignment: CrossAxisAlignment.stretch,
++                    children: [
++                      Row(
++                        children: [
++                          Expanded(
++                            child: GestureDetector(
++                              onTap: rawUrl.isEmpty
++                                  ? null
++                                  : () => OmiClipboard.copy(context, rawUrl, what: 'Server URL'),
++                              child: Column(
++                                crossAxisAlignment: CrossAxisAlignment.start,
++                                children: [
++                                  Text('CONNECTED NODE', style: OmiType.monoCaption),
++                                  const SizedBox(height: 4),
++                                  Text(
++                                    rawUrl.isEmpty ? 'Not configured' : rawUrl,
++                                    style: OmiType.mono.copyWith(fontSize: 13),
++                                  ),
++                                ],
++                              ),
++                            ),
++                          ),
++                          const SizedBox(width: OmiSpacing.xs),
++                          Container(
++                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
++                            decoration: BoxDecoration(
++                              color: OmiColors.surface2,
++                              borderRadius: OmiRadius.pillAll,
++                              border: Border.all(
++                                color: (isHttps ? OmiColors.cyber : OmiColors.warning).withValues(alpha: 0.45),
++                              ),
++                            ),
++                            child: Text(
++                              rawUrl.isEmpty ? 'NONE' : (isHttps ? 'HTTPS' : 'HTTP'),
++                              style: OmiType.monoCaption.copyWith(
++                                color: isHttps ? OmiColors.cyber : OmiColors.warning,
++                              ),
++                            ),
++                          ),
++                        ],
++                      ),
++                      const SizedBox(height: OmiSpacing.md),
++                      Row(
++                        children: [
++                          Expanded(
++                            child: Container(
++                              padding: const EdgeInsets.all(OmiSpacing.sm),
++                              decoration: BoxDecoration(
++                                color: OmiColors.surface2,
++                                borderRadius: OmiRadius.mdAll,
++                              ),
++                              child: Column(
++                                crossAxisAlignment: CrossAxisAlignment.start,
++                                children: [
++                                  Text('STATUS', style: OmiType.monoCaption),
++                                  const SizedBox(height: 4),
++                                  Text(statusTitle, style: OmiType.mono.copyWith(color: statusColor)),
++                                ],
++                              ),
++                            ),
++                          ),
++                          const SizedBox(width: OmiSpacing.sm),
++                          Expanded(
++                            child: Container(
++                              padding: const EdgeInsets.all(OmiSpacing.sm),
++                              decoration: BoxDecoration(
++                                color: OmiColors.surface2,
++                                borderRadius: OmiRadius.mdAll,
++                              ),
++                              child: Column(
++                                crossAxisAlignment: CrossAxisAlignment.start,
++                                children: [
++                                  Text('SIGNUPS', style: OmiType.monoCaption),
++                                  const SizedBox(height: 4),
++                                  Text(
++                                    probe?.authMode != null ? _registrationSummary(probe!.authMode!) : '—',
++                                    style: OmiType.mono,
++                                  ),
++                                ],
++                              ),
++                            ),
++                          ),
++                        ],
++                      ),
++                      if (probe != null && !probe.healthy && probe.error != null) ...[
++                        const SizedBox(height: OmiSpacing.sm),
++                        Text(
++                          probe.error!,
++                          style: OmiType.footnote.copyWith(color: OmiColors.danger),
++                        ),
++                      ],
++                      const SizedBox(height: OmiSpacing.md),
++                      OmiButton(
++                        label: _testing ? 'Testing...' : 'Test Connection',
++                        expand: true,
++                        isLoading: _testing,
++                        onPressed: _testing || rawUrl.isEmpty ? null : _runProbe,
++                      ),
++                    ],
++                  ),
++                ),
+               ),
+-              OmiSettingsRow(
+-                leading: FaIcon(isHttps ? FontAwesomeIcons.lock : FontAwesomeIcons.globe),
+-                title: 'Transport',
+-                value: rawUrl.isEmpty ? 'None' : (isHttps ? 'HTTPS' : 'HTTP (local)'),
+-                showChevron: false,
++              const SizedBox(height: OmiSpacing.xxl),
++              OmiSettingsGroup(
++                header: 'Switch Server',
++                headerSubtitle:
++                    'Sign out to connect to a different server URL. Your paired device stays remembered on this phone.',
++                children: [
++                  OmiSettingsRow(
++                    leading: const FaIcon(FontAwesomeIcons.rightFromBracket),
++                    title: 'Sign Out & Switch Server',
++                    isDestructive: true,
++                    showChevron: false,
++                    onTap: () => confirmAndSignOut(context),
++                  ),
++                ],
+               ),
+-              if (probe?.authMode != null)
+-                OmiSettingsRow(
+-                  leading: const FaIcon(FontAwesomeIcons.userShield),
+-                  title: 'Registration',
+-                  value: _registrationSummary(probe!.authMode!),
+-                  showChevron: false,
++              if (Env.defaultSelfhostApiBaseUrl.isNotEmpty) ...[
++                const SizedBox(height: OmiSpacing.xl),
++                Text(
++                  'DEFAULT BUILD SERVER · ${BackendUrlOverride.formatDisplayHost(Env.defaultSelfhostApiBaseUrl)}',
++                  textAlign: TextAlign.center,
++                  style: OmiType.monoCaption,
+                 ),
++              ],
+             ],
+           ),
+-          const SizedBox(height: OmiSpacing.md),
+-          OmiButton.secondary(
+-            label: _testing ? 'Testing...' : 'Test Connection',
+-            expand: true,
+-            isLoading: _testing,
+-            onPressed: _testing || rawUrl.isEmpty ? null : _runProbe,
+-          ),
+-          const SizedBox(height: OmiSpacing.xxl),
+-          OmiSettingsGroup(
+-            header: 'Switch Server',
+-            headerSubtitle:
+-                'Sign out to connect to a different server URL. Your paired Omi device stays remembered on this phone.',
+-            children: [
+-              OmiSettingsRow(
+-                leading: const FaIcon(FontAwesomeIcons.rightFromBracket),
+-                title: 'Sign Out & Switch Server',
+-                isDestructive: true,
+-                showChevron: false,
+-                onTap: () => confirmAndSignOut(context),
+-              ),
+-            ],
+-          ),
+-          if (Env.defaultSelfhostApiBaseUrl.isNotEmpty) ...[
+-            const SizedBox(height: OmiSpacing.xl),
+-            Text(
+-              'Default build server: ${BackendUrlOverride.formatDisplayHost(Env.defaultSelfhostApiBaseUrl)}',
+-              textAlign: TextAlign.center,
+-              style: OmiType.footnote.copyWith(color: OmiColors.textTertiary),
+-            ),
+-          ],
+         ],
+       ),
+     );
+diff --git a/app/lib/pages/settings/settings_groups.dart b/app/lib/pages/settings/settings_groups.dart
+index 075d8cb..4fcaaf5 100644
+--- a/app/lib/pages/settings/settings_groups.dart
++++ b/app/lib/pages/settings/settings_groups.dart
+@@ -428,7 +428,7 @@ class _HelpAboutGroupPageState extends State<HelpAboutGroupPage> with _GroupRows
+   }
+ 
+   Future<void> _copyVersionInfo() async {
+-    const appName = Env.selfhosted ? 'Self-Host Omi' : 'Omi AI';
++    const appName = Env.selfhosted ? 'reMIND' : 'Omi AI';
+     final versionPart =
+         _buildNumber != null ? '$appName ${_version ?? ""} ($_buildNumber)' : '$appName ${_version ?? ""}';
+     final devicePart = _shortDeviceInfo ?? context.l10n.unknownDevice;
+diff --git a/app/lib/ui/omi_theme.dart b/app/lib/ui/omi_theme.dart
+index 5395959..81290aa 100644
+--- a/app/lib/ui/omi_theme.dart
++++ b/app/lib/ui/omi_theme.dart
+@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
+ import 'package:flutter/services.dart';
+ import 'package:intl/intl.dart';
+ 
++import 'package:omi/env/env.dart';
+ import 'package:omi/ui/omi_tokens.dart';
+ 
+ /// Builds the light and dark Material 2 themes from the same semantic palette.
+@@ -13,7 +14,7 @@ ThemeData buildOmiTheme({Brightness brightness = Brightness.dark}) {
+     brightness: brightness,
+     primary: palette.accent,
+     onPrimary: palette.onAccent,
+-    secondary: dark ? const Color(0xFF35343B) : palette.surface3,
++    secondary: dark ? (Env.selfhosted ? palette.surface2 : const Color(0xFF35343B)) : palette.surface3,
+     onSecondary: palette.textPrimary,
+     error: palette.danger,
+     onError: palette.onAccent,
+@@ -33,7 +34,9 @@ ThemeData buildOmiTheme({Brightness brightness = Brightness.dark}) {
+       elevation: 0,
+       scrolledUnderElevation: 0,
+       centerTitle: true,
+-      titleTextStyle: TextStyle(fontSize: 17, fontWeight: FontWeight.w600, color: palette.textPrimary),
++      titleTextStyle: Env.selfhosted
++          ? TextStyle(fontFamily: 'InstrumentSerif', fontSize: 23, fontWeight: FontWeight.w400, color: palette.textPrimary)
++          : TextStyle(fontSize: 17, fontWeight: FontWeight.w600, color: palette.textPrimary),
+       iconTheme: IconThemeData(color: palette.textPrimary),
+       actionsIconTheme: IconThemeData(color: palette.textPrimary),
+       systemOverlayStyle: overlay,
+diff --git a/app/lib/ui/omi_tokens.dart b/app/lib/ui/omi_tokens.dart
+index 7f492c8..b02f12d 100644
+--- a/app/lib/ui/omi_tokens.dart
++++ b/app/lib/ui/omi_tokens.dart
+@@ -1,6 +1,8 @@
+ import 'package:flutter/material.dart';
+ import 'package:flutter/services.dart';
+ 
++import 'package:omi/env/env.dart';
++
+ /// Omi colour tokens resolve to the selected light or dark appearance.
+ ///
+ /// Surfaces step up from the page: surface0 is the page, surface1 holds cards and sheets,
+@@ -63,7 +65,58 @@ class OmiPalette {
+   final Color danger;
+   final Color dangerSurface;
+ 
+-  static const dark = OmiPalette(
++  static const dark = Env.selfhosted ? _selfhostDark : _cloudDark;
++  static const light = Env.selfhosted ? _selfhostLight : _cloudLight;
++
++  static const _selfhostDark = OmiPalette(
++    surface0: Color(0xFF080716),
++    surface1: Color(0xFF121026),
++    surface2: Color(0xFF1A1736),
++    surface3: Color(0xFF25214A),
++    chipSurface: Color(0xFF1A1736),
++    messageSurface: Color(0xFF14112B),
++    categorySurface: Color(0xFF211C42),
++    conversationCard: Color(0xFF121026),
++    sourceBadgeSurface: Color(0xFF1E1A3D),
++    border: Color(0xFF2D2754),
++    textPrimary: Color(0xFFF5F1EC),
++    textSecondary: Color(0xFFA3A0C2),
++    textTertiary: Color(0xFF6C698F),
++    textDisabled: Color(0xFF4C496B),
++    accent: Color(0xFFEA6A2A),
++    onAccent: Color(0xFF080716),
++    success: Color(0xFF38E8FF),
++    successSurface: Color(0x2438E8FF),
++    warning: Color(0xFFF2B866),
++    danger: Color(0xFFFF4D6D),
++    dangerSurface: Color(0x26FF4D6D),
++  );
++
++  static const _selfhostLight = OmiPalette(
++    surface0: Color(0xFFF5F1F6),
++    surface1: Color(0xFFFFFDFE),
++    surface2: Color(0xFFECE6F2),
++    surface3: Color(0xFFDED5E8),
++    chipSurface: Color(0xFFECE6F2),
++    messageSurface: Color(0xFFECE6F2),
++    categorySurface: Color(0xFFF0EBF5),
++    conversationCard: Color(0xFFFFFDFE),
++    sourceBadgeSurface: Color(0xFFECE6F2),
++    border: Color(0xFFD5CBE0),
++    textPrimary: Color(0xFF171326),
++    textSecondary: Color(0xFF5D5675),
++    textTertiary: Color(0xFF8D86A6),
++    textDisabled: Color(0xFFB3ACC7),
++    accent: Color(0xFFD95920),
++    onAccent: Color(0xFFFFFDFE),
++    success: Color(0xFF0C8AA6),
++    successSurface: Color(0x200C8AA6),
++    warning: Color(0xFFC47A1E),
++    danger: Color(0xFFD93654),
++    dangerSurface: Color(0x22D93654),
++  );
++
++  static const _cloudDark = OmiPalette(
+     surface0: Color(0xFF000000),
+     surface1: Color(0xFF1C1C1E),
+     surface2: Color(0xFF2C2C2E),
+@@ -87,7 +140,7 @@ class OmiPalette {
+     dangerSurface: Color(0x26FF453A),
+   );
+ 
+-  static const light = OmiPalette(
++  static const _cloudLight = OmiPalette(
+     surface0: Color(0xFFF2F2F7),
+     surface1: Color(0xFFFFFFFF),
+     surface2: Color(0xFFE5E5EA),
+@@ -140,6 +193,10 @@ abstract final class OmiColors {
+   static Color get warning => active.warning;
+   static Color get danger => active.danger;
+   static Color get dangerSurface => active.dangerSurface;
++  static Color get cyber => active == OmiPalette.light ? const Color(0xFF0C8AA6) : const Color(0xFF38E8FF);
++  static Color get vapor => active == OmiPalette.light ? const Color(0xFFB8337B) : const Color(0xFFE04F9E);
++  static Color get hermes => active == OmiPalette.light ? const Color(0xFFD95920) : const Color(0xFFEA6A2A);
++  static Color get gold => active == OmiPalette.light ? const Color(0xFFC47A1E) : const Color(0xFFF2B866);
+ }
+ 
+ /// Omi's type ramp, modelled on iOS text styles so that sizes land where the app's text already
+@@ -168,14 +225,36 @@ abstract final class OmiType {
+   /// 20 semibold — section headers.
+   static TextStyle get title3 => TextStyle(fontSize: 20, fontWeight: FontWeight.w600, color: OmiColors.textPrimary);
+ 
++  /// 10–12 monospace — telemetry, hostnames, latency, timestamps in self-hosted mode.
++  static TextStyle get mono => TextStyle(
++        fontFamily: Env.selfhosted ? 'JetBrainsMono' : null,
++        fontSize: 12,
++        fontWeight: FontWeight.w500,
++        color: OmiColors.textPrimary,
++      );
++
++  static TextStyle get monoCaption => TextStyle(
++        fontFamily: Env.selfhosted ? 'JetBrainsMono' : null,
++        fontSize: 10,
++        fontWeight: FontWeight.w500,
++        letterSpacing: 0.7,
++        color: OmiColors.textSecondary,
++      );
++
+   /// 24 semibold — in-body page headings (tab roots).
+-  static TextStyle get title2 => TextStyle(fontSize: 24, fontWeight: FontWeight.w600, color: OmiColors.textPrimary);
++  static TextStyle get title2 => Env.selfhosted
++      ? TextStyle(fontFamily: 'InstrumentSerif', fontSize: 28, fontWeight: FontWeight.w400, color: OmiColors.textPrimary)
++      : TextStyle(fontSize: 24, fontWeight: FontWeight.w600, color: OmiColors.textPrimary);
+ 
+   /// 28 bold — hero headings (onboarding, empty hero).
+-  static TextStyle get title1 => TextStyle(fontSize: 28, fontWeight: FontWeight.w700, color: OmiColors.textPrimary);
++  static TextStyle get title1 => Env.selfhosted
++      ? TextStyle(fontFamily: 'InstrumentSerif', fontSize: 32, fontWeight: FontWeight.w400, color: OmiColors.textPrimary)
++      : TextStyle(fontSize: 28, fontWeight: FontWeight.w700, color: OmiColors.textPrimary);
+ 
+   /// 34 bold — the largest display text; one per screen at most.
+-  static TextStyle get largeTitle => TextStyle(fontSize: 34, fontWeight: FontWeight.w700, color: OmiColors.textPrimary);
++  static TextStyle get largeTitle => Env.selfhosted
++      ? TextStyle(fontFamily: 'InstrumentSerif', fontSize: 38, fontWeight: FontWeight.w400, color: OmiColors.textPrimary)
++      : TextStyle(fontSize: 34, fontWeight: FontWeight.w700, color: OmiColors.textPrimary);
+ }
+ 
+ /// Corner radii. Pick by the size of the thing being rounded, not by taste.
+diff --git a/app/lib/ui/selfhost/remind_brand.dart b/app/lib/ui/selfhost/remind_brand.dart
+new file mode 100644
+index 0000000..6c835d6
+--- /dev/null
++++ b/app/lib/ui/selfhost/remind_brand.dart
+@@ -0,0 +1,402 @@
++import 'dart:async';
++import 'dart:math' as math;
++
++import 'package:flutter/material.dart';
++
++import 'package:omi/env/backend_url_override.dart';
++import 'package:omi/env/env.dart';
++import 'package:omi/pages/settings/selfhost_server_page.dart';
++import 'package:omi/services/auth/selfhost_auth_service.dart';
++import 'package:omi/services/auth_service.dart';
++import 'package:omi/ui/omi_tokens.dart';
++import 'package:omi/utils/other/temp.dart';
++
++class RemindBrandMark extends StatelessWidget {
++  const RemindBrandMark({super.key, this.size = 56});
++
++  final double size;
++
++  @override
++  Widget build(BuildContext context) {
++    final radius = size * 0.24;
++    return ClipRRect(
++      borderRadius: BorderRadius.circular(radius),
++      child: SizedBox(
++        width: size,
++        height: size,
++        child: CustomPaint(painter: _RemindMarkPainter()),
++      ),
++    );
++  }
++}
++
++class _RemindMarkPainter extends CustomPainter {
++  @override
++  void paint(Canvas canvas, Size size) {
++    final w = size.width;
++    final h = size.height;
++    final sx = w / 108.0;
++    final sy = h / 108.0;
++    Offset pt(double x, double y) => Offset(x * sx, y * sy);
++
++    final rect = Offset.zero & size;
++    canvas.drawRect(rect, Paint()..color = const Color(0xFF080716));
++
++    final glowPaint = Paint()
++      ..shader = const RadialGradient(
++        center: Alignment(0, -0.08),
++        radius: 0.62,
++        colors: [
++          Color(0x58E04F9E),
++          Color(0x1FEA6A2A),
++          Color(0x00080716),
++        ],
++        stops: [0.0, 0.58, 1.0],
++      ).createShader(rect);
++    canvas.drawRect(rect, glowPaint);
++
++    final spokePaint = Paint()
++      ..color = const Color(0x9E38E8FF)
++      ..strokeWidth = 2.4 * sx
++      ..strokeCap = StrokeCap.round
++      ..style = PaintingStyle.stroke;
++
++    const spokes = [
++      [54.0, 22.0, 54.0, 30.0],
++      [82.0, 38.0, 75.0, 42.0],
++      [82.0, 70.0, 75.0, 66.0],
++      [54.0, 86.0, 54.0, 78.0],
++      [26.0, 70.0, 33.0, 66.0],
++      [26.0, 38.0, 33.0, 42.0],
++    ];
++    for (final s in spokes) {
++      canvas.drawLine(pt(s[0], s[1]), pt(s[2], s[3]), spokePaint);
++    }
++
++    final hexPath = Path()
++      ..moveTo(54 * sx, 30 * sy)
++      ..lineTo(75 * sx, 42 * sy)
++      ..lineTo(75 * sx, 66 * sy)
++      ..lineTo(54 * sx, 78 * sy)
++      ..lineTo(33 * sx, 66 * sy)
++      ..lineTo(33 * sx, 42 * sy)
++      ..close();
++
++    final hexPaint = Paint()
++      ..shader = const LinearGradient(
++        begin: Alignment.topLeft,
++        end: Alignment.bottomRight,
++        colors: [Color(0xFFEA6A2A), Color(0xFFE04F9E), Color(0xFF38E8FF)],
++        stops: [0.0, 0.55, 1.0],
++      ).createShader(rect)
++      ..strokeWidth = 3.8 * sx
++      ..strokeJoin = StrokeJoin.round
++      ..style = PaintingStyle.stroke;
++    canvas.drawPath(hexPath, hexPaint);
++
++    final arcRect = Rect.fromCenter(center: pt(54, 54), width: 22 * sx, height: 22 * sy);
++    final arcPaint = Paint()
++      ..color = const Color(0xFFEA6A2A)
++      ..strokeWidth = 2.8 * sx
++      ..strokeCap = StrokeCap.round
++      ..style = PaintingStyle.stroke;
++    canvas.drawArc(arcRect, math.pi, math.pi, false, arcPaint);
++
++    final horizonPaint = Paint()
++      ..color = const Color(0xBF38E8FF)
++      ..strokeWidth = 2.1 * sx
++      ..strokeCap = StrokeCap.round;
++    canvas.drawLine(pt(40, 61), pt(68, 61), horizonPaint);
++
++    canvas.drawCircle(pt(54, 54), 5.4 * sx, Paint()..color = const Color(0xFFEA6A2A));
++
++    final pinPaint = Paint()..color = const Color(0xFF38E8FF);
++    const pins = [
++      [54.0, 20.0],
++      [84.0, 37.0],
++      [84.0, 71.0],
++      [54.0, 88.0],
++      [24.0, 71.0],
++      [24.0, 37.0],
++    ];
++    for (final p in pins) {
++      canvas.drawCircle(pt(p[0], p[1]), 2.6 * sx, pinPaint);
++    }
++  }
++
++  @override
++  bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
++}
++
++class RemindGradientFrame extends StatelessWidget {
++  const RemindGradientFrame({
++    super.key,
++    required this.child,
++    this.borderRadius = OmiRadius.lg,
++    this.strokeWidth = 1.1,
++  });
++
++  final Widget child;
++  final double borderRadius;
++  final double strokeWidth;
++
++  @override
++  Widget build(BuildContext context) {
++    final isLight = OmiColors.active == OmiPalette.light;
++    return Container(
++      padding: EdgeInsets.all(strokeWidth),
++      decoration: BoxDecoration(
++        borderRadius: BorderRadius.circular(borderRadius),
++        gradient: LinearGradient(
++          begin: Alignment.topLeft,
++          end: Alignment.bottomRight,
++          colors: isLight
++              ? const [Color(0x99D95920), Color(0x52B8337B), Color(0x850C8AA6)]
++              : const [Color(0xBFEA6A2A), Color(0x73E04F9E), Color(0xAD38E8FF)],
++          stops: const [0.0, 0.5, 1.0],
++        ),
++      ),
++      child: ClipRRect(
++        borderRadius: BorderRadius.circular(math.max(0, borderRadius - strokeWidth)),
++        child: child,
++      ),
++    );
++  }
++}
++
++class RemindHorizonBackdrop extends StatelessWidget {
++  const RemindHorizonBackdrop({super.key, this.showGrid = true});
++
++  final bool showGrid;
++
++  @override
++  Widget build(BuildContext context) {
++    final isLight = OmiColors.active == OmiPalette.light;
++    return IgnorePointer(
++      child: Stack(
++        fit: StackFit.expand,
++        children: [
++          DecoratedBox(
++            decoration: BoxDecoration(
++              gradient: LinearGradient(
++                begin: Alignment.topCenter,
++                end: Alignment.bottomCenter,
++                colors: isLight
++                    ? const [Color(0xFFECE2F4), Color(0xFFF4E6EC), Color(0xFFF5F1F6)]
++                    : const [Color(0xFF0D0B26), Color(0xFF241445), Color(0xFF6D265B), Color(0xFF080716)],
++                stops: isLight ? const [0.0, 0.48, 1.0] : const [0.0, 0.34, 0.56, 0.88],
++              ),
++            ),
++          ),
++          DecoratedBox(
++            decoration: BoxDecoration(
++              gradient: RadialGradient(
++                center: const Alignment(0.0, -0.22),
++                radius: 0.85,
++                colors: isLight
++                    ? const [Color(0x38EA6A2A), Color(0x00F5F1F6)]
++                    : const [Color(0x47EA6A2A), Color(0x00080716)],
++              ),
++            ),
++          ),
++          DecoratedBox(
++            decoration: BoxDecoration(
++              gradient: RadialGradient(
++                center: const Alignment(0.75, -0.65),
++                radius: 0.72,
++                colors: isLight
++                    ? const [Color(0x28B8337B), Color(0x00F5F1F6)]
++                    : const [Color(0x3DE04F9E), Color(0x00080716)],
++              ),
++            ),
++          ),
++          if (showGrid)
++            Positioned(
++              top: 0,
++              left: 0,
++              right: 0,
++              height: 280,
++              child: CustomPaint(
++                painter: _CyberGridPainter(
++                  color: isLight ? const Color(0x18B8337B) : const Color(0x2438E8FF),
++                ),
++              ),
++            ),
++        ],
++      ),
++    );
++  }
++}
++
++class RemindTopSheen extends StatelessWidget {
++  const RemindTopSheen({super.key});
++
++  @override
++  Widget build(BuildContext context) {
++    final isLight = OmiColors.active == OmiPalette.light;
++    return IgnorePointer(
++      child: Stack(
++        fit: StackFit.expand,
++        children: [
++          DecoratedBox(
++            decoration: BoxDecoration(
++              gradient: RadialGradient(
++                center: const Alignment(-0.7, -1.1),
++                radius: 1.15,
++                colors: isLight
++                    ? const [Color(0x1FD95920), Color(0x00F5F1F6)]
++                    : const [Color(0x2EEA6A2A), Color(0x00080716)],
++              ),
++            ),
++          ),
++          DecoratedBox(
++            decoration: BoxDecoration(
++              gradient: RadialGradient(
++                center: const Alignment(0.85, -1.05),
++                radius: 1.05,
++                colors: isLight
++                    ? const [Color(0x1C0C8AA6), Color(0x00F5F1F6)]
++                    : const [Color(0x2938E8FF), Color(0x00080716)],
++              ),
++            ),
++          ),
++          CustomPaint(
++            painter: _CyberGridPainter(
++              color: isLight ? const Color(0x120C8AA6) : const Color(0x1A38E8FF),
++            ),
++          ),
++        ],
++      ),
++    );
++  }
++}
++
++class _CyberGridPainter extends CustomPainter {
++  const _CyberGridPainter({required this.color});
++
++  final Color color;
++
++  @override
++  void paint(Canvas canvas, Size size) {
++    const step = 28.0;
++    final paint = Paint()
++      ..strokeWidth = 0.8
++      ..style = PaintingStyle.stroke;
++
++    for (double y = 0; y < size.height; y += step) {
++      final fade = (1.0 - (y / size.height)).clamp(0.0, 1.0);
++      paint.color = color.withValues(alpha: color.a * fade * fade);
++      canvas.drawLine(Offset(0, y), Offset(size.width, y), paint);
++    }
++
++    final verticalShader = LinearGradient(
++      begin: Alignment.topCenter,
++      end: Alignment.bottomCenter,
++      colors: [color, color.withValues(alpha: 0)],
++    ).createShader(Offset.zero & size);
++    final vPaint = Paint()
++      ..shader = verticalShader
++      ..strokeWidth = 0.8;
++    for (double x = 0; x < size.width; x += step) {
++      canvas.drawLine(Offset(x, 0), Offset(x, size.height), vPaint);
++    }
++  }
++
++  @override
++  bool shouldRepaint(covariant _CyberGridPainter oldDelegate) => oldDelegate.color != color;
++}
++
++class RemindServerStatusPill extends StatefulWidget {
++  const RemindServerStatusPill({super.key});
++
++  @override
++  State<RemindServerStatusPill> createState() => _RemindServerStatusPillState();
++}
++
++class _RemindServerStatusPillState extends State<RemindServerStatusPill> {
++  SelfhostServerProbe? _probe;
++  bool _probing = false;
++
++  @override
++  void initState() {
++    super.initState();
++    unawaited(_refresh());
++  }
++
++  Future<void> _refresh() async {
++    final url = (Env.apiBaseUrl ?? '').trim();
++    if (url.isEmpty || _probing) return;
++    setState(() => _probing = true);
++    try {
++      final res = await AuthService.instance.probeSelfhostServer(url);
++      if (mounted) {
++        setState(() {
++          _probe = res;
++          _probing = false;
++        });
++      }
++    } catch (_) {
++      if (mounted) setState(() => _probing = false);
++    }
++  }
++
++  String _shortHost(String host) {
++    if (host.isEmpty) return 'no server';
++    final first = host.split('.').first;
++    if (first.length >= 4 && first.length <= 14) return first;
++    return host.length > 14 ? '${host.substring(0, 13)}…' : host;
++  }
++
++  @override
++  Widget build(BuildContext context) {
++    final host = BackendUrlOverride.formatDisplayHost(Env.apiBaseUrl);
++    final probe = _probe;
++    final healthy = probe?.healthy ?? true;
++    final dotColor = _probing
++        ? OmiColors.gold
++        : (host.isEmpty ? OmiColors.warning : (healthy ? OmiColors.cyber : OmiColors.danger));
++
++    return GestureDetector(
++      key: const ValueKey('home_server_status_pill'),
++      onTap: () async {
++        OmiHaptics.selection();
++        await routeToPage(context, const SelfhostServerPage());
++        if (mounted) unawaited(_refresh());
++      },
++      child: Container(
++        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
++        decoration: BoxDecoration(
++          color: OmiColors.surface1,
++          borderRadius: OmiRadius.pillAll,
++          border: Border.all(color: dotColor.withValues(alpha: 0.42)),
++        ),
++        child: Row(
++          mainAxisSize: MainAxisSize.min,
++          children: [
++            Container(
++              width: 7,
++              height: 7,
++              decoration: BoxDecoration(
++                color: dotColor,
++                shape: BoxShape.circle,
++                boxShadow: [BoxShadow(color: dotColor.withValues(alpha: 0.55), blurRadius: 6)],
++              ),
++            ),
++            const SizedBox(width: 6),
++            Text(
++              _shortHost(host),
++              style: OmiType.monoCaption.copyWith(color: OmiColors.textPrimary, letterSpacing: 0.3),
++            ),
++            if (probe != null && probe.healthy) ...[
++              const SizedBox(width: 5),
++              Text(
++                '${probe.latencyMs}ms',
++                style: OmiType.monoCaption.copyWith(color: OmiColors.hermes, letterSpacing: 0.2),
++              ),
++            ],
++          ],
++        ),
++      ),
++    );
++  }
++}
+diff --git a/app/pubspec.yaml b/app/pubspec.yaml
+index 9dced83..abfd10a 100644
+--- a/app/pubspec.yaml
++++ b/app/pubspec.yaml
+@@ -224,6 +224,16 @@ flutter:
+     - assets/integration_app_logos/
+     - assets/competitor-logos/
+     - shorebird.yaml
++  fonts:
++    - family: InstrumentSerif
++      fonts:
++        - asset: assets/fonts/InstrumentSerif-Regular.ttf
++    - family: JetBrainsMono
++      fonts:
++        - asset: assets/fonts/JetBrainsMono-Regular.ttf
++          weight: 400
++        - asset: assets/fonts/JetBrainsMono-Medium.ttf
++          weight: 500
+ 
+ flutter_gen:
+   output: lib/gen/

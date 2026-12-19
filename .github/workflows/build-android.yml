@@ -11,7 +11,7 @@ on:
       app_name:
         description: "Android launcher app name"
         required: false
-        default: "Self-Host Omi"
+        default: "reMIND"
         type: string
       mode:
         description: "Flutter build mode"
@@ -48,7 +48,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /tmp/gradle-cache
-          key: android-gradle-${{ hashFiles('patches/upstream.env', 'mobile/patches/*.patch') }}
+          key: android-gradle-${{ hashFiles('patches/upstream.env', 'mobile/patches/*.patch', 'mobile/assets/fonts/*') }}
           restore-keys: |
             android-gradle-
 
