@@ -110,6 +110,42 @@ new_appbar = """    return AppBar(
       backgroundColor: Env.selfhosted ? Colors.transparent : Theme.of(context).colorScheme.surface,"""
 assert old_appbar in home_text
 home_text = home_text.replace(old_appbar, new_appbar, 1)
+
+assert "import 'package:omi/services/integrations/device_calendar_service.dart';" not in home_text
+home_text = home_text.replace(
+    "import 'package:omi/services/integrations/apple_reminders_sync_service.dart';",
+    "import 'package:omi/services/integrations/apple_reminders_sync_service.dart';\nimport 'package:omi/services/integrations/device_calendar_service.dart';",
+    1,
+)
+old_init_sync = """      if (mounted) {
+        context.read<DeviceProvider>().initiateConnection('HomePageWrapper', boundDeviceOnly: true);
+      }"""
+new_init_sync = """      if (mounted) {
+        context.read<DeviceProvider>().initiateConnection('HomePageWrapper', boundDeviceOnly: true);
+      }
+      unawaited(DeviceCalendarService().syncIfDue());"""
+assert old_init_sync in home_text
+home_text = home_text.replace(old_init_sync, new_init_sync, 1)
+
+old_resume_sync = """        if (taskProvider.selectedApp == TaskIntegrationApp.appleReminders) {
+          AppleRemindersSyncService().syncOnForegroundResume().then((_) {
+            if (mounted) {
+              Provider.of<ActionItemsProvider>(context, listen: false).forceRefreshActionItems();
+            }
+          });
+        }
+      }"""
+new_resume_sync = """        if (taskProvider.selectedApp == TaskIntegrationApp.appleReminders) {
+          AppleRemindersSyncService().syncOnForegroundResume().then((_) {
+            if (mounted) {
+              Provider.of<ActionItemsProvider>(context, listen: false).forceRefreshActionItems();
+            }
+          });
+        }
+      }
+      unawaited(DeviceCalendarService().syncIfDue());"""
+assert old_resume_sync in home_text
+home_text = home_text.replace(old_resume_sync, new_resume_sync, 1)
 home_page.write_text(home_text, encoding="utf-8")
 
 battery_widget = home_dir / "widgets" / "battery_info_widget.dart"

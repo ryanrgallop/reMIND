@@ -1,0 +1,1652 @@
+diff --git a/app/android/app/src/main/kotlin/com/example/my_project/MainActivity.kt b/app/android/app/src/main/kotlin/com/example/my_project/MainActivity.kt
+index fbe66de0..79475dcb 100644
+--- a/app/android/app/src/main/kotlin/com/example/my_project/MainActivity.kt
++++ b/app/android/app/src/main/kotlin/com/example/my_project/MainActivity.kt
+@@ -33,6 +33,7 @@ class MainActivity: FlutterActivity() {
+     private val CHANNEL = "com.friend.ios/notifyOnKill"
+     private val NATIVE_BLE_TRANSCRIPT_CHANNEL = "com.friend.ios/native_ble_transcript"
+     private var bleHostApiImpl: BleHostApiImpl? = null
++    private var deviceCalendarPlugin: DeviceCalendarPlugin? = null
+ 
+     override fun configureFlutterEngine(@NonNull flutterEngine: FlutterEngine) {
+         super.configureFlutterEngine(flutterEngine)
+@@ -54,6 +55,9 @@ class MainActivity: FlutterActivity() {
+         // Register Phone Calls Plugin
+         PhoneCallsPlugin.registerWith(flutterEngine, this)
+ 
++        // Read-only device calendars (CalendarContract) for meeting context
++        deviceCalendarPlugin = DeviceCalendarPlugin.register(flutterEngine, this)
++
+         // Register Native BLE Pigeon APIs
+         OmiBleManager.initialize(application)
+         getSharedPreferences("FlutterSharedPreferences", MODE_PRIVATE)
+@@ -164,6 +168,11 @@ class MainActivity: FlutterActivity() {
+         }
+     }
+ 
++    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
++        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
++        deviceCalendarPlugin?.onRequestPermissionsResult(requestCode, grantResults)
++    }
++
+     override fun onResume() {
+         super.onResume()
+         OmiBleManager.isAppForeground = true
+diff --git a/app/android/app/src/main/kotlin/com/friend/ios/DeviceCalendarPlugin.kt b/app/android/app/src/main/kotlin/com/friend/ios/DeviceCalendarPlugin.kt
+new file mode 100644
+index 00000000..3aac7d8f
+--- /dev/null
++++ b/app/android/app/src/main/kotlin/com/friend/ios/DeviceCalendarPlugin.kt
+@@ -0,0 +1,255 @@
++package com.friend.ios
++
++import android.Manifest
++import android.app.Activity
++import android.content.ContentUris
++import android.content.Context
++import android.content.pm.PackageManager
++import android.os.Handler
++import android.os.Looper
++import android.provider.CalendarContract
++import android.util.Log
++import androidx.core.app.ActivityCompat
++import androidx.core.content.ContextCompat
++import io.flutter.embedding.engine.FlutterEngine
++import io.flutter.plugin.common.MethodCall
++import io.flutter.plugin.common.MethodChannel
++import java.util.concurrent.Executors
++
++/**
++ * Read-only bridge from CalendarContract to Dart (`com.omi/device_calendar`).
++ *
++ * Returns the same normalized shapes as iOS `DeviceCalendarService.swift`:
++ * - `listCalendars` -> `[{id, title, accountName, sourceType, colorHex, isPrimary, kind}]`
++ * - `getEvents` -> `[{calendarEventId, calendarId, title, startTime, endTime, participants,
++ *   location, notes}]` with times in epoch milliseconds.
++ */
++class DeviceCalendarPlugin private constructor(
++    private val activity: Activity,
++) : MethodChannel.MethodCallHandler {
++
++    private val context: Context = activity.applicationContext
++    private val executor = Executors.newSingleThreadExecutor()
++    private val mainHandler = Handler(Looper.getMainLooper())
++    private val pendingPermissionResults = mutableListOf<MethodChannel.Result>()
++
++    companion object {
++        private const val TAG = "DeviceCalendarPlugin"
++        private const val CHANNEL = "com.omi/device_calendar"
++        const val PERMISSION_REQUEST_CODE = 47201
++        private const val HOLIDAY_OWNER_SUFFIX = "#holiday@group.v.calendar.google.com"
++        private const val BIRTHDAY_OWNER_SUFFIX = "#contacts@group.v.calendar.google.com"
++
++        fun register(flutterEngine: FlutterEngine, activity: Activity): DeviceCalendarPlugin {
++            val plugin = DeviceCalendarPlugin(activity)
++            MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL).setMethodCallHandler(plugin)
++            return plugin
++        }
++    }
++
++    override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
++        when (call.method) {
++            "hasPermission" -> result.success(hasPermission())
++            "requestPermission" -> requestPermission(result)
++            "listCalendars" -> runQuery(result) { listCalendars() }
++            "getEvents" -> {
++                val startMs = call.argument<Number>("startMs")?.toLong()
++                val endMs = call.argument<Number>("endMs")?.toLong()
++                if (startMs == null || endMs == null || endMs <= startMs) {
++                    result.error("bad_args", "startMs and endMs are required", null)
++                    return
++                }
++                val calendarIds = call.argument<List<String>>("calendarIds") ?: emptyList()
++                runQuery(result) { getEvents(startMs, endMs, calendarIds) }
++            }
++            else -> result.notImplemented()
++        }
++    }
++
++    private fun hasPermission(): Boolean =
++        ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CALENDAR) ==
++            PackageManager.PERMISSION_GRANTED
++
++    private fun requestPermission(result: MethodChannel.Result) {
++        if (hasPermission()) {
++            result.success(true)
++            return
++        }
++        pendingPermissionResults.add(result)
++        // One system dialog answers every caller waiting on it.
++        if (pendingPermissionResults.size == 1) {
++            ActivityCompat.requestPermissions(
++                activity,
++                arrayOf(Manifest.permission.READ_CALENDAR),
++                PERMISSION_REQUEST_CODE,
++            )
++        }
++    }
++
++    /** Returns true when the result belonged to this plugin. */
++    fun onRequestPermissionsResult(requestCode: Int, grantResults: IntArray): Boolean {
++        if (requestCode != PERMISSION_REQUEST_CODE) return false
++        val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
++        val waiting = pendingPermissionResults.toList()
++        pendingPermissionResults.clear()
++        waiting.forEach { it.success(granted) }
++        return true
++    }
++
++    private fun runQuery(result: MethodChannel.Result, query: () -> List<Map<String, Any?>>) {
++        if (!hasPermission()) {
++            result.success(emptyList<Map<String, Any?>>())
++            return
++        }
++        executor.execute {
++            try {
++                val rows = query()
++                mainHandler.post { result.success(rows) }
++            } catch (e: Exception) {
++                Log.w(TAG, "Calendar query failed: ${e.javaClass.simpleName}")
++                mainHandler.post { result.error("query_failed", e.javaClass.simpleName, null) }
++            }
++        }
++    }
++
++    private fun listCalendars(): List<Map<String, Any?>> {
++        val projection = arrayOf(
++            CalendarContract.Calendars._ID,
++            CalendarContract.Calendars.CALENDAR_DISPLAY_NAME,
++            CalendarContract.Calendars.ACCOUNT_NAME,
++            CalendarContract.Calendars.ACCOUNT_TYPE,
++            CalendarContract.Calendars.CALENDAR_COLOR,
++            CalendarContract.Calendars.IS_PRIMARY,
++            CalendarContract.Calendars.OWNER_ACCOUNT,
++        )
++        val calendars = mutableListOf<Map<String, Any?>>()
++        context.contentResolver.query(
++            CalendarContract.Calendars.CONTENT_URI,
++            projection,
++            "${CalendarContract.Calendars.VISIBLE} = 1",
++            null,
++            null,
++        )?.use { cursor ->
++            while (cursor.moveToNext()) {
++                val title = cursor.getString(1) ?: ""
++                val owner = cursor.getString(6) ?: ""
++                calendars.add(
++                    mapOf(
++                        "id" to cursor.getLong(0).toString(),
++                        "title" to title,
++                        "accountName" to (cursor.getString(2) ?: ""),
++                        "sourceType" to sourceType(cursor.getString(3)),
++                        "colorHex" to String.format("#%06X", cursor.getInt(4) and 0xFFFFFF),
++                        "isPrimary" to (cursor.getInt(5) == 1),
++                        "kind" to kind(title, owner),
++                    ),
++                )
++            }
++        }
++        return calendars
++    }
++
++    private fun getEvents(startMs: Long, endMs: Long, calendarIds: List<String>): List<Map<String, Any?>> {
++        val uriBuilder = CalendarContract.Instances.CONTENT_URI.buildUpon()
++        ContentUris.appendId(uriBuilder, startMs)
++        ContentUris.appendId(uriBuilder, endMs)
++        val projection = arrayOf(
++            CalendarContract.Instances.EVENT_ID,
++            CalendarContract.Instances.BEGIN,
++            CalendarContract.Instances.END,
++            CalendarContract.Instances.TITLE,
++            CalendarContract.Instances.ALL_DAY,
++            CalendarContract.Instances.STATUS,
++            CalendarContract.Instances.CALENDAR_ID,
++            CalendarContract.Instances.EVENT_LOCATION,
++            CalendarContract.Instances.DESCRIPTION,
++            CalendarContract.Instances.SELF_ATTENDEE_STATUS,
++        )
++        val ids = calendarIds.mapNotNull { it.toLongOrNull() }
++        val selection = if (ids.isEmpty()) null else
++            "${CalendarContract.Instances.CALENDAR_ID} IN (${ids.joinToString(",") { "?" }})"
++        val args = if (ids.isEmpty()) null else ids.map { it.toString() }.toTypedArray()
++
++        val events = mutableListOf<MutableMap<String, Any?>>()
++        val eventIds = mutableSetOf<Long>()
++        context.contentResolver.query(
++            uriBuilder.build(), projection, selection, args, "${CalendarContract.Instances.BEGIN} ASC",
++        )?.use { cursor ->
++            while (cursor.moveToNext()) {
++                val begin = cursor.getLong(1)
++                val end = cursor.getLong(2)
++                if (cursor.getInt(4) == 1 || end <= begin) continue
++                if (cursor.getInt(5) == CalendarContract.Events.STATUS_CANCELED) continue
++                if (cursor.getInt(9) == CalendarContract.Attendees.ATTENDEE_STATUS_DECLINED) continue
++                val eventId = cursor.getLong(0)
++                eventIds.add(eventId)
++                events.add(
++                    mutableMapOf(
++                        // Instances of a recurring event share EVENT_ID; BEGIN keeps each one distinct.
++                        "calendarEventId" to "$eventId@$begin",
++                        "eventId" to eventId,
++                        "calendarId" to cursor.getLong(6).toString(),
++                        "title" to (cursor.getString(3) ?: ""),
++                        "startTime" to begin,
++                        "endTime" to end,
++                        "location" to cursor.getString(7)?.takeIf { it.isNotBlank() },
++                        "notes" to cursor.getString(8)?.takeIf { it.isNotBlank() },
++                    ),
++                )
++            }
++        }
++        val attendees = attendeesFor(eventIds)
++        return events.map { event ->
++            val eventId = event.remove("eventId") as Long
++            event["participants"] = attendees[eventId] ?: emptyList<Map<String, String>>()
++            event
++        }
++    }
++
++    private fun attendeesFor(eventIds: Set<Long>): Map<Long, List<Map<String, String>>> {
++        if (eventIds.isEmpty()) return emptyMap()
++        val byEvent = mutableMapOf<Long, MutableList<Map<String, String>>>()
++        // Chunk the IN list so a busy calendar never exceeds SQLite's bound-argument limit.
++        eventIds.chunked(500).forEach { chunk ->
++            context.contentResolver.query(
++                CalendarContract.Attendees.CONTENT_URI,
++                arrayOf(
++                    CalendarContract.Attendees.EVENT_ID,
++                    CalendarContract.Attendees.ATTENDEE_NAME,
++                    CalendarContract.Attendees.ATTENDEE_EMAIL,
++                    CalendarContract.Attendees.ATTENDEE_TYPE,
++                ),
++                "${CalendarContract.Attendees.EVENT_ID} IN (${chunk.joinToString(",") { "?" }})",
++                chunk.map { it.toString() }.toTypedArray(),
++                null,
++            )?.use { cursor ->
++                while (cursor.moveToNext()) {
++                    if (cursor.getInt(3) == CalendarContract.Attendees.TYPE_RESOURCE) continue
++                    val entry = mutableMapOf<String, String>()
++                    cursor.getString(1)?.takeIf { it.isNotBlank() }?.let { entry["name"] = it }
++                    cursor.getString(2)?.takeIf { it.isNotBlank() }?.let { entry["email"] = it }
++                    if (entry.isNotEmpty()) byEvent.getOrPut(cursor.getLong(0)) { mutableListOf() }.add(entry)
++                }
++            }
++        }
++        return byEvent
++    }
++
++    private fun kind(title: String, ownerAccount: String): String {
++        val owner = ownerAccount.lowercase()
++        val lowerTitle = title.lowercase()
++        return when {
++            owner.endsWith(HOLIDAY_OWNER_SUFFIX) || lowerTitle.contains("holiday") -> "holiday"
++            owner.endsWith(BIRTHDAY_OWNER_SUFFIX) || lowerTitle.contains("birthday") -> "birthday"
++            else -> "standard"
++        }
++    }
++
++    private fun sourceType(accountType: String?): String = when (accountType) {
++        "com.google" -> "google"
++        "com.microsoft.exchange", "com.google.android.gm.exchange", "com.android.exchange" -> "exchange"
++        CalendarContract.ACCOUNT_TYPE_LOCAL -> "local"
++        null -> "other"
++        else -> accountType
++    }
++}
+diff --git a/app/lib/backend/http/api/calendar_meetings.dart b/app/lib/backend/http/api/calendar_meetings.dart
+new file mode 100644
+index 00000000..353e95b9
+--- /dev/null
++++ b/app/lib/backend/http/api/calendar_meetings.dart
+@@ -0,0 +1,64 @@
++// Typed HTTP upsert for device calendar meetings (`POST /v1/calendar/meetings`).
++// Classifies 4xx payload rejections separately from transient transport/server failures.
++import 'dart:convert';
++
++import 'package:omi/backend/http/api_result.dart';
++import 'package:omi/env/env.dart';
++import 'package:omi/utils/logger.dart';
++
++/// What happened to one `POST /v1/calendar/meetings` upsert.
++enum CalendarMeetingPostOutcome {
++  /// Stored or updated on the server.
++  stored,
++
++  /// The server refused this payload (4xx); resending the same bytes cannot succeed.
++  rejected,
++
++  /// Transport, auth or server failure; a later sync may retry.
++  failed,
++}
++
++/// Upserts one meeting keyed by `calendar_event_id` + `calendar_source`.
++Future<CalendarMeetingPostOutcome> postCalendarMeeting(Map<String, dynamic> payload, {bool Function()? canSend}) async {
++  final result = await executeApi<void>(
++    request: ApiRequest(
++      url: '${Env.apiBaseUrl}v1/calendar/meetings',
++      method: 'POST',
++      body: jsonEncode(payload),
++    ),
++    canSend: canSend,
++    decode: (_) {},
++  );
++  switch (result) {
++    case ApiSuccess<void>():
++      return CalendarMeetingPostOutcome.stored;
++    case ApiFailure<void>(:final problem):
++      final status = problem.statusCode;
++      Logger.debug('postCalendarMeeting error ${problem.kind} $status');
++      if (status != null && status >= 400 && status < 500 && status != 401 && status != 408 && status != 429) {
++        return CalendarMeetingPostOutcome.rejected;
++      }
++      return CalendarMeetingPostOutcome.failed;
++  }
++}
++
++/// Sends the device's complete event-ID snapshot for one window so the server can mark
++/// future meetings the device no longer has (deleted, canceled, deselected). True when accepted.
++Future<bool> reconcileDeviceCalendarMeetings(Map<String, dynamic> body, {bool Function()? canSend}) async {
++  final result = await executeApi<void>(
++    request: ApiRequest(
++      url: '${Env.apiBaseUrl}v1/calendar/meetings/reconcile',
++      method: 'POST',
++      body: jsonEncode(body),
++    ),
++    canSend: canSend,
++    decode: (_) {},
++  );
++  switch (result) {
++    case ApiSuccess<void>():
++      return true;
++    case ApiFailure<void>(:final problem):
++      Logger.debug('reconcileDeviceCalendarMeetings error ${problem.kind} ${problem.statusCode}');
++      return false;
++  }
++}
+diff --git a/app/lib/pages/settings/device_calendar_detail_page.dart b/app/lib/pages/settings/device_calendar_detail_page.dart
+new file mode 100644
+index 00000000..0bd09d17
+--- /dev/null
++++ b/app/lib/pages/settings/device_calendar_detail_page.dart
+@@ -0,0 +1,334 @@
++// Native device calendar settings page for EventKit (iOS) and CalendarContract (Android).
++// Owns permission onboarding, per-calendar selection, manual sync and disconnect without OAuth.
++import 'dart:async';
++
++import 'package:flutter/material.dart';
++
++import 'package:permission_handler/permission_handler.dart';
++import 'package:provider/provider.dart';
++
++import 'package:omi/pages/settings/integrations_page.dart';
++import 'package:omi/providers/integration_provider.dart';
++import 'package:omi/services/integrations/device_calendar_service.dart';
++import 'package:omi/ui/ui.dart';
++import 'package:omi/utils/l10n_extensions.dart';
++import 'package:omi/utils/platform/platform_manager.dart';
++
++/// Connect, choose and sync this phone's calendars (EventKit on iOS, CalendarContract on Android).
++class DeviceCalendarDetailPage extends StatefulWidget {
++  const DeviceCalendarDetailPage({super.key, this.service, this.openSettings});
++
++  /// Injected in tests; defaults to the app-wide [DeviceCalendarService].
++  final DeviceCalendarService? service;
++
++  /// Opens the OS settings page; defaults to `openAppSettings()`.
++  final Future<void> Function()? openSettings;
++
++  @override
++  State<DeviceCalendarDetailPage> createState() => _DeviceCalendarDetailPageState();
++}
++
++class _DeviceCalendarDetailPageState extends State<DeviceCalendarDetailPage> {
++  static const _app = IntegrationApp.deviceCalendar;
++
++  late final DeviceCalendarService _service = widget.service ?? DeviceCalendarService();
++  bool _loading = true;
++  bool _hasPermission = false;
++  List<DeviceCalendar> _calendars = const [];
++  Set<String> _selected = {};
++  bool _connecting = false;
++  bool _syncing = false;
++  bool _disconnecting = false;
++
++  @override
++  void initState() {
++    super.initState();
++    unawaited(_loadCalendars());
++  }
++
++  Future<void> _loadCalendars() async {
++    final hasPermission = await _service.hasPermission();
++    final calendars = hasPermission ? await _service.listCalendars() : const <DeviceCalendar>[];
++    final selected = calendars.isEmpty ? <String>{} : await _service.ensureSelection(calendars);
++    if (!mounted) return;
++    setState(() {
++      _hasPermission = hasPermission;
++      _calendars = calendars;
++      _selected = {...selected};
++      _loading = false;
++    });
++  }
++
++  Future<void> _connect() async {
++    if (_connecting) return;
++    setState(() => _connecting = true);
++    final provider = context.read<IntegrationProvider>();
++    PlatformManager.instance.analytics.integrationConnectAttempted(integrationName: _app.displayName);
++    try {
++      if (!await _service.requestPermission()) {
++        PlatformManager.instance.analytics.integrationConnectFailed(integrationName: _app.displayName);
++        if (mounted) OmiFeedback.error(context, 'Calendar access is off. Turn it on in Settings.');
++        return;
++      }
++      await _loadCalendars();
++      final saved = await provider.saveConnection(_app.key, {});
++      if (!mounted) return;
++      if (!saved) {
++        PlatformManager.instance.analytics.integrationConnectFailed(integrationName: _app.displayName);
++        OmiFeedback.error(context, context.l10n.connectionErrorDesc);
++        return;
++      }
++      PlatformManager.instance.analytics.integrationConnectSucceeded(integrationName: _app.displayName);
++      OmiFeedback.confirm(context, context.l10n.connectedToApp(_app.displayName));
++      unawaited(_service.syncUpcomingMeetingsToBackend(force: true));
++    } finally {
++      if (mounted) setState(() => _connecting = false);
++    }
++  }
++
++  Future<void> _toggle(String id, bool value) async {
++    setState(() => value ? _selected.add(id) : _selected.remove(id));
++    await _service.saveSelectedCalendarIds({..._selected});
++  }
++
++  Future<void> _syncNow() async {
++    if (_syncing) return;
++    setState(() => _syncing = true);
++    final result = await _service.syncUpcomingMeetingsToBackend(force: true);
++    if (!mounted) return;
++    setState(() => _syncing = false);
++    switch (result) {
++      case DeviceCalendarSyncResult.synced:
++        OmiFeedback.confirm(context, 'Calendar synced');
++      case DeviceCalendarSyncResult.noPermission:
++        OmiFeedback.error(context, 'Calendar access is off. Turn it on in Settings.');
++      case DeviceCalendarSyncResult.partial:
++      case DeviceCalendarSyncResult.failed:
++      case DeviceCalendarSyncResult.unavailable:
++      case DeviceCalendarSyncResult.notConnected:
++        OmiFeedback.error(context, context.l10n.connectionErrorDesc);
++      case DeviceCalendarSyncResult.throttled:
++      case DeviceCalendarSyncResult.inFlight:
++        break;
++    }
++  }
++
++  Future<void> _disconnect() async {
++    final confirmed = await showOmiConfirm(
++      context,
++      title: context.l10n.disconnectAppTitle(_app.displayName),
++      message: context.l10n.disconnectAppMessage(_app.displayName),
++      confirmLabel: context.l10n.disconnect,
++      destructive: true,
++    );
++    if (!confirmed || !mounted) return;
++    final provider = context.read<IntegrationProvider>();
++    setState(() => _disconnecting = true);
++    final success = await provider.deleteConnection(_app.key);
++    if (success) await _service.clearLocalState();
++    if (!mounted) return;
++    setState(() {
++      _disconnecting = false;
++      if (success) _selected = {};
++    });
++    if (success) {
++      PlatformManager.instance.analytics.integrationDisconnected(integrationName: _app.displayName);
++      OmiFeedback.confirm(context, context.l10n.disconnectedFrom(_app.displayName));
++    } else {
++      OmiFeedback.error(context, context.l10n.failedToDisconnect);
++    }
++  }
++
++  // "Apple Calendar" is a product name and stays untranslated.
++  String get _title =>
++      Theme.of(context).platform == TargetPlatform.iOS ? _app.displayName : 'Device Calendar';
++
++  @override
++  Widget build(BuildContext context) {
++    final connected = context.watch<IntegrationProvider>().isAppConnected(_app);
++    return Scaffold(
++      appBar: AppBar(leading: const OmiBackButton()),
++      body: SafeArea(
++        child: Padding(
++          padding: const EdgeInsets.fromLTRB(OmiSpacing.lg, 0, OmiSpacing.lg, OmiSpacing.lg),
++          child: connected ? _connectedBody() : _disconnectedBody(),
++        ),
++      ),
++    );
++  }
++
++  Widget _header({required bool connected}) {
++    return Column(
++      children: [
++        Container(
++          key: const ValueKey('device_calendar_icon'),
++          width: 64,
++          height: 64,
++          decoration: BoxDecoration(color: OmiColors.surface2, borderRadius: OmiRadius.lgAll),
++          child: Icon(_app.icon, color: _app.iconColor, size: 34),
++        ),
++        const SizedBox(height: OmiSpacing.lg),
++        Text(_title, style: OmiType.title2, textAlign: TextAlign.center),
++        const SizedBox(height: OmiSpacing.xs),
++        if (connected)
++          Row(
++            mainAxisAlignment: MainAxisAlignment.center,
++            children: [
++              Container(
++                width: 8,
++                height: 8,
++                decoration: BoxDecoration(color: OmiColors.success, shape: BoxShape.circle),
++              ),
++              const SizedBox(width: 6),
++              Text(
++                context.l10n.connected,
++                style: OmiType.footnote.copyWith(color: OmiColors.success, fontWeight: FontWeight.w500),
++              ),
++            ],
++          )
++        else
++          Text(
++            'Sync calendars from this device for meeting notes and chat.',
++            style: OmiType.subhead.copyWith(color: OmiColors.textSecondary),
++            textAlign: TextAlign.center,
++          ),
++      ],
++    );
++  }
++
++  Widget _disconnectedBody() {
++    return Column(
++      children: [
++        Expanded(child: Center(child: _header(connected: false))),
++        OmiButton(
++          key: const ValueKey('device_calendar_connect'),
++          label: context.l10n.connect,
++          onPressed: _connect,
++          isLoading: _connecting,
++          expand: true,
++        ),
++      ],
++    );
++  }
++
++  Widget _connectedBody() {
++    return Column(
++      children: [
++        Expanded(
++          child: ListView(
++            children: [
++              const SizedBox(height: OmiSpacing.lg),
++              _header(connected: true),
++              const SizedBox(height: OmiSpacing.xl),
++              if (_loading)
++                const Center(child: OmiSpinner())
++              else if (!_hasPermission)
++                _accessOff()
++              else if (_calendars.isEmpty)
++                Text(
++                  'No calendars on this device.',
++                  style: OmiType.subhead.copyWith(color: OmiColors.textSecondary),
++                  textAlign: TextAlign.center,
++                )
++              else
++                ..._calendarGroups(),
++            ],
++          ),
++        ),
++        const SizedBox(height: OmiSpacing.md),
++        OmiButton.secondary(
++          key: const ValueKey('device_calendar_sync_now'),
++          label: context.l10n.syncNow,
++          onPressed: _hasPermission && !_disconnecting ? _syncNow : null,
++          isLoading: _syncing,
++          expand: true,
++        ),
++        const SizedBox(height: OmiSpacing.sm),
++        OmiButton.destructive(
++          key: const ValueKey('device_calendar_disconnect'),
++          label: context.l10n.disconnect,
++          onPressed: _syncing ? null : () => unawaited(_disconnect()),
++          isLoading: _disconnecting,
++          expand: true,
++        ),
++      ],
++    );
++  }
++
++  Widget _accessOff() {
++    return Column(
++      children: [
++        Text(
++          'Calendar access is off. Turn it on in Settings.',
++          style: OmiType.subhead.copyWith(color: OmiColors.textSecondary),
++          textAlign: TextAlign.center,
++        ),
++        const SizedBox(height: OmiSpacing.md),
++        OmiButton.tertiary(
++          label: context.l10n.openSettings,
++          onPressed: () async {
++            await (widget.openSettings ?? openAppSettings)();
++          },
++        ),
++      ],
++    );
++  }
++
++  List<Widget> _calendarGroups() {
++    final groups = <String, List<DeviceCalendar>>{};
++    for (final calendar in _calendars) {
++      groups.putIfAbsent(calendar.accountName, () => []).add(calendar);
++    }
++    final widgets = <Widget>[];
++    for (final entry in groups.entries) {
++      if (widgets.isNotEmpty) widgets.add(const SizedBox(height: OmiSpacing.lg));
++      widgets.add(
++        OmiSettingsGroup(
++          header: entry.key.isEmpty ? 'On this device' : entry.key,
++          children: [
++            for (final calendar in entry.value)
++              Padding(
++                padding: const EdgeInsets.symmetric(horizontal: OmiSpacing.md, vertical: OmiSpacing.xxs),
++                child: Row(
++                  children: [
++                    Expanded(
++                      child: OmiCheckboxRow(
++                        key: ValueKey('device_calendar_${calendar.id}'),
++                        label: calendar.title.isEmpty ? calendar.id : calendar.title,
++                        value: _selected.contains(calendar.id),
++                        onChanged: (value) => unawaited(_toggle(calendar.id, value)),
++                      ),
++                    ),
++                    _ColorDot(calendar.colorHex),
++                  ],
++                ),
++              ),
++          ],
++        ),
++      );
++    }
++    return widgets;
++  }
++}
++
++/// The calendar's own colour, as the OS shows it.
++class _ColorDot extends StatelessWidget {
++  const _ColorDot(this.hex);
++
++  final String hex;
++
++  @override
++  Widget build(BuildContext context) {
++    final value = int.tryParse(hex.replaceFirst('#', ''), radix: 16);
++    if (value == null) return const SizedBox.shrink();
++    final color = Color(0xFF000000 | value); // omi-ux-allow: color-literal -- OS calendar color
++    return Container(
++      width: 10,
++      height: 10,
++      decoration: BoxDecoration(
++        color: color,
++        shape: BoxShape.circle,
++      ),
++    );
++  }
++}
+diff --git a/app/lib/pages/settings/integrations_page.dart b/app/lib/pages/settings/integrations_page.dart
+index 2357ecd4..940ad1e0 100644
+--- a/app/lib/pages/settings/integrations_page.dart
++++ b/app/lib/pages/settings/integrations_page.dart
+@@ -1,5 +1,6 @@
+ import 'dart:async';
+ 
++import 'package:flutter/foundation.dart';
+ import 'package:flutter/material.dart';
+ 
+ import 'package:provider/provider.dart';
+@@ -12,6 +13,7 @@ import 'package:omi/pages/apps/explore_install_page.dart';
+ import 'package:omi/providers/app_provider.dart';
+ import 'package:omi/pages/settings/apple_health_detail_page.dart';
+ import 'package:omi/pages/settings/chat_apps/chat_apps_page.dart';
++import 'package:omi/pages/settings/device_calendar_detail_page.dart';
+ import 'package:omi/pages/settings/integration_selection_card.dart';
+ import 'package:omi/pages/settings/google_calendar_selection_page.dart';
+ import 'package:omi/pages/settings/task_integrations_page.dart';
+@@ -28,7 +30,7 @@ import 'package:omi/utils/other/temp.dart';
+ import 'package:omi/utils/platform/platform_manager.dart';
+ import 'package:omi/widgets/shimmer_with_timeout.dart';
+ 
+-enum IntegrationApp { appleHealth, googleCalendar, gmail }
++enum IntegrationApp { deviceCalendar, appleHealth, googleCalendar, gmail }
+ 
+ enum _IntegrationAuthOutcome { alreadyAuthenticated, cancelled, started, failed }
+ 
+@@ -41,6 +43,8 @@ extension IntegrationAppExtension on IntegrationApp {
+         return 'Gmail';
+       case IntegrationApp.appleHealth:
+         return 'Apple Health';
++      case IntegrationApp.deviceCalendar:
++        return defaultTargetPlatform == TargetPlatform.iOS ? 'Apple Calendar' : 'Device Calendar';
+     }
+   }
+ 
+@@ -52,6 +56,7 @@ extension IntegrationAppExtension on IntegrationApp {
+       case IntegrationApp.googleCalendar:
+         return 'Gmail and Google Calendar';
+       case IntegrationApp.appleHealth:
++      case IntegrationApp.deviceCalendar:
+         return displayName;
+     }
+   }
+@@ -64,6 +69,8 @@ extension IntegrationAppExtension on IntegrationApp {
+         return 'gmail';
+       case IntegrationApp.appleHealth:
+         return 'apple_health';
++      case IntegrationApp.deviceCalendar:
++        return 'device_calendar';
+     }
+   }
+ 
+@@ -78,6 +85,8 @@ extension IntegrationAppExtension on IntegrationApp {
+       case IntegrationApp.appleHealth:
+         // Use logo from assets - file is apple-health-logo.png
+         return 'assets/integration_app_logos/apple-health-logo.png';
++      case IntegrationApp.deviceCalendar:
++        return null;
+     }
+   }
+ 
+@@ -89,6 +98,8 @@ extension IntegrationAppExtension on IntegrationApp {
+         return Icons.mail;
+       case IntegrationApp.appleHealth:
+         return Icons.favorite; // Heart icon for health
++      case IntegrationApp.deviceCalendar:
++        return Icons.calendar_month_rounded;
+     }
+   }
+ 
+@@ -100,6 +111,19 @@ extension IntegrationAppExtension on IntegrationApp {
+         return const Color(0xFFEA4335); // omi-ux-allow: color-literal -- third-party brand colour
+       case IntegrationApp.appleHealth:
+         return const Color(0xFFFF2D55); // omi-ux-allow: color-literal -- third-party brand colour
++      case IntegrationApp.deviceCalendar:
++        return OmiColors.textPrimary;
++    }
++  }
++
++  bool get isListed {
++    switch (this) {
++      case IntegrationApp.deviceCalendar:
++        return defaultTargetPlatform == TargetPlatform.iOS || defaultTargetPlatform == TargetPlatform.android;
++      case IntegrationApp.appleHealth:
++      case IntegrationApp.googleCalendar:
++      case IntegrationApp.gmail:
++        return true;
+     }
+   }
+ 
+@@ -251,6 +275,16 @@ class _IntegrationsPageState extends State<IntegrationsPage> with WidgetsBinding
+         return;
+       }
+ 
++      if (app == IntegrationApp.deviceCalendar) {
++        await _openDeviceCalendarDetail();
++        if (mounted && context.read<IntegrationProvider>().isAppConnected(app)) {
++          attempt.complete(ProductOutcome.success);
++        } else {
++          attempt.complete(ProductOutcome.cancelled);
++        }
++        return;
++      }
++
+       if (app == IntegrationApp.appleHealth) {
+         await _openAppleHealthDetail();
+         if (mounted && context.read<IntegrationProvider>().isAppConnected(app)) {
+@@ -294,6 +328,11 @@ class _IntegrationsPageState extends State<IntegrationsPage> with WidgetsBinding
+     if (mounted) await _loadFromBackend();
+   }
+ 
++  Future<void> _openDeviceCalendarDetail() async {
++    await routeToPage(context, const DeviceCalendarDetailPage());
++    if (mounted) await _loadFromBackend();
++  }
++
+   Future<_IntegrationAuthOutcome> _handleAuthFlow(
+     IntegrationApp app,
+     bool isAuthenticated,
+@@ -466,6 +505,15 @@ class _IntegrationsPageState extends State<IntegrationsPage> with WidgetsBinding
+                 return;
+               }
+ 
++              if (app == IntegrationApp.deviceCalendar) {
++                if (isConnected) {
++                  _openDeviceCalendarDetail();
++                } else {
++                  _connectApp(app);
++                }
++                return;
++              }
++
+               if (isConnected) {
+                 // Show disconnect dialog
+                 _disconnectApp(app);
+@@ -544,7 +592,7 @@ class _IntegrationsPageState extends State<IntegrationsPage> with WidgetsBinding
+                     ),
+                   ]),
+                   const SizedBox(height: OmiSpacing.md),
+-                  ...IntegrationApp.values.map((app) => _buildAppTile(app, isLoading)),
++                  ...IntegrationApp.values.where((app) => app.isListed).map((app) => _buildAppTile(app, isLoading)),
+                   Padding(
+                     padding: const EdgeInsets.symmetric(vertical: OmiSpacing.xs),
+                     child: Divider(color: OmiColors.border, thickness: 1),
+diff --git a/app/lib/services/integrations/device_calendar_service.dart b/app/lib/services/integrations/device_calendar_service.dart
+new file mode 100644
+index 00000000..0695984a
+--- /dev/null
++++ b/app/lib/services/integrations/device_calendar_service.dart
+@@ -0,0 +1,492 @@
++// Native device calendar sync service over com.omi/device_calendar (EventKit / CalendarContract).
++// Owns local selection, content-hash dedupe and throttled foreground upserts to /v1/calendar/meetings.
++import 'dart:async';
++import 'dart:convert';
++import 'dart:io';
++
++import 'package:crypto/crypto.dart';
++import 'package:flutter/foundation.dart';
++import 'package:flutter/services.dart';
++
++import 'package:omi/backend/http/api/calendar_meetings.dart';
++import 'package:omi/backend/preferences.dart';
++import 'package:omi/utils/logger.dart';
++
++/// A calendar on this device, as reported by EventKit (iOS) or CalendarContract (Android).
++@immutable
++class DeviceCalendar {
++  const DeviceCalendar({
++    required this.id,
++    required this.title,
++    this.accountName = '',
++    this.sourceType = '',
++    this.colorHex = '',
++    this.isPrimary = false,
++    this.kind = 'standard',
++  });
++
++  final String id;
++  final String title;
++  final String accountName;
++  final String sourceType;
++  final String colorHex;
++  final bool isPrimary;
++
++  /// `standard`, `holiday` or `birthday`.
++  final String kind;
++
++  /// Holiday and birthday calendars hold no meetings, so first connect leaves them off.
++  bool get selectedByDefault => kind == 'standard';
++
++  static DeviceCalendar? fromMap(Object? raw) {
++    if (raw is! Map) return null;
++    final id = raw['id'];
++    if (id is! String || id.isEmpty) return null;
++    return DeviceCalendar(
++      id: id,
++      title: (raw['title'] as Object?)?.toString() ?? '',
++      accountName: (raw['accountName'] as Object?)?.toString() ?? '',
++      sourceType: (raw['sourceType'] as Object?)?.toString() ?? '',
++      colorHex: (raw['colorHex'] as Object?)?.toString() ?? '',
++      isPrimary: raw['isPrimary'] == true,
++      kind: (raw['kind'] as Object?)?.toString() ?? 'standard',
++    );
++  }
++}
++
++@immutable
++class DeviceCalendarParticipant {
++  const DeviceCalendarParticipant({this.name, this.email});
++
++  final String? name;
++  final String? email;
++
++  Map<String, dynamic> toJson() => {if (name != null) 'name': name, if (email != null) 'email': email};
++}
++
++/// One timed occurrence read from a device calendar.
++@immutable
++class DeviceCalendarEvent {
++  const DeviceCalendarEvent({
++    required this.calendarEventId,
++    required this.calendarId,
++    required this.title,
++    required this.startTime,
++    required this.endTime,
++    this.participants = const [],
++    this.meetingLink,
++    this.platform,
++    this.notes,
++  });
++
++  /// Longest notes body sent to the server; calendar invites can carry pages of boilerplate.
++  static const maxNotesLength = 2000;
++
++  final String calendarEventId;
++  final String calendarId;
++  final String title;
++  final DateTime startTime;
++  final DateTime endTime;
++  final List<DeviceCalendarParticipant> participants;
++  final String? meetingLink;
++  final String? platform;
++  final String? notes;
++
++  static DeviceCalendarEvent? fromMap(Object? raw) {
++    if (raw is! Map) return null;
++    final id = raw['calendarEventId'];
++    final start = raw['startTime'];
++    final end = raw['endTime'];
++    if (id is! String || id.isEmpty || start is! num || end is! num || end <= start) return null;
++
++    final participants = <DeviceCalendarParticipant>[];
++    final rawParticipants = raw['participants'];
++    if (rawParticipants is List) {
++      for (final item in rawParticipants) {
++        if (item is! Map) continue;
++        final name = _nonEmpty(item['name']);
++        final email = _nonEmpty(item['email']);
++        if (name == null && email == null) continue;
++        participants.add(DeviceCalendarParticipant(name: name, email: email));
++      }
++    }
++
++    final notes = _nonEmpty(raw['notes']);
++    final location = _nonEmpty(raw['location']);
++    final link = MeetingLink.find([_nonEmpty(raw['meetingLink']), location, notes]);
++    return DeviceCalendarEvent(
++      calendarEventId: id,
++      calendarId: (raw['calendarId'] as Object?)?.toString() ?? '',
++      title: (raw['title'] as Object?)?.toString() ?? '',
++      startTime: DateTime.fromMillisecondsSinceEpoch(start.toInt(), isUtc: true),
++      endTime: DateTime.fromMillisecondsSinceEpoch(end.toInt(), isUtc: true),
++      participants: participants,
++      meetingLink: link?.url ?? _nonEmpty(raw['meetingLink']),
++      platform: _nonEmpty(raw['platform']) ?? link?.platform,
++      notes: notes == null || notes.length <= maxNotesLength ? notes : notes.substring(0, maxNotesLength),
++    );
++  }
++
++  /// Body for `POST /v1/calendar/meetings`.
++  Map<String, dynamic> toMeetingPayload(String calendarSource) => {
++        'calendar_event_id': calendarEventId,
++        'calendar_source': calendarSource,
++        'title': title,
++        'start_time': startTime.toUtc().toIso8601String(),
++        'end_time': endTime.toUtc().toIso8601String(),
++        'platform': platform,
++        'meeting_link': meetingLink,
++        'participants': participants.map((p) => p.toJson()).toList(),
++        'notes': notes,
++      };
++
++  static String? _nonEmpty(Object? value) {
++    if (value == null) return null;
++    final text = value.toString().trim();
++    return text.isEmpty ? null : text;
++  }
++}
++
++/// A video-call link found in an event's URL, location or notes.
++@immutable
++class MeetingLink {
++  const MeetingLink(this.url, this.platform);
++
++  final String url;
++  final String platform;
++
++  static final _patterns = <(RegExp, String)>[
++    (RegExp(r'https://[\w.-]*zoom\.us/(?:j|my|w)/[^\s<>"]+', caseSensitive: false), 'Zoom'),
++    (RegExp(r'https://meet\.google\.com/[a-z0-9-]+', caseSensitive: false), 'Google Meet'),
++    (RegExp(r'https://teams\.(?:microsoft|live)\.com/[^\s<>"]+', caseSensitive: false), 'Microsoft Teams'),
++    (RegExp(r'https://[\w.-]*webex\.com/[^\s<>"]+', caseSensitive: false), 'Webex'),
++  ];
++
++  static MeetingLink? find(Iterable<String?> texts) {
++    for (final text in texts) {
++      if (text == null) continue;
++      for (final (pattern, platform) in _patterns) {
++        final match = pattern.firstMatch(text);
++        if (match != null) return MeetingLink(match.group(0)!, platform);
++      }
++    }
++    return null;
++  }
++}
++
++enum DeviceCalendarSyncResult { synced, partial, throttled, inFlight, notConnected, noPermission, unavailable, failed }
++
++typedef DeviceCalendarReconciler = Future<bool> Function(Map<String, dynamic> body, {bool Function()? canSend});
++typedef DeviceCalendarInvoke = Future<Object?> Function(String method, [Object? arguments]);
++typedef DeviceCalendarMeetingPoster = Future<CalendarMeetingPostOutcome> Function(Map<String, dynamic> payload,
++    {bool Function()? canSend});
++
++/// Read-only device calendars (EventKit / CalendarContract) synced into `calendar_meetings`,
++/// which meeting notes and Omi chat already read.
++///
++/// Sync never blocks capture: every failure is logged and returned as a result value.
++/// Implicit state is keyed explicitly: sync fingerprints and the throttle clock are stored
++/// with the owning uid and reset when a different account signs in.
++class DeviceCalendarService {
++  static const channelName = 'com.omi/device_calendar';
++  static const integrationKey = 'device_calendar';
++  static const selectedIdsKey = 'device_calendar_selected_ids';
++  static const selectionInitializedKey = 'device_calendar_selection_initialized';
++  static const syncStateKey = 'device_calendar_sync_state';
++  static const syncInterval = Duration(minutes: 15);
++  static const maxConcurrentPosts = 3;
++
++  static final DeviceCalendarService _instance = DeviceCalendarService._(
++    invoke: _invokeChannel,
++    postMeeting: postCalendarMeeting,
++    reconcile: reconcileDeviceCalendarMeetings,
++    isAvailable: () => Platform.isIOS || Platform.isAndroid,
++    calendarSource: () => Platform.isIOS ? 'ios_calendar' : 'android_calendar',
++    now: DateTime.now,
++  );
++
++  factory DeviceCalendarService() => _instance;
++
++  DeviceCalendarService._({
++    required DeviceCalendarInvoke invoke,
++    required DeviceCalendarMeetingPoster postMeeting,
++    required DeviceCalendarReconciler reconcile,
++    required bool Function() isAvailable,
++    required String Function() calendarSource,
++    required DateTime Function() now,
++  })  : _invoke = invoke,
++        _postMeeting = postMeeting,
++        _reconcile = reconcile,
++        _isAvailable = isAvailable,
++        _calendarSource = calendarSource,
++        _now = now;
++
++  @visibleForTesting
++  factory DeviceCalendarService.forTesting({
++    required DeviceCalendarInvoke invoke,
++    required DeviceCalendarMeetingPoster postMeeting,
++    DeviceCalendarReconciler? reconcile,
++    bool available = true,
++    String calendarSource = 'ios_calendar',
++    DateTime Function()? now,
++  }) =>
++      DeviceCalendarService._(
++        invoke: invoke,
++        postMeeting: postMeeting,
++        reconcile: reconcile ?? (_, {canSend}) async => true,
++        isAvailable: () => available,
++        calendarSource: () => calendarSource,
++        now: now ?? DateTime.now,
++      );
++
++  static const _channel = MethodChannel(channelName);
++  static Future<Object?> _invokeChannel(String method, [Object? arguments]) =>
++      _channel.invokeMethod<Object?>(method, arguments);
++
++  final DeviceCalendarInvoke _invoke;
++  final DeviceCalendarMeetingPoster _postMeeting;
++  final DeviceCalendarReconciler _reconcile;
++  final bool Function() _isAvailable;
++  final String Function() _calendarSource;
++  final DateTime Function() _now;
++  Future<DeviceCalendarSyncResult>? _inFlight;
++
++  bool get isAvailable => _isAvailable();
++
++  /// `calendar_source` for stored meetings.
++  String get calendarSource => _calendarSource();
++
++  /// Mirrors the connection flag [IntegrationProvider] persists for this key.
++  bool get isConnected => SharedPreferencesUtil().getBool('${integrationKey}_connected');
++
++  Future<bool> hasPermission() async {
++    if (!isAvailable) return false;
++    try {
++      return await _invoke('hasPermission') == true;
++    } catch (e) {
++      Logger.debug('Device calendar permission check failed: $e');
++      return false;
++    }
++  }
++
++  Future<bool> requestPermission() async {
++    if (!isAvailable) return false;
++    try {
++      return await _invoke('requestPermission') == true;
++    } catch (e) {
++      Logger.debug('Device calendar permission request failed: $e');
++      return false;
++    }
++  }
++
++  Future<List<DeviceCalendar>> listCalendars() async {
++    if (!isAvailable) return const [];
++    try {
++      final raw = await _invoke('listCalendars');
++      if (raw is! List) return const [];
++      return raw.map(DeviceCalendar.fromMap).whereType<DeviceCalendar>().toList(growable: false);
++    } catch (e) {
++      Logger.debug('Device calendar list failed: $e');
++      return const [];
++    }
++  }
++
++  /// Timed, non-cancelled events overlapping [start, end) in [calendarIds].
++  Future<List<DeviceCalendarEvent>> getEvents({
++    required DateTime start,
++    required DateTime end,
++    required Iterable<String> calendarIds,
++  }) async {
++    final ids = calendarIds.toList(growable: false);
++    if (!isAvailable || ids.isEmpty || !end.isAfter(start)) return const [];
++    final raw = await _invoke('getEvents', {
++      'startMs': start.millisecondsSinceEpoch,
++      'endMs': end.millisecondsSinceEpoch,
++      'calendarIds': ids,
++    });
++    if (raw is! List) return const [];
++    return raw.map(DeviceCalendarEvent.fromMap).whereType<DeviceCalendarEvent>().toList(growable: false);
++  }
++
++  /// The saved selection, or null before the first connect chose one.
++  Set<String>? get selectedCalendarIds {
++    final prefs = SharedPreferencesUtil();
++    if (!prefs.getBool(selectionInitializedKey)) return null;
++    return prefs.getStringList(selectedIdsKey).toSet();
++  }
++
++  Future<void> saveSelectedCalendarIds(Set<String> ids) async {
++    final prefs = SharedPreferencesUtil();
++    await prefs.saveStringList(selectedIdsKey, ids.toList()..sort());
++    await prefs.saveBool(selectionInitializedKey, true);
++  }
++
++  /// Every non-holiday, non-birthday calendar; all of them when that filter leaves none.
++  static Set<String> defaultSelection(List<DeviceCalendar> calendars) {
++    final preferred = calendars.where((c) => c.selectedByDefault).map((c) => c.id).toSet();
++    return preferred.isNotEmpty ? preferred : calendars.map((c) => c.id).toSet();
++  }
++
++  /// Returns the saved selection, saving [defaultSelection] the first time.
++  Future<Set<String>> ensureSelection(List<DeviceCalendar> calendars) async {
++    final saved = selectedCalendarIds;
++    if (saved != null) return saved;
++    final initial = defaultSelection(calendars);
++    await saveSelectedCalendarIds(initial);
++    return initial;
++  }
++
++  /// Forgets the selection and sync history (on disconnect).
++  Future<void> clearLocalState() async {
++    final prefs = SharedPreferencesUtil();
++    await prefs.remove(selectedIdsKey);
++    await prefs.remove(selectionInitializedKey);
++    await prefs.remove(syncStateKey);
++  }
++
++  /// Foreground hook: syncs when connected and the last attempt is older than [syncInterval].
++  Future<DeviceCalendarSyncResult> syncIfDue() async {
++    if (!isAvailable) return DeviceCalendarSyncResult.unavailable;
++    if (!isConnected) return DeviceCalendarSyncResult.notConnected;
++    return syncUpcomingMeetingsToBackend();
++  }
++
++  /// Upserts events from [pastDays] ago to [futureDays] ahead into `POST /v1/calendar/meetings`.
++  ///
++  /// Only events whose payload changed since the last successful post are sent, at most
++  /// [maxConcurrentPosts] at a time, and at most once per [syncInterval] unless [force].
++  Future<DeviceCalendarSyncResult> syncUpcomingMeetingsToBackend({
++    int pastDays = 1,
++    int futureDays = 14,
++    bool force = false,
++  }) {
++    final running = _inFlight;
++    if (running != null) return force ? running : Future.value(DeviceCalendarSyncResult.inFlight);
++    final started = _sync(pastDays: pastDays, futureDays: futureDays, force: force);
++    _inFlight = started;
++    return started.whenComplete(() {
++      if (identical(_inFlight, started)) _inFlight = null;
++    });
++  }
++
++  Future<DeviceCalendarSyncResult> _sync({required int pastDays, required int futureDays, required bool force}) async {
++    try {
++      if (!isAvailable) return DeviceCalendarSyncResult.unavailable;
++      final uid = SharedPreferencesUtil().uid;
++      if (uid.isEmpty) return DeviceCalendarSyncResult.notConnected;
++      final state = _SyncState.load(uid);
++      final now = _now();
++      if (!force &&
++          state.lastAttemptMs > 0 &&
++          now.millisecondsSinceEpoch - state.lastAttemptMs < syncInterval.inMilliseconds) {
++        return DeviceCalendarSyncResult.throttled;
++      }
++      if (!await hasPermission()) return DeviceCalendarSyncResult.noPermission;
++
++      // The throttle clock moves before any network work, so a failing server is not retried on every resume.
++      state.lastAttemptMs = now.millisecondsSinceEpoch;
++      await state.save();
++
++      final selected = selectedCalendarIds ?? await ensureSelection(await listCalendars());
++      final events = await getEvents(
++        start: now.subtract(Duration(days: pastDays)),
++        end: now.add(Duration(days: futureDays)),
++        calendarIds: selected,
++      );
++
++      final source = calendarSource;
++      final pending = <(String, String, Map<String, dynamic>)>[];
++      final liveIds = <String>{};
++      for (final event in events) {
++        liveIds.add(event.calendarEventId);
++        final payload = event.toMeetingPayload(source);
++        final fingerprint = sha1.convert(utf8.encode(jsonEncode(payload))).toString();
++        if (state.fingerprints[event.calendarEventId] == fingerprint) continue;
++        pending.add((event.calendarEventId, fingerprint, payload));
++      }
++      // Events that left the window no longer need a fingerprint; this keeps the map bounded.
++      state.fingerprints.removeWhere((id, _) => !liveIds.contains(id));
++
++      bool isCurrent() => SharedPreferencesUtil().uid == uid;
++      var failed = 0;
++      var next = 0;
++      Future<void> worker() async {
++        while (next < pending.length && isCurrent()) {
++          final (id, fingerprint, payload) = pending[next++];
++          CalendarMeetingPostOutcome outcome;
++          try {
++            outcome = await _postMeeting(payload, canSend: isCurrent);
++          } catch (e) {
++            Logger.debug('Device calendar meeting post failed: $e');
++            outcome = CalendarMeetingPostOutcome.failed;
++          }
++          if (outcome == CalendarMeetingPostOutcome.failed) {
++            failed++;
++          } else {
++            state.fingerprints[id] = fingerprint;
++          }
++        }
++      }
++
++      await Future.wait(
++        List.generate(
++          pending.isEmpty ? 0 : (pending.length < maxConcurrentPosts ? pending.length : maxConcurrentPosts),
++          (_) => worker(),
++        ),
++      );
++      if (!isCurrent()) return DeviceCalendarSyncResult.failed;
++      // The snapshot is complete for the window, so the server can mark future meetings the
++      // device no longer has. Best effort: a failure leaves them until the next sync.
++      try {
++        await _reconcile({
++          'calendar_source': source,
++          'window_start': now.toUtc().toIso8601String(),
++          'window_end': now.add(Duration(days: futureDays)).toUtc().toIso8601String(),
++          'live_event_ids': liveIds.toList(),
++        }, canSend: isCurrent);
++      } catch (e) {
++        Logger.debug('Device calendar reconcile failed: ${e.runtimeType}');
++      }
++      await state.save();
++      if (failed == 0) return DeviceCalendarSyncResult.synced;
++      return failed == pending.length ? DeviceCalendarSyncResult.failed : DeviceCalendarSyncResult.partial;
++    } catch (e) {
++      Logger.debug('Device calendar sync failed: ${e.runtimeType}');
++      return DeviceCalendarSyncResult.failed;
++    }
++  }
++}
++
++/// Per-account sync bookkeeping: the throttle clock and a payload fingerprint per event.
++class _SyncState {
++  _SyncState(this.uid, this.lastAttemptMs, this.fingerprints);
++
++  final String uid;
++  int lastAttemptMs;
++  final Map<String, String> fingerprints;
++
++  static _SyncState load(String uid) {
++    final raw = SharedPreferencesUtil().getString(DeviceCalendarService.syncStateKey);
++    if (raw.isNotEmpty) {
++      try {
++        final decoded = jsonDecode(raw);
++        if (decoded is Map && decoded['uid'] == uid) {
++          final prints = decoded['fingerprints'];
++          return _SyncState(
++            uid,
++            (decoded['lastAttemptMs'] as num?)?.toInt() ?? 0,
++            prints is Map ? prints.map((k, v) => MapEntry(k.toString(), v.toString())) : <String, String>{},
++          );
++        }
++      } catch (_) {
++        // A corrupt record only costs one full resend.
++      }
++    }
++    return _SyncState(uid, 0, <String, String>{});
++  }
++
++  Future<void> save() => SharedPreferencesUtil().saveString(
++        DeviceCalendarService.syncStateKey,
++        jsonEncode({'uid': uid, 'lastAttemptMs': lastAttemptMs, 'fingerprints': fingerprints}),
++      );
++}
+diff --git a/app/test/services/integrations/device_calendar_service_test.dart b/app/test/services/integrations/device_calendar_service_test.dart
+new file mode 100644
+index 00000000..5ef4cdce
+--- /dev/null
++++ b/app/test/services/integrations/device_calendar_service_test.dart
+@@ -0,0 +1,297 @@
++import 'package:flutter_test/flutter_test.dart';
++import 'package:shared_preferences/shared_preferences.dart';
++
++import 'package:omi/backend/http/api/calendar_meetings.dart';
++import 'package:omi/backend/preferences.dart';
++import 'package:omi/services/integrations/device_calendar_service.dart';
++
++/// A fake native side: answers the four `com.omi/device_calendar` methods.
++class _FakeNative {
++  bool permission = true;
++  bool grantOnRequest = true;
++  List<Map<String, Object?>> calendars = [
++    {'id': 'work', 'title': 'Work', 'accountName': 'alex@example.com', 'kind': 'standard', 'isPrimary': true},
++    {'id': 'holidays', 'title': 'US Holidays', 'accountName': 'alex@example.com', 'kind': 'holiday'},
++    {'id': 'personal', 'title': 'Personal', 'accountName': 'iCloud', 'kind': 'standard'},
++  ];
++  List<Map<String, Object?>> events = [];
++  final List<Map<Object?, Object?>> eventQueries = [];
++
++  Future<Object?> invoke(String method, [Object? arguments]) async {
++    switch (method) {
++      case 'hasPermission':
++        return permission;
++      case 'requestPermission':
++        permission = permission || grantOnRequest;
++        return permission;
++      case 'listCalendars':
++        return calendars;
++      case 'getEvents':
++        final args = arguments! as Map<Object?, Object?>;
++        eventQueries.add(args);
++        final ids = (args['calendarIds']! as List).cast<String>().toSet();
++        return events.where((e) => ids.contains(e['calendarId'])).toList();
++    }
++    throw UnimplementedError(method);
++  }
++}
++
++/// Records posts and how many ran at once.
++class _FakeServer {
++  final List<Map<String, dynamic>> posts = [];
++  CalendarMeetingPostOutcome Function(Map<String, dynamic> payload) reply = (_) => CalendarMeetingPostOutcome.stored;
++  int inFlight = 0;
++  int maxInFlight = 0;
++
++  Future<CalendarMeetingPostOutcome> post(Map<String, dynamic> payload, {bool Function()? canSend}) async {
++    inFlight++;
++    if (inFlight > maxInFlight) maxInFlight = inFlight;
++    await Future<void>.delayed(const Duration(milliseconds: 5));
++    inFlight--;
++    posts.add(payload);
++    return reply(payload);
++  }
++
++  final List<Map<String, dynamic>> reconciles = [];
++  bool reconcileOk = true;
++
++  Future<bool> reconcile(Map<String, dynamic> body, {bool Function()? canSend}) async {
++    reconciles.add(body);
++    if (!reconcileOk) throw StateError('offline');
++    return true;
++  }
++}
++
++Map<String, Object?> _event(String id, String calendarId, DateTime start, {String title = 'Sync', Object? extra}) => {
++      'calendarEventId': id,
++      'calendarId': calendarId,
++      'title': title,
++      'startTime': start.millisecondsSinceEpoch,
++      'endTime': start.add(const Duration(minutes: 30)).millisecondsSinceEpoch,
++      'participants': [
++        {'name': 'Alex Example', 'email': 'alex@example.com'},
++        {'name': ''},
++      ],
++      if (extra is Map<String, Object?>) ...extra,
++    };
++
++void main() {
++  late _FakeNative native;
++  late _FakeServer server;
++  late DateTime now;
++
++  DeviceCalendarService service({bool available = true, String source = 'ios_calendar'}) =>
++      DeviceCalendarService.forTesting(
++        invoke: native.invoke,
++        postMeeting: server.post,
++        reconcile: server.reconcile,
++        available: available,
++        calendarSource: source,
++        now: () => now,
++      );
++
++  setUp(() async {
++    SharedPreferences.setMockInitialValues({});
++    await SharedPreferencesUtil.init();
++    SharedPreferencesUtil().uid = 'uid-a';
++    native = _FakeNative();
++    server = _FakeServer();
++    now = DateTime.utc(2026, 12, 9, 15);
++  });
++
++  group('parsing', () {
++    test('calendar maps fall back to safe defaults and drop rows without an id', () {
++      final calendar = DeviceCalendar.fromMap({'id': 'c1', 'title': 'Work', 'kind': 'birthday'})!;
++      expect(calendar.accountName, '');
++      expect(calendar.selectedByDefault, isFalse);
++      expect(DeviceCalendar.fromMap({'title': 'No id'}), isNull);
++      expect(DeviceCalendar.fromMap('junk'), isNull);
++    });
++
++    test('events find meeting links in notes and location, and reject bad times', () {
++      final start = DateTime.utc(2026, 12, 10, 9);
++      final zoom = DeviceCalendarEvent.fromMap(
++        _event('e1', 'work', start, extra: {'notes': 'Join: https://example.zoom.us/j/123456789?pwd=abc thanks'}),
++      )!;
++      expect(zoom.meetingLink, 'https://example.zoom.us/j/123456789?pwd=abc');
++      expect(zoom.platform, 'Zoom');
++      expect(zoom.participants.single.email, 'alex@example.com');
++
++      final meet = DeviceCalendarEvent.fromMap(
++        _event('e2', 'work', start, extra: {'location': 'https://meet.google.com/abc-defg-hij'}),
++      )!;
++      expect(meet.platform, 'Google Meet');
++
++      final plain = DeviceCalendarEvent.fromMap(
++        _event('e3', 'work', start, extra: {'meetingLink': 'https://example.com/x'}),
++      )!;
++      expect(plain.meetingLink, 'https://example.com/x');
++      expect(plain.platform, isNull);
++
++      expect(
++        DeviceCalendarEvent.fromMap({
++          'calendarEventId': 'bad',
++          'startTime': start.millisecondsSinceEpoch,
++          'endTime': start.millisecondsSinceEpoch,
++        }),
++        isNull,
++      );
++    });
++
++    test('payload matches the calendar meetings endpoint and caps notes', () {
++      final start = DateTime.utc(2026, 12, 10, 9);
++      final event = DeviceCalendarEvent.fromMap(_event('e1', 'work', start, extra: {'notes': 'x' * 5000}))!;
++      final payload = event.toMeetingPayload('android_calendar');
++      expect(payload['calendar_event_id'], 'e1');
++      expect(payload['calendar_source'], 'android_calendar');
++      expect(payload['start_time'], '2026-12-10T09:00:00.000Z');
++      expect(payload['end_time'], '2026-12-10T09:30:00.000Z');
++      expect(payload['participants'], [
++        {'name': 'Alex Example', 'email': 'alex@example.com'},
++      ]);
++      expect((payload['notes'] as String).length, DeviceCalendarEvent.maxNotesLength);
++    });
++  });
++
++  group('selection', () {
++    test('first connect selects every calendar except holidays and birthdays', () async {
++      final calendars = await service().listCalendars();
++      expect(await service().ensureSelection(calendars), {'work', 'personal'});
++      expect(SharedPreferencesUtil().getStringList(DeviceCalendarService.selectedIdsKey), ['personal', 'work']);
++
++      // A later pass keeps what the user chose, even an empty choice.
++      await service().saveSelectedCalendarIds({});
++      expect(await service().ensureSelection(calendars), isEmpty);
++    });
++
++    test('falls back to every calendar when only holidays and birthdays exist', () {
++      final only = [
++        const DeviceCalendar(id: 'h', title: 'Holidays', kind: 'holiday'),
++        const DeviceCalendar(id: 'b', title: 'Birthdays', kind: 'birthday'),
++      ];
++      expect(DeviceCalendarService.defaultSelection(only), {'h', 'b'});
++    });
++  });
++
++  group('sync', () {
++    setUp(() {
++      native.events = [
++        for (var i = 0; i < 7; i++) _event('w$i', 'work', now.add(Duration(hours: i + 1)), title: 'Work $i'),
++        _event('h1', 'holidays', now.add(const Duration(hours: 2)), title: 'Holiday'),
++        _event('p1', 'personal', now.add(const Duration(days: 1)), title: 'Dentist'),
++      ];
++    });
++
++    test('posts selected calendars with bounded concurrency over the default window', () async {
++      final result = await service().syncUpcomingMeetingsToBackend();
++
++      expect(result, DeviceCalendarSyncResult.synced);
++      expect(server.posts.map((p) => p['calendar_event_id']).toSet(), {'w0', 'w1', 'w2', 'w3', 'w4', 'w5', 'w6', 'p1'});
++      expect(server.posts.every((p) => p['calendar_source'] == 'ios_calendar'), isTrue);
++      expect(server.maxInFlight, lessThanOrEqualTo(DeviceCalendarService.maxConcurrentPosts));
++      final query = native.eventQueries.single;
++      expect(query['startMs'], now.subtract(const Duration(days: 1)).millisecondsSinceEpoch);
++      expect(query['endMs'], now.add(const Duration(days: 14)).millisecondsSinceEpoch);
++    });
++
++    test('throttles foreground syncs and resends only changed events', () async {
++      await service().syncUpcomingMeetingsToBackend();
++      server.posts.clear();
++
++      now = now.add(const Duration(minutes: 5));
++      expect(await service().syncUpcomingMeetingsToBackend(), DeviceCalendarSyncResult.throttled);
++      expect(server.posts, isEmpty);
++
++      native.events[0] = _event('w0', 'work', DateTime.utc(2026, 12, 9, 16), title: 'Renamed');
++      expect(await service().syncUpcomingMeetingsToBackend(force: true), DeviceCalendarSyncResult.synced);
++      expect(server.posts.map((p) => p['title']), ['Renamed']);
++
++      server.posts.clear();
++      now = now.add(DeviceCalendarService.syncInterval);
++      expect(await service().syncUpcomingMeetingsToBackend(), DeviceCalendarSyncResult.synced);
++      expect(server.posts, isEmpty);
++    });
++
++    test('a failed post is retried on the next sync; a rejected one is not', () async {
++      server.reply = (p) => switch (p['calendar_event_id']) {
++            'w0' => CalendarMeetingPostOutcome.failed,
++            'w1' => CalendarMeetingPostOutcome.rejected,
++            _ => CalendarMeetingPostOutcome.stored,
++          };
++      expect(await service().syncUpcomingMeetingsToBackend(), DeviceCalendarSyncResult.partial);
++
++      server.posts.clear();
++      server.reply = (_) => CalendarMeetingPostOutcome.stored;
++      expect(await service().syncUpcomingMeetingsToBackend(force: true), DeviceCalendarSyncResult.synced);
++      expect(server.posts.map((p) => p['calendar_event_id']), ['w0']);
++    });
++
++    test('sends the complete future snapshot so removed events can be marked', () async {
++      await service().syncUpcomingMeetingsToBackend();
++      final body = server.reconciles.single;
++      expect(body['calendar_source'], 'ios_calendar');
++      expect(body['window_start'], now.toUtc().toIso8601String());
++      expect(body['window_end'], now.add(const Duration(days: 14)).toUtc().toIso8601String());
++      expect((body['live_event_ids'] as List).toSet(), {'w0', 'w1', 'w2', 'w3', 'w4', 'w5', 'w6', 'p1'});
++
++      native.events.removeWhere((e) => e['calendarEventId'] == 'p1');
++      server.reconcileOk = false;
++      expect(await service().syncUpcomingMeetingsToBackend(force: true), DeviceCalendarSyncResult.synced);
++      expect((server.reconciles.last['live_event_ids'] as List).contains('p1'), isFalse);
++    });
++
++    test('a different account starts with no fingerprints', () async {
++      await service().syncUpcomingMeetingsToBackend();
++      server.posts.clear();
++
++      SharedPreferencesUtil().uid = 'uid-b';
++      expect(await service().syncUpcomingMeetingsToBackend(), DeviceCalendarSyncResult.synced);
++      expect(server.posts, hasLength(8));
++    });
++
++    test('fails soft without permission, platform or a signed-in user', () async {
++      native.permission = false;
++      expect(await service().syncUpcomingMeetingsToBackend(force: true), DeviceCalendarSyncResult.noPermission);
++      expect(await service(available: false).syncUpcomingMeetingsToBackend(), DeviceCalendarSyncResult.unavailable);
++      native.permission = true;
++      SharedPreferencesUtil().uid = '';
++      expect(await service().syncUpcomingMeetingsToBackend(force: true), DeviceCalendarSyncResult.notConnected);
++      expect(server.posts, isEmpty);
++    });
++
++    test('a native failure is reported, never thrown', () async {
++      final broken = DeviceCalendarService.forTesting(
++        invoke: (method, [arguments]) async {
++          if (method == 'getEvents') throw StateError('EventKit unavailable');
++          return native.invoke(method, arguments);
++        },
++        postMeeting: server.post,
++        now: () => now,
++      );
++      expect(await broken.syncUpcomingMeetingsToBackend(), DeviceCalendarSyncResult.failed);
++    });
++
++    test('syncIfDue does nothing until the integration is connected', () async {
++      expect(await service().syncIfDue(), DeviceCalendarSyncResult.notConnected);
++      await SharedPreferencesUtil().saveBool('device_calendar_connected', true);
++      expect(await service().syncIfDue(), DeviceCalendarSyncResult.synced);
++    });
++
++    test('concurrent foreground calls share one run', () async {
++      final svc = service();
++      final first = svc.syncUpcomingMeetingsToBackend();
++      expect(await svc.syncUpcomingMeetingsToBackend(), DeviceCalendarSyncResult.inFlight);
++      expect(await first, DeviceCalendarSyncResult.synced);
++      expect(server.posts, hasLength(8));
++    });
++
++    test('disconnect clears selection and sync history', () async {
++      await service().syncUpcomingMeetingsToBackend();
++      await service().clearLocalState();
++      expect(service().selectedCalendarIds, isNull);
++      server.posts.clear();
++      expect(await service().syncUpcomingMeetingsToBackend(force: true), DeviceCalendarSyncResult.synced);
++      expect(server.posts, hasLength(8));
++    });
++  });
++}

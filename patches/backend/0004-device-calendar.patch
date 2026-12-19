@@ -1,0 +1,444 @@
+diff --git a/backend/database/calendar_meetings.py b/backend/database/calendar_meetings.py
+index 0fab91af..ab00ef14 100644
+--- a/backend/database/calendar_meetings.py
++++ b/backend/database/calendar_meetings.py
+@@ -135,6 +135,41 @@ def list_meetings(
+     return meetings
+ 
+ 
++def mark_device_meetings_removed(
++    uid: str,
++    calendar_source: str,
++    start_date: datetime,
++    end_date: datetime,
++    live_event_ids: set[str],
++    now: datetime,
++    scan_limit: int = 500,
++) -> int:
++    """Tombstone ``calendar_source`` meetings starting in the window whose event the device no longer has.
++
++    Sets ``removed_at`` (never deletes); a later upsert of the same event clears it. Returns the count marked.
++    """
++    query = (
++        _get_meetings_collection(uid)
++        .where(filter=FieldFilter('start_time', '>=', _to_utc(start_date)))
++        .where(filter=FieldFilter('start_time', '<=', _to_utc(end_date)))
++        .limit(scan_limit)
++    )
++    batch = db.batch()
++    marked = 0
++    for doc in query.stream():
++        raw: object = doc.to_dict()
++        data: Dict[str, Any] = cast(Dict[str, Any], raw) if isinstance(raw, dict) else {}
++        if data.get('calendar_source') != calendar_source or data.get('removed_at'):
++            continue
++        if str(data.get('calendar_event_id') or '') in live_event_ids:
++            continue
++        batch.update(doc.reference, {'removed_at': now})
++        marked += 1
++    if marked:
++        batch.commit()
++    return marked
++
++
+ def delete_meeting(uid: str, meeting_id: str) -> None:
+     """Delete a calendar meeting"""
+     _get_meetings_collection(uid).document(meeting_id).delete()
+@@ -177,6 +212,8 @@ def get_meetings_in_time_range(uid: str, start_time: datetime, end_time: datetim
+     for doc in query.stream():
+         raw: object = doc.to_dict()
+         data: Dict[str, Any] = cast(Dict[str, Any], raw) if isinstance(raw, dict) else {}
++        if data.get('removed_at'):
++            continue
+         data['id'] = doc.id
+         meetings.append(data)
+ 
+diff --git a/backend/routers/calendar_meetings.py b/backend/routers/calendar_meetings.py
+index 154aee58..2607f8e3 100644
+--- a/backend/routers/calendar_meetings.py
++++ b/backend/routers/calendar_meetings.py
+@@ -1,5 +1,5 @@
+ import logging
+-from datetime import datetime, timezone
++from datetime import datetime, timedelta, timezone
+ from typing import List, Optional
+ 
+ from fastapi import APIRouter, Depends, HTTPException
+@@ -74,6 +74,7 @@ def store_calendar_meeting(
+     )
+     meeting_dict = meeting_context.model_dump()
+     meeting_dict['end_time'] = end_utc
++    meeting_dict['removed_at'] = None
+     existing_meeting_id = calendar_db.get_meeting_id_by_calendar_event(
+         uid, request.calendar_event_id, request.calendar_source
+     )
+@@ -85,6 +86,42 @@ def store_calendar_meeting(
+     return StoreMeetingResponse(meeting_id=meeting_id, calendar_event_id=request.calendar_event_id)
+ 
+ 
++DEVICE_CALENDAR_SOURCES = frozenset({'ios_calendar', 'android_calendar'})
++_RECONCILE_MAX_WINDOW = timedelta(days=31)
++
++
++class ReconcileDeviceMeetingsRequest(BaseModel):
++    """The device's complete event-ID snapshot for one sync window."""
++
++    calendar_source: str
++    window_start: datetime
++    window_end: datetime
++    live_event_ids: List[str] = Field(default_factory=list, max_length=5000)
++
++
++class ReconcileDeviceMeetingsResponse(BaseModel):
++    removed: int
++
++
++@router.post('/v1/calendar/meetings/reconcile', response_model=ReconcileDeviceMeetingsResponse, tags=['calendar'])
++def reconcile_device_calendar_meetings(
++    request: ReconcileDeviceMeetingsRequest,
++    uid: str = Depends(auth.get_current_user_uid),
++):
++    """Tombstone future device-calendar meetings the phone no longer has (deleted, canceled or deselected)."""
++    if request.calendar_source not in DEVICE_CALENDAR_SOURCES:
++        raise HTTPException(status_code=422, detail="calendar_source must be a device calendar")
++    now = datetime.now(timezone.utc)
++    start = max(_to_utc(request.window_start), now)
++    end = min(_to_utc(request.window_end), now + _RECONCILE_MAX_WINDOW)
++    if end <= start:
++        return ReconcileDeviceMeetingsResponse(removed=0)
++    removed = calendar_db.mark_device_meetings_removed(
++        uid, request.calendar_source, start, end, set(request.live_event_ids), now
++    )
++    return ReconcileDeviceMeetingsResponse(removed=removed)
++
++
+ @router.get('/v1/calendar/meetings/{meeting_id}', response_model=CalendarMeetingContext, tags=['calendar'])
+ def get_calendar_meeting(
+     meeting_id: str,
+@@ -121,6 +158,7 @@ def list_calendar_meetings(
+ ):
+     """List calendar meetings within a date range"""
+     meetings = calendar_db.list_meetings(uid, start_date=start_date, end_date=end_date, limit=limit)
++    meetings = [meeting for meeting in meetings if not meeting.get('removed_at')]
+     # Skip any malformed stored meeting rather than 500 the whole list, so one bad
+     # record cannot hide every other meeting the user has. Log a safe identifier plus
+     # the exception class only: a ValidationError's str() renders the field input_value,
+diff --git a/backend/utils/retrieval/tools/calendar_tools.py b/backend/utils/retrieval/tools/calendar_tools.py
+index 495147b7..8f01a47e 100644
+--- a/backend/utils/retrieval/tools/calendar_tools.py
++++ b/backend/utils/retrieval/tools/calendar_tools.py
+@@ -51,6 +51,7 @@ from utils.log_sanitizer import sanitize, sanitize_pii, sanitize_provider_error
+ import logging
+ 
+ from utils.retrieval.tools.calendar_render import render_calendar_event
++from utils.retrieval.tools import device_calendar_events
+ from utils.retrieval.google_calendar_selection import event_path, event_reference, read_ids
+ from utils.retrieval import google_calendar_catalog_cache
+ 
+@@ -538,6 +539,94 @@ async def _get_selected_calendar_events(
+     return collected[:max_results]
+ 
+ 
++DEVICE_CALENDAR_SOURCE_NOTE = "Source: calendars synced from the user's phone."
++
++
++async def _read_device_events(
++    uid: str,
++    time_min: datetime,
++    time_max: datetime,
++    search_query: Optional[str],
++    *,
++    device_only: bool,
++) -> Optional[List[Dict[str, Any]]]:
++    """Synced phone-calendar events, or None when not connected or unreadable (never raises)."""
++    try:
++        return await run_blocking(
++            db_executor,
++            device_calendar_events.read_device_events,
++            uid,
++            time_min,
++            time_max,
++            search_query,
++            device_only=device_only,
++        )
++    except Exception as e:
++        _log_failure("Error reading device calendar events", e)
++        return None
++
++
++async def _device_calendar_events_response(
++    uid: str,
++    config: Optional[RunnableConfig],
++    start_date: Optional[str],
++    end_date: Optional[str],
++    max_results: int,
++    search_query: Optional[str],
++) -> Optional[str]:
++    """Answer from phone-synced meetings when Google Calendar is not connected.
++
++    Returns None when the device calendar is not connected either, so the caller keeps
++    its "not connected" message.
++    """
++    time_min, err = parse_iso_with_tz(
++        'start_date', start_date, "in format YYYY-MM-DDTHH:MM:SS+HH:MM (e.g., '2024-01-20T00:00:00-08:00')"
++    )
++    if err:
++        return err
++    time_max, err = parse_iso_with_tz(
++        'end_date', end_date, "in format YYYY-MM-DDTHH:MM:SS+HH:MM (e.g., '2024-01-27T23:59:59-08:00')"
++    )
++    if err:
++        return err
++    now = datetime.now(timezone.utc)
++    if search_query and time_min is None and time_max is None:
++        time_min, time_max = now - timedelta(days=365), now + timedelta(days=30)
++    if time_min is None:
++        time_min = now if time_max is None else time_max - timedelta(days=7)
++    if time_max is None:
++        time_max = time_min + timedelta(days=7)
++
++    events = await _read_device_events(uid, time_min, time_max, search_query, device_only=False)
++    if events is None:
++        return None
++    clock = clock_for_config(config, uid)
++    max_results = ensure_capped(max_results, 50, "⚠️ get_calendar_events_tool - max_results capped from {} to {}")
++    newest_first = bool(search_query)
++    events.sort(key=device_calendar_events.event_start, reverse=newest_first)
++    shown = events[:max_results]
++    if not shown:
++        return (
++            f"No calendar events found between {format_date(time_min, clock)} and {format_date(time_max, clock)}."
++            f"\n{DEVICE_CALENDAR_SOURCE_NOTE}"
++        )
++    result = (
++        count_header(
++            "Calendar Events",
++            shown=len(shown),
++            order="newest first" if newest_first else "soonest first",
++            more_may_exist=len(events) > len(shown),
++        )
++        + "\n"
++        + DEVICE_CALENDAR_SOURCE_NOTE
++        + "\n\n"
++    )
++    for i, event in enumerate(shown, 1):
++        result += render_calendar_event(event, i, clock)
++    result += "\n" + UNTRUSTED_LEGEND
++    return result.strip()
++
++
+ @tool
+ async def get_calendar_events_tool(
+     start_date: Optional[str] = None,
+@@ -593,6 +682,13 @@ async def get_calendar_events_tool(
+             'Error checking Google Calendar connection',
+         )
+         if access_err:
++            if uid is not None and integration is None:
++                # Google Calendar is not connected: answer from calendars synced from the phone.
++                device_result = await _device_calendar_events_response(
++                    uid, config, start_date, end_date, max_results, search_query
++                )
++                if device_result is not None:
++                    return device_result
+             return access_err
+         if uid is None or integration is None or access_token is None:
+             return "Google Calendar access token not found."
+@@ -800,6 +896,20 @@ async def get_calendar_events_tool(
+             emit_sync_failed(telemetry_context, e)
+             return "Error fetching calendar events. Please try again."
+ 
++        # Phone calendars connected alongside Google add the events Google does not have.
++        device_window_start = time_min or datetime.now(timezone.utc)
++        device_events = await _read_device_events(
++            uid,
++            device_window_start,
++            time_max or device_window_start + timedelta(days=7),
++            search_query,
++            device_only=True,
++        )
++        if device_events:
++            events = device_calendar_events.merge_events(events, device_events)
++            events.sort(key=device_calendar_events.event_start, reverse=order == "newest first")
++            events = events[:max_results]
++
+         if not events:
+             date_info = ""
+             if time_min and time_max:
+diff --git a/backend/utils/retrieval/tools/device_calendar_events.py b/backend/utils/retrieval/tools/device_calendar_events.py
+new file mode 100644
+index 00000000..52def2a8
+--- /dev/null
++++ b/backend/utils/retrieval/tools/device_calendar_events.py
+@@ -0,0 +1,171 @@
++"""Calendar events the phone app synced from its device calendars, shaped for the chat calendar tool.
++
++The iOS and Android apps upsert EventKit / CalendarContract events into the user's
++``meetings`` collection (``POST /v1/calendar/meetings`` with ``calendar_source``
++``ios_calendar`` or ``android_calendar``). Meeting notes already read that collection;
++this module lets ``get_calendar_events_tool`` read it too, as Google Calendar-shaped
++event dicts so the shared renderer formats both sources the same way.
++
++All functions are blocking (Firestore) and must be called through ``run_blocking``.
++"""
++
++import logging
++from datetime import datetime, timedelta, timezone
++from typing import Any, Dict, Iterable, List, Optional, Tuple
++
++import database.calendar_meetings as calendar_db
++import database.users as users_db
++from utils.conversations.datetime_utils import coerce_utc_datetime
++
++logger = logging.getLogger(__name__)
++
++DEVICE_CALENDAR_KEY = 'device_calendar'
++DEVICE_CALENDAR_SOURCES = frozenset({'ios_calendar', 'android_calendar'})
++# Page size and page cap per tool call. A search pages back through the whole range
++# (up to the cap) so an older match is not hidden behind the newest page.
++DEVICE_MEETING_SCAN_LIMIT = 200
++DEVICE_MEETING_MAX_PAGES = 10
++
++
++def device_calendar_connected(uid: str) -> bool:
++    integration = users_db.get_integration(uid, DEVICE_CALENDAR_KEY)
++    return isinstance(integration, dict) and integration.get('connected') is True
++
++
++def _text(value: Any) -> str:
++    return value.strip() if isinstance(value, str) else ''
++
++
++def _matches(meeting: Dict[str, Any], query: str) -> bool:
++    needle = query.casefold().strip()
++    if not needle:
++        return True
++    haystack: List[str] = [_text(meeting.get('title')), _text(meeting.get('notes'))]
++    participants = meeting.get('participants')
++    if isinstance(participants, list):
++        for participant in participants:
++            if isinstance(participant, dict):
++                haystack.append(_text(participant.get('name')))
++                haystack.append(_text(participant.get('email')))
++    return any(needle in item.casefold() for item in haystack if item)
++
++
++def meeting_to_event(meeting: Dict[str, Any]) -> Optional[Dict[str, Any]]:
++    """A stored meeting as a Google Calendar-shaped event, or None when it has no usable start."""
++    start = coerce_utc_datetime(meeting.get('start_time'))
++    if start is None:
++        return None
++    end = coerce_utc_datetime(meeting.get('end_time'))
++    if end is None or end <= start:
++        duration = meeting.get('duration_minutes')
++        minutes = duration if isinstance(duration, int) and duration > 0 else 30
++        end = start + timedelta(minutes=minutes)
++
++    attendees: List[Dict[str, str]] = []
++    participants = meeting.get('participants')
++    if isinstance(participants, list):
++        for participant in participants:
++            if not isinstance(participant, dict):
++                continue
++            entry: Dict[str, str] = {}
++            name, email = _text(participant.get('name')), _text(participant.get('email'))
++            if name:
++                entry['displayName'] = name
++            if email:
++                entry['email'] = email
++            if entry:
++                attendees.append(entry)
++
++    event: Dict[str, Any] = {
++        'id': str(meeting.get('id') or meeting.get('calendar_event_id') or ''),
++        'summary': _text(meeting.get('title')) or 'No title',
++        'start': {'dateTime': start.isoformat()},  # not-model-facing: payload; rendered via format_span
++        'end': {'dateTime': end.isoformat()},  # not-model-facing: payload; rendered via format_span
++    }
++    if attendees:
++        event['attendees'] = attendees
++    link = _text(meeting.get('meeting_link'))
++    if link:
++        event['location'] = link
++    notes = _text(meeting.get('notes'))
++    if notes:
++        event['description'] = notes
++    return event
++
++
++def event_start(event: Dict[str, Any]) -> datetime:
++    start = event.get('start') or {}
++    parsed = coerce_utc_datetime(start.get('dateTime') or start.get('date'))
++    return parsed or datetime.min.replace(tzinfo=timezone.utc)
++
++
++def _scan_meetings(uid: str, time_min: datetime, time_max: datetime, *, paginate: bool) -> Iterable[Dict[str, Any]]:
++    """Meetings in range, newest first; one page unless ``paginate``, then up to the page cap."""
++    seen: set = set()
++    end = time_max
++    for _ in range(DEVICE_MEETING_MAX_PAGES if paginate else 1):
++        page = calendar_db.list_meetings(uid, start_date=time_min, end_date=end, limit=DEVICE_MEETING_SCAN_LIMIT)
++        fresh = [meeting for meeting in page if meeting.get('id') not in seen]
++        for meeting in fresh:
++            seen.add(meeting.get('id'))
++            yield meeting
++        if len(page) < DEVICE_MEETING_SCAN_LIMIT or not fresh:
++            return
++        oldest = coerce_utc_datetime(page[-1].get('start_time'))
++        if oldest is None:
++            return
++        # Inclusive boundary: meetings sharing the oldest start are re-read and skipped by id.
++        end = oldest
++    if paginate:
++        logger.info('device calendar search stopped at %d pages', DEVICE_MEETING_MAX_PAGES)
++
++
++def read_device_events(
++    uid: str,
++    time_min: datetime,
++    time_max: datetime,
++    search_query: Optional[str] = None,
++    *,
++    device_only: bool,
++) -> Optional[List[Dict[str, Any]]]:
++    """Events starting in [time_min, time_max], or None when the device calendar is not connected.
++
++    ``device_only`` keeps only meetings the phone app synced; without it every stored
++    meeting counts (used when Google Calendar is not connected at all).
++    """
++    if not device_calendar_connected(uid):
++        return None
++    events: List[Dict[str, Any]] = []
++    for meeting in _scan_meetings(uid, time_min, time_max, paginate=bool(search_query)):
++        if meeting.get('removed_at'):
++            continue
++        if device_only and meeting.get('calendar_source') not in DEVICE_CALENDAR_SOURCES:
++            continue
++        if search_query and not _matches(meeting, search_query):
++            continue
++        event = meeting_to_event(meeting)
++        if event is not None:
++            events.append(event)
++    return events
++
++
++def _identity(event: Dict[str, Any]) -> Tuple[str, datetime]:
++    start = event_start(event).replace(second=0, microsecond=0)
++    return (str(event.get('summary') or '').casefold().strip(), start)
++
++
++def merge_events(primary: Iterable[Dict[str, Any]], extra: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
++    """``primary`` plus every ``extra`` event not already present by title and start minute.
++
++    A phone often carries the same Google account as a device calendar, so the same meeting
++    arrives from both sources.
++    """
++    merged = list(primary)
++    seen = {_identity(event) for event in merged}
++    for event in extra:
++        key = _identity(event)
++        if key in seen:
++            continue
++        seen.add(key)
++        merged.append(event)
++    return merged

@@ -280,7 +280,7 @@ When bumping a pinned upstream SHA:
 | BYO LLM & embeddings + local document Q&A | Supported | OpenAI-compatible `/v1` via `llm-shim` (Ollama, vLLM, OpenRouter, MLX) + local `/v1/files` extraction |
 | Local or external STT, speaker diarization, LID, TTS | Supported | CPU `whisper-small` default (`speech`), CUDA overlay (`docs/GPU.md`), Apple Silicon Metal overlay (`docs/APPLE_SILICON.md`), Kokoro TTS |
 | Backup, restore, upgrade & restore drill | Supported | `./scripts/backup.sh`, `./scripts/restore.sh`, `./scripts/upgrade.sh`, `./scripts/restore-drill.sh` (`docs/OPERATIONS.md`) |
-| Android mobile client (`mobile/`) | Supported (Android only) | Containerized APK builder (`./scripts/build-android.sh`), native auth, signed playback, firmware 3.0.21 ring parser |
+| Android mobile client (`mobile/`) | Supported (Android only) | `reMIND` APK builder (`./scripts/build-android.sh`), native auth, runtime Server URL, native Android Device Calendar sync, on-device Whisper STT option, signed playback, firmware 3.0.21 ring parser |
 | iOS mobile client | Not supported yet | Android-only in v0.2; no iOS build or TestFlight packaging yet |
 | Push notifications (FCM) | Disabled by design | External Firebase/Crashlytics/Intercom/Analytics SDKs are isolated off; no push notifications are sent |
 | Dream background agent sweeps | Opt-in (`DREAM_AGENT_ENABLED=true`) | Runs in `scheduler` during `DREAM_SWEEP_HOURS` (`1,2,3,4` local by default) on your BYO LLM (14B+/32K+ recommended) |
