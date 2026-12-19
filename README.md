@@ -47,6 +47,7 @@ For service-by-service contracts, data flows, storage layout, and patch details,
 | `llm-shim` | `8085` | - | OpenAI chat and embeddings adapter plus local `/v1/files` document extraction |
 | `speech` | `8080` | - | Local or external STT, WeSpeaker speaker embeddings/diarization, Whisper LID |
 | `tts-kokoro` | `8095` | - | Gemini-shaped SSE TTS backed by local `kokoro-onnx` or external `/v1/audio/speech` |
+| `desktop-backend` | `8080` | `127.0.0.1:8001` | Optional (`--profile desktop`) FastAPI companion for desktop clients ([docs/DESKTOP.md](docs/DESKTOP.md)) |
 
 ## Prerequisites
 
@@ -283,7 +284,8 @@ When bumping a pinned upstream SHA:
 | iOS mobile client | Not supported yet | Android-only in v0.2; no iOS build or TestFlight packaging yet |
 | Push notifications (FCM) | Disabled by design | External Firebase/Crashlytics/Intercom/Analytics SDKs are isolated off; no push notifications are sent |
 | Dream background agent sweeps | Opt-in (`DREAM_AGENT_ENABLED=true`) | Runs in `scheduler` during `DREAM_SWEEP_HOURS` (`1,2,3,4` local by default) on your BYO LLM (14B+/32K+ recommended) |
-| Maps/geocoding, desktop app | Not included yet | No bundled maps/geocoding service and no macOS desktop app packaging yet |
+| macOS desktop app | Backend ready (`--profile desktop`); client planned | `desktop-backend` Compose profile + offline FluidAudio CoreML seeder ready; see [docs/DESKTOP.md](docs/DESKTOP.md) for remaining Swift native-auth seams |
+| Maps/geocoding | Not included yet | No bundled maps/geocoding service yet |
 
 ## License
 

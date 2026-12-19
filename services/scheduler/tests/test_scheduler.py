@@ -4,6 +4,7 @@ import asyncio
 from datetime import datetime, timezone
 import importlib
 import json
+import os
 import sys
 import types
 from pathlib import Path
@@ -364,3 +365,52 @@ def test_selfhost_dream_hooks_and_drain(monkeypatch: pytest.MonkeyPatch) -> None
     assert len(drained) == 1
     assert drained[0]["caller"] == "scheduler"
     assert refreshed["count"] >= 2
+
+
+def test_desktop_asgi_shim_uses_selfhost_firebase_bridge(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[str, object]] = []
+
+    fake_fb = types.ModuleType("firebase_admin")
+    fake_fb.initialize_app = lambda cred=None, options=None: calls.append(("init", (cred, options)))
+
+    fake_selfhost_auth = types.ModuleType("utils.selfhost_auth")
+    enabled = {"value": True}
+    fake_selfhost_auth.is_enabled = lambda: enabled["value"]
+    fake_selfhost_auth.validate_startup_config = lambda: calls.append(("validate", None))
+    fake_selfhost_auth.make_anonymous_firebase_credential = lambda: "anon-cred"
+    fake_selfhost_auth.install_firebase_auth_bridge = lambda: calls.append(("bridge", None))
+    fake_utils = types.ModuleType("utils")
+    fake_utils.selfhost_auth = fake_selfhost_auth
+
+    fake_desktop_backend = types.ModuleType("desktop_backend")
+    fake_desktop_backend.app = object()
+    fake_desktop_backend._initialize_firebase_admin = lambda: calls.append(("orig", None))
+
+    monkeypatch.setitem(sys.modules, "firebase_admin", fake_fb)
+    monkeypatch.setitem(sys.modules, "utils", fake_utils)
+    monkeypatch.setitem(sys.modules, "utils.selfhost_auth", fake_selfhost_auth)
+    monkeypatch.setitem(sys.modules, "desktop_backend", fake_desktop_backend)
+    sys.modules.pop("desktop_asgi_shim", None)
+
+    monkeypatch.setenv("OMI_AUTH_JWT_SECRET", "test-secret-for-desktop-shim")
+    monkeypatch.delenv("MEMORY_V3_CURSOR_SECRET", raising=False)
+    monkeypatch.delenv("METRICS_SECRET", raising=False)
+    monkeypatch.setenv("FIREBASE_PROJECT_ID", "demo-omi-selfhost")
+
+    import desktop_asgi_shim
+
+    assert desktop_asgi_shim.app is fake_desktop_backend.app
+    assert os.environ["MEMORY_V3_CURSOR_SECRET"]
+    assert os.environ["METRICS_SECRET"]
+
+    fake_desktop_backend._initialize_firebase_admin()
+    assert calls == [
+        ("validate", None),
+        ("init", ("anon-cred", {"projectId": "demo-omi-selfhost"})),
+        ("bridge", None),
+    ]
+
+    calls.clear()
+    enabled["value"] = False
+    fake_desktop_backend._initialize_firebase_admin()
+    assert calls == [("orig", None)]
