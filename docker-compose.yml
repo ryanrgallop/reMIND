@@ -1,15 +1,7 @@
-x-omi-backend-base-build: &omi-backend-base-build
+x-omi-runtime-build: &omi-runtime-build
   build:
     context: .
     dockerfile: omi-backend/Dockerfile
-    network: host
-  image: omi-selfhost-backend:local
-
-x-omi-runtime-build: &omi-runtime-build
-  build:
-    context: ./services/scheduler
-    additional_contexts:
-      omi-backend: service:omi-pusher
     network: host
   image: omi-selfhost-runtime:local
 
@@ -375,7 +367,7 @@ services:
       retries: 20
 
   omi-pusher:
-    <<: *omi-backend-base-build
+    <<: *omi-runtime-build
     restart: unless-stopped
     command:
       [
