@@ -32,4 +32,8 @@ import daily_summary_defaults  # noqa: E402
 
 daily_summary_defaults.install_backend_defaults()
 
+import selfhost_dream  # noqa: E402
+
+selfhost_dream.install_backend_hooks()
+
 from main import app  # noqa: E402,F401

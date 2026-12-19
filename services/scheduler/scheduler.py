@@ -99,10 +99,14 @@ def _init_backend_runtime() -> None:
     defaults = daily_summary_defaults.load_from_env()
     daily_summary_defaults.save_shared_defaults(defaults)
     daily_summary_defaults.install_backend_defaults(defaults)
+    import selfhost_dream
+
+    dream_ready = selfhost_dream.install_backend_hooks()
     logger.info(
-        "event=daily_summary_defaults hour=%d time_zone=%s",
+        "event=daily_summary_defaults hour=%d time_zone=%s dream_enabled=%s",
         defaults.hour,
         defaults.time_zone,
+        dream_ready,
     )
 
 
@@ -286,6 +290,12 @@ async def run_daily_summary_once() -> dict[str, Any]:
     return {"seeded": seeded, "hour": defaults.hour, "time_zone": defaults.time_zone}
 
 
+async def run_dream_sweep_once(*, force: bool = False) -> dict[str, Any]:
+    import selfhost_dream
+
+    return await selfhost_dream.run_dream_sweep_once(force=force)
+
+
 class _HealthState:
     def __init__(self) -> None:
         self.ready = False
@@ -423,6 +433,16 @@ def serve() -> int:
             ),
             daemon=True,
         ),
+        threading.Thread(
+            target=_run_loop,
+            args=(
+                "dream_sweep",
+                _env_float("DREAM_SWEEP_INTERVAL_SECONDS", 1800.0),
+                stop_event,
+                lambda: asyncio.run(run_dream_sweep_once()),
+            ),
+            daemon=True,
+        ),
     ]
     for t in threads:
         t.start()
@@ -439,7 +459,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="omi-selfhost background scheduler")
     parser.add_argument(
         "--once",
-        choices=("bootstrap", "memory-maintenance", "enrichment-pull", "v3-reconcile", "daily-summary"),
+        choices=("bootstrap", "memory-maintenance", "enrichment-pull", "v3-reconcile", "daily-summary", "dream-sweep"),
         help="Run a single job once and exit",
     )
     parser.add_argument("uids", nargs="*", help="Optional UIDs for memory-maintenance --once")
@@ -468,6 +488,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.once == "daily-summary":
         summary = asyncio.run(run_daily_summary_once())
+        print(json.dumps({"status": "ok", **summary}))
+        return 0
+    if args.once == "dream-sweep":
+        summary = asyncio.run(run_dream_sweep_once(force=True))
         print(json.dumps({"status": "ok", **summary}))
         return 0
     return 2

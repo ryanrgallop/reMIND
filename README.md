@@ -282,7 +282,8 @@ When bumping a pinned upstream SHA:
 | Android mobile client (`mobile/`) | Supported (Android only) | Containerized APK builder (`./scripts/build-android.sh`), native auth, signed playback, firmware 3.0.21 ring parser |
 | iOS mobile client | Not supported yet | Android-only in v0.2; no iOS build or TestFlight packaging yet |
 | Push notifications (FCM) | Disabled by design | External Firebase/Crashlytics/Intercom/Analytics SDKs are isolated off; no push notifications are sent |
-| Maps/geocoding, Dream sweeps, desktop app | Not included | No bundled maps/geocoding service, no Dream background agent sweeps, and no Omi desktop app packaging |
+| Dream background agent sweeps | Opt-in (`DREAM_AGENT_ENABLED=true`) | Runs in `scheduler` during `DREAM_SWEEP_HOURS` (`1,2,3,4` local by default) on your BYO LLM (14B+/32K+ recommended) |
+| Maps/geocoding, desktop app | Not included yet | No bundled maps/geocoding service and no macOS desktop app packaging yet |
 
 ## License
 

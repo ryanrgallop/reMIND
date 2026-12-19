@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+from datetime import datetime, timezone
 import importlib
 import json
 import sys
@@ -15,6 +17,7 @@ if str(SCHEDULER_DIR) not in sys.path:
 import daily_summary_defaults  # noqa: E402
 import local_cloud_tasks  # noqa: E402
 import local_task_auth  # noqa: E402
+import selfhost_dream  # noqa: E402
 import typesense_bootstrap  # noqa: E402
 
 
@@ -269,3 +272,95 @@ def test_install_backend_defaults_wires_notifications_and_registration(monkeypat
     assert fake_db.users["u-registered"]["daily_summary_enabled"] is True
     assert fake_db.users["u-registered"]["daily_summary_hour_local"] == 20
     assert fake_db.users["u-registered"]["time_zone"] == "America/Chicago"
+
+
+def test_selfhost_dream_sweep_window_and_hours() -> None:
+    assert selfhost_dream.parse_sweep_hours("") == {1, 2, 3, 4}
+    assert selfhost_dream.parse_sweep_hours("2-4") == {2, 3, 4}
+    assert selfhost_dream.parse_sweep_hours("23-1") == {23, 0, 1}
+    assert selfhost_dream.parse_sweep_hours("*") is None
+
+    # 2026-12-19 10:15 UTC = 02:15 America/Los_Angeles (inside 1,2,3,4)
+    in_window = datetime(2026, 12, 19, 10, 15, tzinfo=timezone.utc)
+    out_window = datetime(2026, 12, 19, 18, 15, tzinfo=timezone.utc)
+    assert selfhost_dream.in_sweep_window(now=in_window, hours_raw="1,2,3,4", tz_name="America/Los_Angeles") is True
+    assert selfhost_dream.in_sweep_window(now=out_window, hours_raw="1,2,3,4", tz_name="America/Los_Angeles") is False
+    assert selfhost_dream.in_sweep_window(now=out_window, hours_raw="*", tz_name="America/Los_Angeles") is True
+
+
+def test_selfhost_dream_hooks_and_drain(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_config = types.ModuleType("config")
+    fake_dream_cfg = types.ModuleType("config.dream_agent")
+    fake_dream_cfg.allowlisted = lambda uid: uid == "explicit-uid"
+    fake_dream_ctrl = types.ModuleType("config.dream_control")
+    refreshed = {"count": 0}
+
+    def _refresh() -> bool:
+        refreshed["count"] += 1
+        return True
+
+    fake_dream_ctrl.refresh = _refresh
+    fake_rollout = types.ModuleType("config.rollout_cohorts")
+    fake_rollout.configure_rollout_runtime = lambda: None
+    fake_config.dream_agent = fake_dream_cfg
+    fake_config.dream_control = fake_dream_ctrl
+    fake_config.rollout_cohorts = fake_rollout
+
+    fake_utils = types.ModuleType("utils")
+    fake_dream_agent = types.ModuleType("utils.dream_agent")
+    drained: list[dict] = []
+
+    async def _drain(*, sweep: dict) -> list[dict]:
+        drained.append(sweep)
+        return [{"status": "complete"}, {"status": "waiting"}]
+
+    fake_dream_agent.drain = _drain
+    fake_dream_telemetry = types.ModuleType("utils.dream_telemetry")
+    fake_dream_telemetry.record_sweep = lambda sweep, reports: None
+    fake_utils.dream_agent = fake_dream_agent
+    fake_utils.dream_telemetry = fake_dream_telemetry
+
+    monkeypatch.setitem(sys.modules, "config", fake_config)
+    monkeypatch.setitem(sys.modules, "config.dream_agent", fake_dream_cfg)
+    monkeypatch.setitem(sys.modules, "config.dream_control", fake_dream_ctrl)
+    monkeypatch.setitem(sys.modules, "config.rollout_cohorts", fake_rollout)
+    monkeypatch.setitem(sys.modules, "utils", fake_utils)
+    monkeypatch.setitem(sys.modules, "utils.dream_agent", fake_dream_agent)
+    monkeypatch.setitem(sys.modules, "utils.dream_telemetry", fake_dream_telemetry)
+
+    # Disabled by default
+    monkeypatch.setenv("DREAM_AGENT_ENABLED", "false")
+    assert selfhost_dream.install_backend_hooks() is False
+    assert asyncio.run(selfhost_dream.run_dream_sweep_once()) == {}
+
+    # Enabled without explicit allowlist admits non-canary self-hosted users
+    monkeypatch.setenv("DREAM_AGENT_ENABLED", "true")
+    monkeypatch.delenv("DREAM_AGENT_UID_ALLOWLIST", raising=False)
+    assert selfhost_dream.install_backend_hooks() is True
+    assert fake_dream_cfg.allowlisted("any-selfhost-user") is True
+    assert fake_dream_cfg.allowlisted("dream-canary-1") is False
+
+    # Respects explicit allowlist if operator sets one
+    monkeypatch.setenv("DREAM_AGENT_UID_ALLOWLIST", "explicit-uid")
+    assert fake_dream_cfg.allowlisted("explicit-uid") is True
+    assert fake_dream_cfg.allowlisted("other-user") is False
+
+    # Runs inside overnight window and returns counts
+    monkeypatch.delenv("DREAM_AGENT_UID_ALLOWLIST", raising=False)
+    monkeypatch.setenv("DREAM_SWEEP_HOURS", "1,2,3,4")
+    monkeypatch.setenv("DAILY_SUMMARY_TIMEZONE", "UTC")
+    in_win = datetime(2026, 12, 19, 2, 30, tzinfo=timezone.utc)
+    out_win = datetime(2026, 12, 19, 14, 30, tzinfo=timezone.utc)
+    assert asyncio.run(selfhost_dream.run_dream_sweep_once(now=out_win)) == {}
+    res = asyncio.run(selfhost_dream.run_dream_sweep_once(now=in_win))
+    assert res == {
+        "candidates": 2,
+        "complete": 1,
+        "failed": 0,
+        "not_admitted": 0,
+        "deadline": 0,
+        "waiting": 1,
+    }
+    assert len(drained) == 1
+    assert drained[0]["caller"] == "scheduler"
+    assert refreshed["count"] >= 2
