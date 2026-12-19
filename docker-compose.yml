@@ -60,6 +60,9 @@ x-omi-common-env: &omi-common-env
   HOSTED_PUSHER_API_URL: http://omi-pusher:8080
   OMI_HARNESS_STATE_ROOT: /data/omi-state
   OMI_PUBLIC_URL: ${OMI_PUBLIC_URL:-http://localhost:8000}
+  BASE_API_URL: ${OMI_PUBLIC_URL:-http://localhost:8000}
+  GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+  GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
   OMI_LOCAL_STORAGE_ROOT: /data/omi-state/storage
   OMI_LOCAL_STORAGE_BASE_URL: http://omi-backend:8080/_local/storage
   OMI_LOCAL_STORAGE_PHONE_HOSTS: ${OMI_LOCAL_STORAGE_PHONE_HOSTS:-localhost:8000,127.0.0.1:8000}

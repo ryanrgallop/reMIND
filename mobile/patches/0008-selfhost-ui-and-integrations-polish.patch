@@ -1,0 +1,183 @@
+diff --git a/app/lib/main.dart b/app/lib/main.dart
+index 3bc1302e..204b2063 100644
+--- a/app/lib/main.dart
++++ b/app/lib/main.dart
+@@ -832,7 +832,7 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
+                     top: false,
+                     left: false,
+                     right: false,
+-                    child: themedChild,
++                    child: ClipRect(child: themedChild),
+                   ),
+                 );
+               }
+diff --git a/app/lib/pages/action_items/widgets/task_selection_action_bar.dart b/app/lib/pages/action_items/widgets/task_selection_action_bar.dart
+index 9385c02c..31d337ae 100644
+--- a/app/lib/pages/action_items/widgets/task_selection_action_bar.dart
++++ b/app/lib/pages/action_items/widgets/task_selection_action_bar.dart
+@@ -61,8 +61,15 @@ class _TaskSelectionActionBarState extends State<TaskSelectionActionBar> with Si
+           _animationController.reverse();
+         }
+ 
+-        return IgnorePointer(
+-          ignoring: !isActive,
++        return AnimatedBuilder(
++          animation: _animationController,
++          builder: (context, child) {
++            final hidden = !isActive && _animationController.isDismissed;
++            return Offstage(
++              offstage: hidden,
++              child: IgnorePointer(ignoring: !isActive, child: child),
++            );
++          },
+           child: SlideTransition(
+             position: _slideAnimation,
+             child: Container(
+diff --git a/app/lib/pages/conversations/widgets/merge_action_bar.dart b/app/lib/pages/conversations/widgets/merge_action_bar.dart
+index b6799d61..8fc532bb 100644
+--- a/app/lib/pages/conversations/widgets/merge_action_bar.dart
++++ b/app/lib/pages/conversations/widgets/merge_action_bar.dart
+@@ -50,8 +50,15 @@ class _MergeActionBarState extends State<MergeActionBar> with SingleTickerProvid
+           _animationController.reverse();
+         }
+ 
+-        return IgnorePointer(
+-          ignoring: !isActive,
++        return AnimatedBuilder(
++          animation: _animationController,
++          builder: (context, child) {
++            final hidden = !isActive && _animationController.isDismissed;
++            return Offstage(
++              offstage: hidden,
++              child: IgnorePointer(ignoring: !isActive, child: child),
++            );
++          },
+           child: SlideTransition(
+             position: _slideAnimation,
+             child: Container(
+diff --git a/app/lib/pages/settings/device_calendar_detail_page.dart b/app/lib/pages/settings/device_calendar_detail_page.dart
+index 0bd09d17..87bd2f0a 100644
+--- a/app/lib/pages/settings/device_calendar_detail_page.dart
++++ b/app/lib/pages/settings/device_calendar_detail_page.dart
+@@ -170,7 +170,7 @@ class _DeviceCalendarDetailPageState extends State<DeviceCalendarDetailPage> {
+         const SizedBox(height: OmiSpacing.lg),
+         Text(_title, style: OmiType.title2, textAlign: TextAlign.center),
+         const SizedBox(height: OmiSpacing.xs),
+-        if (connected)
++        if (connected) ...[
+           Row(
+             mainAxisAlignment: MainAxisAlignment.center,
+             children: [
+@@ -185,8 +185,14 @@ class _DeviceCalendarDetailPageState extends State<DeviceCalendarDetailPage> {
+                 style: OmiType.footnote.copyWith(color: OmiColors.success, fontWeight: FontWeight.w500),
+               ),
+             ],
+-          )
+-        else
++          ),
++          const SizedBox(height: OmiSpacing.sm),
++          Text(
++            'Synced events add meeting titles and attendees to recordings, and let Ask Anything answer questions about your schedule.',
++            style: OmiType.footnote.copyWith(color: OmiColors.textSecondary),
++            textAlign: TextAlign.center,
++          ),
++        ] else
+           Text(
+             'Sync calendars from this device for meeting notes and chat.',
+             style: OmiType.subhead.copyWith(color: OmiColors.textSecondary),
+diff --git a/app/lib/pages/settings/integrations_page.dart b/app/lib/pages/settings/integrations_page.dart
+index 940ad1e0..9f26818a 100644
+--- a/app/lib/pages/settings/integrations_page.dart
++++ b/app/lib/pages/settings/integrations_page.dart
+@@ -7,6 +7,8 @@ import 'package:provider/provider.dart';
+ 
+ import 'package:omi/pages/apps/add_app.dart';
+ import 'package:omi/backend/preferences.dart';
++import 'package:omi/env/env.dart';
++import 'package:omi/services/auth/selfhost_auth_service.dart';
+ import 'package:omi/services/integrations/connection_wait.dart';
+ import 'package:omi/pages/apps/add_mcp_server_page.dart';
+ import 'package:omi/pages/apps/explore_install_page.dart';
+@@ -121,6 +123,7 @@ extension IntegrationAppExtension on IntegrationApp {
+       case IntegrationApp.deviceCalendar:
+         return defaultTargetPlatform == TargetPlatform.iOS || defaultTargetPlatform == TargetPlatform.android;
+       case IntegrationApp.appleHealth:
++        return defaultTargetPlatform == TargetPlatform.iOS;
+       case IntegrationApp.googleCalendar:
+       case IntegrationApp.gmail:
+         return true;
+@@ -144,6 +147,7 @@ class _IntegrationsPageState extends State<IntegrationsPage> with WidgetsBinding
+   final Map<IntegrationApp, ProductAttempt> _pendingIntegrationAttempts = {};
+   final Map<IntegrationApp, ConnectionWait> _connectionWaits = {};
+   bool _startingAuth = false;
++  bool _googleOauthConfigured = !Env.selfhosted;
+ 
+   @override
+   void initState() {
+@@ -154,9 +158,27 @@ class _IntegrationsPageState extends State<IntegrationsPage> with WidgetsBinding
+     WidgetsBinding.instance.addPostFrameCallback((_) {
+       _loadFromBackend();
+       unawaited(_loadApps());
++      if (Env.selfhosted) unawaited(_loadSelfhostCapabilities());
+     });
+   }
+ 
++  Future<void> _loadSelfhostCapabilities() async {
++    try {
++      final mode = await SelfhostAuthClient().fetchMode();
++      if (mounted && mode.googleOauthConfigured != _googleOauthConfigured) {
++        setState(() => _googleOauthConfigured = mode.googleOauthConfigured);
++      }
++    } catch (_) {}
++  }
++
++  bool _shouldShowApp(IntegrationApp app, IntegrationProvider provider) {
++    if (!app.isListed) return false;
++    if (Env.selfhosted && (app == IntegrationApp.googleCalendar || app == IntegrationApp.gmail)) {
++      return _googleOauthConfigured || provider.isAppConnected(app);
++    }
++    return true;
++  }
++
+   /// The app catalog below the connected services (what the Apps tab loaded).
+   Future<void> _loadApps() async {
+     try {
+@@ -592,7 +614,9 @@ class _IntegrationsPageState extends State<IntegrationsPage> with WidgetsBinding
+                     ),
+                   ]),
+                   const SizedBox(height: OmiSpacing.md),
+-                  ...IntegrationApp.values.where((app) => app.isListed).map((app) => _buildAppTile(app, isLoading)),
++                  ...IntegrationApp.values
++                      .where((app) => _shouldShowApp(app, provider))
++                      .map((app) => _buildAppTile(app, isLoading)),
+                   Padding(
+                     padding: const EdgeInsets.symmetric(vertical: OmiSpacing.xs),
+                     child: Divider(color: OmiColors.border, thickness: 1),
+diff --git a/app/lib/services/auth/selfhost_auth_service.dart b/app/lib/services/auth/selfhost_auth_service.dart
+index b903bf7c..d8bd6bff 100644
+--- a/app/lib/services/auth/selfhost_auth_service.dart
++++ b/app/lib/services/auth/selfhost_auth_service.dart
+@@ -37,6 +37,7 @@ final class SelfhostAuthMode {
+     required this.singleUser,
+     required this.hasUsers,
+     required this.canRegister,
++    this.googleOauthConfigured = false,
+   });
+ 
+   final String mode;
+@@ -44,6 +45,7 @@ final class SelfhostAuthMode {
+   final bool singleUser;
+   final bool hasUsers;
+   final bool canRegister;
++  final bool googleOauthConfigured;
+ 
+   factory SelfhostAuthMode.fromJson(Map<String, dynamic> json) => SelfhostAuthMode(
+         mode: json['mode'] as String? ?? 'native',
+@@ -51,6 +53,7 @@ final class SelfhostAuthMode {
+         singleUser: json['single_user'] as bool? ?? false,
+         hasUsers: json['has_users'] as bool? ?? false,
+         canRegister: json['can_register'] as bool? ?? true,
++        googleOauthConfigured: json['google_oauth_configured'] as bool? ?? false,
+       );
+ }
+ 

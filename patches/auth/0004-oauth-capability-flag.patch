@@ -1,0 +1,40 @@
+diff --git a/backend/routers/selfhost_auth.py b/backend/routers/selfhost_auth.py
+index 6b0c60bd..43f8ae61 100644
+--- a/backend/routers/selfhost_auth.py
++++ b/backend/routers/selfhost_auth.py
+@@ -62,6 +62,7 @@ class AuthModeResponse(BaseModel):
+     single_user: bool
+     has_users: bool
+     can_register: bool
++    google_oauth_configured: bool = False
+ 
+ 
+ class AuthUserResponse(BaseModel):
+diff --git a/backend/utils/selfhost_auth.py b/backend/utils/selfhost_auth.py
+index e4dd19dd..3d8464da 100644
+--- a/backend/utils/selfhost_auth.py
++++ b/backend/utils/selfhost_auth.py
+@@ -536,15 +536,22 @@ def get_auth_mode_info(
+     environ: Optional[Mapping[str, str]] = None,
+     firestore_client: Any = None,
+ ) -> dict[str, Any]:
+-    cfg = load_config(environ)
++    env = os.environ if environ is None else environ
++    cfg = load_config(env)
+     users_exist = has_any_users(firestore_client=firestore_client) if cfg.enabled else False
+     can_register = cfg.enabled and cfg.allow_signup and (not cfg.single_user or not users_exist)
++    google_oauth_configured = bool(
++        (env.get('GOOGLE_CLIENT_ID') or '').strip()
++        and (env.get('GOOGLE_CLIENT_SECRET') or '').strip()
++        and (env.get('BASE_API_URL') or '').strip()
++    )
+     return {
+         'mode': 'native' if cfg.enabled else 'firebase',
+         'allow_signup': cfg.allow_signup,
+         'single_user': cfg.single_user,
+         'has_users': users_exist,
+         'can_register': can_register,
++        'google_oauth_configured': google_oauth_configured,
+     }
+ 
+ 
