@@ -46,28 +46,151 @@ home_text = home_text.replace(
     "import 'package:omi/backend/preferences.dart';\nimport 'package:omi/env/env.dart';\nimport 'package:omi/ui/selfhost/remind_brand.dart';",
     1,
 )
-old_stack = """                  child: Stack(
+old_stack = """              child: Scaffold(
+                backgroundColor: OmiColors.surface0,
+                resizeToAvoidBottomInset: false,
+                appBar: _buildAppBar(context, onHome),
+                body: GestureDetector(
+                  onTap: () => primaryFocus?.unfocus(),
+                  child: Stack(
                     children: [
                       Column(
                         children: [
                           HomeTabSwitcher(
                             trailing: onHome ? null : _buildTasksActions(context),"""
-new_stack = """                  child: Stack(
+new_stack = """              child: Scaffold(
+                backgroundColor: OmiColors.surface0,
+                extendBodyBehindAppBar: Env.selfhosted,
+                resizeToAvoidBottomInset: false,
+                appBar: _buildAppBar(context, onHome),
+                body: GestureDetector(
+                  onTap: () => primaryFocus?.unfocus(),
+                  child: Stack(
                     children: [
                       if (Env.selfhosted)
-                        const Positioned(
+                        Positioned(
                           top: 0,
                           left: 0,
                           right: 0,
-                          height: 148,
-                          child: RemindTopSheen(),
+                          height: MediaQuery.paddingOf(context).top + kToolbarHeight + 132,
+                          child: const RemindTopSheen(),
                         ),
-                      Column(
-                        children: [
+                      Padding(
+                        padding: Env.selfhosted
+                            ? EdgeInsets.only(top: MediaQuery.paddingOf(context).top + kToolbarHeight)
+                            : EdgeInsets.zero,
+                        child: Column(
+                          children: [
                           HomeTabSwitcher(
                             trailing: onHome
                                 ? (Env.selfhosted ? const RemindServerStatusPill() : null)
                                 : _buildTasksActions(context),"""
 assert old_stack in home_text
 home_text = home_text.replace(old_stack, new_stack, 1)
+
+old_close = """                          Expanded(
+                            child: IndexedStack(index: selectedIndex, children: _buildPages(selectedIndex)),
+                          ),
+                        ],
+                      ),"""
+new_close = """                          Expanded(
+                            child: IndexedStack(index: selectedIndex, children: _buildPages(selectedIndex)),
+                          ),
+                        ],
+                      ),
+                      ),"""
+assert old_close in home_text
+home_text = home_text.replace(old_close, new_close, 1)
+
+old_appbar = """    return AppBar(
+      automaticallyImplyLeading: false,
+      backgroundColor: Theme.of(context).colorScheme.surface,"""
+new_appbar = """    return AppBar(
+      automaticallyImplyLeading: false,
+      backgroundColor: Env.selfhosted ? Colors.transparent : Theme.of(context).colorScheme.surface,"""
+assert old_appbar in home_text
+home_text = home_text.replace(old_appbar, new_appbar, 1)
 home_page.write_text(home_text, encoding="utf-8")
+
+battery_widget = home_dir / "widgets" / "battery_info_widget.dart"
+battery_text = battery_widget.read_text(encoding="utf-8")
+assert "import 'package:omi/ui/selfhost/remind_brand.dart';" not in battery_text
+battery_text = battery_text.replace(
+    "import 'package:omi/backend/preferences.dart';",
+    "import 'package:omi/backend/preferences.dart';\nimport 'package:omi/env/env.dart';\nimport 'package:omi/ui/selfhost/remind_brand.dart';",
+    1,
+)
+old_logo = """                  // The asset is white; tint it so it shows on the light pill too.
+                  Image.asset(Assets.images.logoTransparent.path, width: 16, height: 16, color: OmiColors.textPrimary),"""
+new_logo = """                  if (Env.selfhosted)
+                    const RemindBrandMark(size: 18)
+                  else
+                    // The asset is white; tint it so it shows on the light pill too.
+                    Image.asset(Assets.images.logoTransparent.path, width: 16, height: 16, color: OmiColors.textPrimary),"""
+assert old_logo in battery_text
+battery_text = battery_text.replace(old_logo, new_logo, 1)
+
+old_record = """            child: Container(
+              width: 62,
+              height: 62,
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                color: OmiColors.surface1,
+                shape: BoxShape.circle,
+                border: Border.all(color: OmiColors.border, width: 1),
+              ),
+              child: isRecording
+                  ? Container(
+                      width: 18,
+                      height: 18,
+                      decoration: BoxDecoration(
+                        color: OmiColors.textPrimary,
+                        borderRadius: _stopGlyphRadius,
+                      ),
+                    )
+                  : isInitialising
+                      ? const OmiSpinner(size: OmiSpinnerSize.small)
+                      : Container(
+                          width: 20,
+                          height: 20,
+                          decoration: BoxDecoration(color: OmiColors.textPrimary, shape: BoxShape.circle),
+                        ),
+            ),"""
+new_record = """            child: Container(
+              width: 62,
+              height: 62,
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                color: OmiColors.surface1,
+                shape: BoxShape.circle,
+                border: Border.all(
+                  color: Env.selfhosted ? OmiColors.hermes : OmiColors.border,
+                  width: Env.selfhosted ? 1.6 : 1,
+                ),
+                boxShadow: Env.selfhosted
+                    ? [BoxShadow(color: OmiColors.hermes.withValues(alpha: 0.35), blurRadius: 14, spreadRadius: 0)]
+                    : null,
+              ),
+              child: isRecording
+                  ? Container(
+                      width: 18,
+                      height: 18,
+                      decoration: BoxDecoration(
+                        color: Env.selfhosted ? OmiColors.hermes : OmiColors.textPrimary,
+                        borderRadius: _stopGlyphRadius,
+                      ),
+                    )
+                  : isInitialising
+                      ? const OmiSpinner(size: OmiSpinnerSize.small)
+                      : Container(
+                          width: 20,
+                          height: 20,
+                          decoration: BoxDecoration(
+                            color: Env.selfhosted ? OmiColors.hermes : OmiColors.textPrimary,
+                            shape: BoxShape.circle,
+                          ),
+                        ),
+            ),"""
+assert old_record in battery_text
+battery_text = battery_text.replace(old_record, new_record, 1)
+battery_widget.write_text(battery_text, encoding="utf-8")

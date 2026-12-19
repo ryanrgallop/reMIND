@@ -1,0 +1,407 @@
+diff --git a/app/android/app/src/dev/res/drawable-v21/launch_background.xml b/app/android/app/src/dev/res/drawable-v21/launch_background.xml
+index b282be0..b0c2226 100644
+--- a/app/android/app/src/dev/res/drawable-v21/launch_background.xml
++++ b/app/android/app/src/dev/res/drawable-v21/launch_background.xml
+@@ -1,7 +1,7 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+     <item>
+-        <color android:color="#080716"/>
++        <color android:color="#0A071D"/>
+     </item>
+     <item android:drawable="@drawable/ic_splash_remind" android:gravity="center" android:width="180dp" android:height="180dp"/>
+ </layer-list>
+diff --git a/app/android/app/src/dev/res/values-night-v31/styles.xml b/app/android/app/src/dev/res/values-night-v31/styles.xml
+index 85e495e..e4e9427 100644
+--- a/app/android/app/src/dev/res/values-night-v31/styles.xml
++++ b/app/android/app/src/dev/res/values-night-v31/styles.xml
+@@ -1,17 +1,21 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <style name="LaunchTheme" parent="@android:style/Theme.Light.NoTitleBar">
++    <style name="LaunchTheme" parent="@android:style/Theme.Black.NoTitleBar">
+         <item name="android:windowBackground">@drawable/launch_background</item>
+         <item name="android:forceDarkAllowed">false</item>
+         <item name="android:windowFullscreen">false</item>
+-        <item name="android:windowDrawsSystemBarBackgrounds">false</item>
++        <item name="android:windowDrawsSystemBarBackgrounds">true</item>
+         <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
+-        <item name="android:windowSplashScreenBackground">#080716</item>
++        <item name="android:windowSplashScreenBackground">#0A071D</item>
+         <item name="android:windowSplashScreenAnimatedIcon">@drawable/ic_splash_remind</item>
+-        <item name="android:windowOptOutEdgeToEdgeEnforcement">true</item>
++        <item name="android:navigationBarColor">#0A071D</item>
++        <item name="android:windowLightNavigationBar">false</item>
++        <item name="android:enforceNavigationBarContrast">false</item>
+     </style>
+-    <style name="NormalTheme" parent="@android:style/Theme.Light.NoTitleBar">
+-        <item name="android:windowBackground">?android:colorBackground</item>
+-        <item name="android:windowOptOutEdgeToEdgeEnforcement">true</item>
++    <style name="NormalTheme" parent="@android:style/Theme.Black.NoTitleBar">
++        <item name="android:windowBackground">#0A071D</item>
++        <item name="android:navigationBarColor">#0A071D</item>
++        <item name="android:windowLightNavigationBar">false</item>
++        <item name="android:enforceNavigationBarContrast">false</item>
+     </style>
+ </resources>
+diff --git a/app/android/app/src/dev/res/values-v31/styles.xml b/app/android/app/src/dev/res/values-v31/styles.xml
+index 85e495e..4d93b0a 100644
+--- a/app/android/app/src/dev/res/values-v31/styles.xml
++++ b/app/android/app/src/dev/res/values-v31/styles.xml
+@@ -4,14 +4,15 @@
+         <item name="android:windowBackground">@drawable/launch_background</item>
+         <item name="android:forceDarkAllowed">false</item>
+         <item name="android:windowFullscreen">false</item>
+-        <item name="android:windowDrawsSystemBarBackgrounds">false</item>
++        <item name="android:windowDrawsSystemBarBackgrounds">true</item>
+         <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
+-        <item name="android:windowSplashScreenBackground">#080716</item>
++        <item name="android:windowSplashScreenBackground">#0A071D</item>
+         <item name="android:windowSplashScreenAnimatedIcon">@drawable/ic_splash_remind</item>
+-        <item name="android:windowOptOutEdgeToEdgeEnforcement">true</item>
++        <item name="android:navigationBarColor">#0A071D</item>
++        <item name="android:enforceNavigationBarContrast">false</item>
+     </style>
+     <style name="NormalTheme" parent="@android:style/Theme.Light.NoTitleBar">
+         <item name="android:windowBackground">?android:colorBackground</item>
+-        <item name="android:windowOptOutEdgeToEdgeEnforcement">true</item>
++        <item name="android:enforceNavigationBarContrast">false</item>
+     </style>
+ </resources>
+diff --git a/app/lib/main.dart b/app/lib/main.dart
+index 6a8ff9c..3bc1302 100644
+--- a/app/lib/main.dart
++++ b/app/lib/main.dart
+@@ -815,9 +815,30 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
+               ErrorWidget.builder = (errorDetails) {
+                 return CustomErrorWidget(errorMessage: errorDetails.exceptionAsString());
+               };
++              final isDark = brightness == Brightness.dark;
++              final overlayStyle = (isDark ? SystemUiOverlayStyle.light : SystemUiOverlayStyle.dark).copyWith(
++                statusBarColor: Colors.transparent,
++                systemNavigationBarColor: OmiColors.surface0,
++                systemNavigationBarDividerColor: Colors.transparent,
++                systemNavigationBarIconBrightness: isDark ? Brightness.light : Brightness.dark,
++                systemNavigationBarContrastEnforced: false,
++              );
++              SystemChrome.setSystemUIOverlayStyle(overlayStyle);
++              Widget themedChild = KeyedSubtree(key: ValueKey(brightness), child: child!);
++              if (Env.selfhosted && !kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
++                themedChild = ColoredBox(
++                  color: OmiColors.surface0,
++                  child: SafeArea(
++                    top: false,
++                    left: false,
++                    right: false,
++                    child: themedChild,
++                  ),
++                );
++              }
+               final content = AnnotatedRegion<SystemUiOverlayStyle>(
+-                value: brightness == Brightness.dark ? SystemUiOverlayStyle.light : SystemUiOverlayStyle.dark,
+-                child: KeyedSubtree(key: ValueKey(brightness), child: child!),
++                value: overlayStyle,
++                child: themedChild,
+               );
+               final guidedContent = BluetoothGuidanceListener(child: content);
+               return SessionReplayScope(
+diff --git a/app/lib/pages/conversations/widgets/conversation_list_item.dart b/app/lib/pages/conversations/widgets/conversation_list_item.dart
+index 4f81fc6..f3c7cc6 100644
+--- a/app/lib/pages/conversations/widgets/conversation_list_item.dart
++++ b/app/lib/pages/conversations/widgets/conversation_list_item.dart
+@@ -9,6 +9,7 @@ import 'package:font_awesome_flutter/font_awesome_flutter.dart';
+ import 'package:provider/provider.dart';
+ 
+ import 'package:omi/backend/http/api/conversations.dart';
++import 'package:omi/env/env.dart';
+ import 'package:omi/backend/schema/conversation.dart';
+ import 'package:omi/backend/schema/conversation_v3.dart';
+ import 'package:omi/backend/schema/episode.dart';
+@@ -556,7 +557,12 @@ class _ConversationListItemState extends State<ConversationListItem> {
+                                 ? Border.all(color: OmiColors.accent, width: 2)
+                                 : (isSelectionMode && !isEligible)
+                                     ? Border.all(color: OmiColors.border, width: 1)
+-                                    : null,
++                                    : (Env.selfhosted
++                                        ? Border.all(
++                                            color: _isLive ? OmiColors.hermes : OmiColors.border,
++                                            width: _isLive ? 1.4 : 1.0,
++                                          )
++                                        : null),
+                           ),
+                           child: ClipRRect(borderRadius: OmiRadius.xlAll, child: _buildCardContent(context, onTap)),
+                         ),
+@@ -584,7 +590,9 @@ class _ConversationListItemState extends State<ConversationListItem> {
+     return EdgeInsets.only(top: 8, left: side, right: side);
+   }
+ 
+-  static TextStyle get _metaStyle => TextStyle(color: OmiColors.textTertiary, fontSize: 14);
++  static TextStyle get _metaStyle => Env.selfhosted
++      ? OmiType.monoCaption.copyWith(fontSize: 11.5, color: OmiColors.cyber.withValues(alpha: 0.85))
++      : TextStyle(color: OmiColors.textTertiary, fontSize: 14);
+ 
+   Widget _buildCardContent(BuildContext context, Future<void> Function() onTap) {
+     final content = Padding(
+diff --git a/app/lib/pages/settings/notifications_settings_page.dart b/app/lib/pages/settings/notifications_settings_page.dart
+index 337cca7..5c66bda 100644
+--- a/app/lib/pages/settings/notifications_settings_page.dart
++++ b/app/lib/pages/settings/notifications_settings_page.dart
+@@ -261,7 +261,7 @@ class _NotificationsSettingsPageState extends State<NotificationsSettingsPage> {
+                               const SizedBox(width: OmiSpacing.sm),
+                               Expanded(
+                                 child: Text(
+-                                  'Push notifications are disabled in self-hosted builds. Daily summaries still generate on your server at the scheduled time and appear in the app.',
++                                  'Local device and recording notifications stay active on this phone. Remote cloud push (FCM) is disabled in self-hosted builds; daily summaries still generate on your server and appear in the app.',
+                                   style: OmiType.footnote.copyWith(color: OmiColors.textSecondary, height: 1.5),
+                                 ),
+                               ),
+diff --git a/app/lib/ui/components/omi_settings.dart b/app/lib/ui/components/omi_settings.dart
+index 4dd6caa..ae6a541 100644
+--- a/app/lib/ui/components/omi_settings.dart
++++ b/app/lib/ui/components/omi_settings.dart
+@@ -1,6 +1,7 @@
+ import 'package:flutter/cupertino.dart';
+ import 'package:flutter/material.dart';
+ 
++import 'package:omi/env/env.dart';
+ import 'package:omi/ui/omi_tokens.dart';
+ 
+ /// The on/off control for a setting. Neutral colours (INV-UI-1): on uses the palette accent.
+@@ -107,9 +108,18 @@ class OmiSettingsGroup extends StatelessWidget {
+       mainAxisSize: MainAxisSize.min,
+       children: [
+         if (header != null) OmiSectionHeader(header!, subtitle: headerSubtitle),
+-        ClipRRect(
+-          borderRadius: OmiRadius.lgAll,
+-          child: Material(color: OmiColors.surface1, child: Column(mainAxisSize: MainAxisSize.min, children: rows)),
++        Container(
++          decoration: Env.selfhosted
++              ? BoxDecoration(
++                  color: OmiColors.surface1,
++                  borderRadius: OmiRadius.lgAll,
++                  border: Border.all(color: OmiColors.border, width: 1),
++                )
++              : null,
++          child: ClipRRect(
++            borderRadius: OmiRadius.lgAll,
++            child: Material(color: OmiColors.surface1, child: Column(mainAxisSize: MainAxisSize.min, children: rows)),
++          ),
+         ),
+         if (footer != null)
+           Padding(
+diff --git a/app/lib/ui/omi_theme.dart b/app/lib/ui/omi_theme.dart
+index 81290aa..7cce7c8 100644
+--- a/app/lib/ui/omi_theme.dart
++++ b/app/lib/ui/omi_theme.dart
+@@ -21,7 +21,13 @@ ThemeData buildOmiTheme({Brightness brightness = Brightness.dark}) {
+     surface: palette.surface0,
+     onSurface: palette.textPrimary,
+   );
+-  final overlay = dark ? SystemUiOverlayStyle.light : SystemUiOverlayStyle.dark;
++  final overlay = (dark ? SystemUiOverlayStyle.light : SystemUiOverlayStyle.dark).copyWith(
++    statusBarColor: Colors.transparent,
++    systemNavigationBarColor: palette.surface0,
++    systemNavigationBarDividerColor: Colors.transparent,
++    systemNavigationBarIconBrightness: dark ? Brightness.light : Brightness.dark,
++    systemNavigationBarContrastEnforced: false,
++  );
+ 
+   return ThemeData(
+     useMaterial3: false,
+diff --git a/app/lib/ui/omi_tokens.dart b/app/lib/ui/omi_tokens.dart
+index b02f12d..a93c8da 100644
+--- a/app/lib/ui/omi_tokens.dart
++++ b/app/lib/ui/omi_tokens.dart
+@@ -69,27 +69,27 @@ class OmiPalette {
+   static const light = Env.selfhosted ? _selfhostLight : _cloudLight;
+ 
+   static const _selfhostDark = OmiPalette(
+-    surface0: Color(0xFF080716),
+-    surface1: Color(0xFF121026),
+-    surface2: Color(0xFF1A1736),
+-    surface3: Color(0xFF25214A),
+-    chipSurface: Color(0xFF1A1736),
+-    messageSurface: Color(0xFF14112B),
+-    categorySurface: Color(0xFF211C42),
+-    conversationCard: Color(0xFF121026),
+-    sourceBadgeSurface: Color(0xFF1E1A3D),
+-    border: Color(0xFF2D2754),
++    surface0: Color(0xFF0A071D),
++    surface1: Color(0xFF161133),
++    surface2: Color(0xFF211A47),
++    surface3: Color(0xFF2E2461),
++    chipSurface: Color(0xFF211A47),
++    messageSurface: Color(0xFF1A143C),
++    categorySurface: Color(0xFF281F54),
++    conversationCard: Color(0xFF161133),
++    sourceBadgeSurface: Color(0xFF241C4C),
++    border: Color(0xFF3E3178),
+     textPrimary: Color(0xFFF5F1EC),
+-    textSecondary: Color(0xFFA3A0C2),
+-    textTertiary: Color(0xFF6C698F),
+-    textDisabled: Color(0xFF4C496B),
++    textSecondary: Color(0xFFB5B0D6),
++    textTertiary: Color(0xFF7E78A6),
++    textDisabled: Color(0xFF56507A),
+     accent: Color(0xFFEA6A2A),
+-    onAccent: Color(0xFF080716),
++    onAccent: Color(0xFF0A071D),
+     success: Color(0xFF38E8FF),
+-    successSurface: Color(0x2438E8FF),
++    successSurface: Color(0x2838E8FF),
+     warning: Color(0xFFF2B866),
+     danger: Color(0xFFFF4D6D),
+-    dangerSurface: Color(0x26FF4D6D),
++    dangerSurface: Color(0x28FF4D6D),
+   );
+ 
+   static const _selfhostLight = OmiPalette(
+diff --git a/app/lib/ui/selfhost/remind_brand.dart b/app/lib/ui/selfhost/remind_brand.dart
+index 6c835d6..2c48311 100644
+--- a/app/lib/ui/selfhost/remind_brand.dart
++++ b/app/lib/ui/selfhost/remind_brand.dart
+@@ -238,31 +238,43 @@ class RemindTopSheen extends StatelessWidget {
+       child: Stack(
+         fit: StackFit.expand,
+         children: [
++          DecoratedBox(
++            decoration: BoxDecoration(
++              gradient: LinearGradient(
++                begin: Alignment.topCenter,
++                end: Alignment.bottomCenter,
++                colors: isLight
++                    ? const [Color(0xFFE8DBF5), Color(0xFFF3E4EE), Color(0x00F5F1F6)]
++                    : const [Color(0xFF281452), Color(0xAA4D1B54), Color(0x000A071D)],
++                stops: const [0.0, 0.45, 1.0],
++              ),
++            ),
++          ),
+           DecoratedBox(
+             decoration: BoxDecoration(
+               gradient: RadialGradient(
+-                center: const Alignment(-0.7, -1.1),
+-                radius: 1.15,
++                center: const Alignment(-0.75, -0.85),
++                radius: 1.1,
+                 colors: isLight
+-                    ? const [Color(0x1FD95920), Color(0x00F5F1F6)]
+-                    : const [Color(0x2EEA6A2A), Color(0x00080716)],
++                    ? const [Color(0x2ED95920), Color(0x00F5F1F6)]
++                    : const [Color(0x5CEa6A2A), Color(0x000A071D)],
+               ),
+             ),
+           ),
+           DecoratedBox(
+             decoration: BoxDecoration(
+               gradient: RadialGradient(
+-                center: const Alignment(0.85, -1.05),
+-                radius: 1.05,
++                center: const Alignment(0.85, -0.8),
++                radius: 1.0,
+                 colors: isLight
+-                    ? const [Color(0x1C0C8AA6), Color(0x00F5F1F6)]
+-                    : const [Color(0x2938E8FF), Color(0x00080716)],
++                    ? const [Color(0x280C8AA6), Color(0x00F5F1F6)]
++                    : const [Color(0x4A38E8FF), Color(0x000A071D)],
+               ),
+             ),
+           ),
+           CustomPaint(
+             painter: _CyberGridPainter(
+-              color: isLight ? const Color(0x120C8AA6) : const Color(0x1A38E8FF),
++              color: isLight ? const Color(0x160C8AA6) : const Color(0x2E38E8FF),
+             ),
+           ),
+         ],
+diff --git a/app/lib/widgets/home_bottom_bar.dart b/app/lib/widgets/home_bottom_bar.dart
+index ac0ee30..81bba37 100644
+--- a/app/lib/widgets/home_bottom_bar.dart
++++ b/app/lib/widgets/home_bottom_bar.dart
+@@ -1,8 +1,11 @@
++import 'package:flutter/foundation.dart';
+ import 'package:flutter/material.dart';
+ 
+ import 'package:font_awesome_flutter/font_awesome_flutter.dart';
+ 
++import 'package:omi/env/env.dart';
+ import 'package:omi/ui/omi_tokens.dart';
++import 'package:omi/ui/selfhost/remind_brand.dart';
+ import 'package:omi/utils/l10n_extensions.dart';
+ 
+ /// The two-bubbles glyph (FontAwesome `comments`, regular weight) that marks Ask Omi everywhere it
+@@ -29,7 +32,12 @@ const double kHomeScrollEndPadding = 24;
+ ///
+ /// viewPadding, not padding: the home Scaffold sets resizeToAvoidBottomInset: false, and
+ /// padding.bottom collapses to zero while a keyboard is open.
+-double homeBottomInset(BuildContext context) => MediaQuery.viewPaddingOf(context).bottom;
++double homeBottomInset(BuildContext context) {
++  if (Env.selfhosted && !kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
++    return MediaQuery.paddingOf(context).bottom;
++  }
++  return MediaQuery.viewPaddingOf(context).bottom;
++}
+ 
+ /// Distance from the bottom of the screen that a Home-shell page without the chat bar (Tasks)
+ /// clears: the system inset plus a little air.
+@@ -95,24 +103,43 @@ class HomeAskAnythingButton extends StatelessWidget {
+         key: const ValueKey('home_ask_omi_bar'),
+         behavior: HitTestBehavior.opaque,
+         onTap: onTap,
+-        child: Container(
+-          height: kHomeChatBarHeight,
+-          alignment: Alignment.center,
+-          decoration: BoxDecoration(
+-            color: OmiColors.surface1,
+-            borderRadius: OmiRadius.pillAll,
+-            border: Border.all(color: OmiColors.border, width: 1),
+-          ),
+-          child: Text(
+-            label,
+-            style: OmiType.subhead.copyWith(
+-              color: OmiColors.textPrimary,
+-              fontWeight: FontWeight.w500,
+-            ),
+-            textAlign: TextAlign.center,
+-            overflow: TextOverflow.ellipsis,
+-          ),
+-        ),
++        child: Env.selfhosted
++            ? RemindGradientFrame(
++                borderRadius: OmiRadius.pill,
++                strokeWidth: 1.3,
++                child: Container(
++                  height: kHomeChatBarHeight,
++                  alignment: Alignment.center,
++                  color: OmiColors.surface1,
++                  child: Text(
++                    label,
++                    style: OmiType.subhead.copyWith(
++                      color: OmiColors.textPrimary,
++                      fontWeight: FontWeight.w500,
++                    ),
++                    textAlign: TextAlign.center,
++                    overflow: TextOverflow.ellipsis,
++                  ),
++                ),
++              )
++            : Container(
++                height: kHomeChatBarHeight,
++                alignment: Alignment.center,
++                decoration: BoxDecoration(
++                  color: OmiColors.surface1,
++                  borderRadius: OmiRadius.pillAll,
++                  border: Border.all(color: OmiColors.border, width: 1),
++                ),
++                child: Text(
++                  label,
++                  style: OmiType.subhead.copyWith(
++                    color: OmiColors.textPrimary,
++                    fontWeight: FontWeight.w500,
++                  ),
++                  textAlign: TextAlign.center,
++                  overflow: TextOverflow.ellipsis,
++                ),
++              ),
+       ),
+     );
+   }
