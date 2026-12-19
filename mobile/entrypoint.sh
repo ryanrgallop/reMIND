@@ -3,10 +3,11 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: omi-build-android --api-url <url> [options]
+Usage: omi-build-android [options]
 
 Options:
-  --api-url <url>        Required backend base URL (e.g. https://omi.example.com)
+  --api-url <url>        Optional default backend URL (e.g. https://omi.example.com).
+                         Omit to build a universal APK where users enter their server URL in-app.
   --app-name <name>      Launcher app name (default: Self-Host Omi for dev flavor)
   --mode <mode>          release | profile | debug (default: release)
   --flavor <flavor>      dev | prod (default: dev)
@@ -72,19 +73,15 @@ while (($#)); do
   esac
 done
 
-if [[ -z "$API_URL" ]]; then
-  echo "ERROR: --api-url is required." >&2
-  usage >&2
-  exit 2
-fi
+if [[ -n "$API_URL" ]]; then
+  if [[ ! "$API_URL" =~ ^https?://[^[:space:]]+$ ]]; then
+    echo "ERROR: --api-url must start with http:// or https:// (got '$API_URL')." >&2
+    exit 2
+  fi
 
-if [[ ! "$API_URL" =~ ^https?://[^[:space:]]+$ ]]; then
-  echo "ERROR: --api-url must start with http:// or https:// (got '$API_URL')." >&2
-  exit 2
-fi
-
-if [[ "$API_URL" != */ ]]; then
-  API_URL="${API_URL}/"
+  if [[ "$API_URL" != */ ]]; then
+    API_URL="${API_URL}/"
+  fi
 fi
 
 case "$MODE" in
@@ -268,7 +265,7 @@ final class {cls} {{
     )
 PY
 
-echo "==> Building Android APK (flavor=$FLAVOR mode=$MODE arch=$ARCH api=$API_URL)"
+echo "==> Building Android APK (flavor=$FLAVOR mode=$MODE arch=$ARCH api=${API_URL:-<runtime>})"
 export OMI_API_BASE_URL="$API_URL"
 if [[ -n "$APP_NAME" ]]; then
   export OMI_APP_NAME="$APP_NAME"
@@ -405,13 +402,17 @@ if [[ "$VERIFY" == "true" ]]; then
     echo "ERROR: omi_api_base_url metadata missing from AndroidManifest.xml" >&2
     exit 1
   fi
-  if ! grep -Fq "$API_URL" <<<"$MANIFEST_TREE"; then
-    echo "ERROR: Configured API URL '$API_URL' not found in AndroidManifest.xml" >&2
-    exit 1
+  if [[ -n "$API_URL" ]]; then
+    if ! grep -Fq "$API_URL" <<<"$MANIFEST_TREE"; then
+      echo "ERROR: Configured API URL '$API_URL' not found in AndroidManifest.xml" >&2
+      exit 1
+    fi
+    echo "Verified API URL in manifest: $API_URL"
+  else
+    echo "Verified universal self-hosted APK (runtime server URL configured in app)"
   fi
   if [[ -n "$APP_NAME" ]] && ! grep -Fq "application-label:'${APP_NAME}'" <<<"$BADGING"; then
     echo "ERROR: Expected application-label:'${APP_NAME}' not found in APK badging" >&2
     exit 1
   fi
-  echo "Verified API URL in manifest: $API_URL"
 fi

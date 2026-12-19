@@ -1,0 +1,1870 @@
+diff --git a/app/android/app/src/dev/res/drawable/ic_launcher_selfhost_bg.xml b/app/android/app/src/dev/res/drawable/ic_launcher_selfhost_bg.xml
+new file mode 100644
+index 0000000..a8eb754
+--- /dev/null
++++ b/app/android/app/src/dev/res/drawable/ic_launcher_selfhost_bg.xml
+@@ -0,0 +1,13 @@
++<?xml version="1.0" encoding="utf-8"?>
++<vector xmlns:android="http://schemas.android.com/apk/res/android"
++    android:width="108dp"
++    android:height="108dp"
++    android:viewportWidth="108"
++    android:viewportHeight="108">
++  <path
++      android:fillColor="#0F172A"
++      android:pathData="M0,0h108v108h-108z"/>
++  <path
++      android:fillColor="#162238"
++      android:pathData="M54,10 A44,44 0 1,0 54,98 A44,44 0 1,0 54,10 Z"/>
++</vector>
+diff --git a/app/android/app/src/dev/res/drawable/ic_launcher_selfhost_fg.xml b/app/android/app/src/dev/res/drawable/ic_launcher_selfhost_fg.xml
+new file mode 100644
+index 0000000..72c9c08
+--- /dev/null
++++ b/app/android/app/src/dev/res/drawable/ic_launcher_selfhost_fg.xml
+@@ -0,0 +1,27 @@
++<?xml version="1.0" encoding="utf-8"?>
++<vector xmlns:android="http://schemas.android.com/apk/res/android"
++    android:width="108dp"
++    android:height="108dp"
++    android:viewportWidth="108"
++    android:viewportHeight="108">
++  <path
++      android:fillColor="#00000000"
++      android:strokeColor="#F8FAFC"
++      android:strokeWidth="4.2"
++      android:pathData="M54,28 A26,26 0 1,0 54,80 A26,26 0 1,0 54,28 Z"/>
++  <path
++      android:fillColor="#38BDF8"
++      android:pathData="M46,42 L62,42 Q66,42 66,46 L66,62 Q66,66 62,66 L46,66 Q42,66 42,62 L42,46 Q42,42 46,42 Z"/>
++  <path
++      android:fillColor="#00000000"
++      android:strokeColor="#0F172A"
++      android:strokeWidth="2.8"
++      android:strokeLineCap="round"
++      android:pathData="M48,50 L60,50"/>
++  <path
++      android:fillColor="#00000000"
++      android:strokeColor="#0F172A"
++      android:strokeWidth="2.8"
++      android:strokeLineCap="round"
++      android:pathData="M48,58 L60,58"/>
++</vector>
+diff --git a/app/android/app/src/dev/res/drawable/ic_launcher_selfhost_mono.xml b/app/android/app/src/dev/res/drawable/ic_launcher_selfhost_mono.xml
+new file mode 100644
+index 0000000..29e0506
+--- /dev/null
++++ b/app/android/app/src/dev/res/drawable/ic_launcher_selfhost_mono.xml
+@@ -0,0 +1,16 @@
++<?xml version="1.0" encoding="utf-8"?>
++<vector xmlns:android="http://schemas.android.com/apk/res/android"
++    android:width="108dp"
++    android:height="108dp"
++    android:viewportWidth="108"
++    android:viewportHeight="108">
++  <path
++      android:fillColor="#00000000"
++      android:strokeColor="#FFFFFF"
++      android:strokeWidth="4.2"
++      android:pathData="M54,28 A26,26 0 1,0 54,80 A26,26 0 1,0 54,28 Z"/>
++  <path
++      android:fillColor="#FFFFFF"
++      android:fillType="evenOdd"
++      android:pathData="M46,42 L62,42 Q66,42 66,46 L66,62 Q66,66 62,66 L46,66 Q42,66 42,62 L42,46 Q42,42 46,42 Z M47.5,48.6 L60.5,48.6 L60.5,51.4 L47.5,51.4 Z M47.5,56.6 L60.5,56.6 L60.5,59.4 L47.5,59.4 Z"/>
++</vector>
+diff --git a/app/android/app/src/dev/res/mipmap-anydpi-v26/ic_launcher.xml b/app/android/app/src/dev/res/mipmap-anydpi-v26/ic_launcher.xml
+new file mode 100644
+index 0000000..1caf32a
+--- /dev/null
++++ b/app/android/app/src/dev/res/mipmap-anydpi-v26/ic_launcher.xml
+@@ -0,0 +1,6 @@
++<?xml version="1.0" encoding="utf-8"?>
++<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
++  <background android:drawable="@drawable/ic_launcher_selfhost_bg"/>
++  <foreground android:drawable="@drawable/ic_launcher_selfhost_fg"/>
++  <monochrome android:drawable="@drawable/ic_launcher_selfhost_mono"/>
++</adaptive-icon>
+diff --git a/app/lib/env/backend_url_override.dart b/app/lib/env/backend_url_override.dart
+index 7587af5..272ef76 100644
+--- a/app/lib/env/backend_url_override.dart
++++ b/app/lib/env/backend_url_override.dart
+@@ -24,8 +24,23 @@ final class BackendUrlOverride {
+     return BackendUrlOverride._(uri.replace(path: normalizedPath).toString());
+   }
+ 
+-  static bool restore(String persistedUrl, {bool runtimeAllowed = !kReleaseMode}) {
+-    if (!runtimeAllowed) {
++  static bool get runtimeOverrideAllowed => !kReleaseMode || Env.selfhosted;
++
++  static String formatDisplayHost(String? url) {
++    final trimmed = (url ?? '').trim();
++    if (trimmed.isEmpty) return '';
++    final uri = Uri.tryParse(trimmed);
++    if (uri == null || uri.host.isEmpty) {
++      return trimmed.replaceFirst(RegExp(r'/+$'), '');
++    }
++    final isDefaultPort =
++        !uri.hasPort || (uri.scheme == 'https' && uri.port == 443) || (uri.scheme == 'http' && uri.port == 80);
++    return isDefaultPort ? uri.host : '${uri.host}:${uri.port}';
++  }
++
++  static bool restore(String persistedUrl, {bool? runtimeAllowed}) {
++    final allowed = runtimeAllowed ?? runtimeOverrideAllowed;
++    if (!allowed) {
+       Env.clearApiBaseUrlOverride();
+       return false;
+     }
+@@ -45,6 +60,12 @@ final class BackendUrlOverride {
+ 
+   static bool _isPrivateHost(String host) {
+     final normalized = host.toLowerCase();
++    if (normalized.endsWith('.local')) {
++      return true;
++    }
++    if (Env.isLocalDevelopmentApi('http://$normalized')) {
++      return true;
++    }
+     if (normalized == 'localhost' || normalized == 'host.docker.internal' || normalized == '::1') return true;
+ 
+     final octets = normalized.split('.').map(int.tryParse).toList();
+diff --git a/app/lib/env/env.dart b/app/lib/env/env.dart
+index efca9c4..780e0e8 100644
+--- a/app/lib/env/env.dart
++++ b/app/lib/env/env.dart
+@@ -133,10 +133,14 @@ abstract class Env {
+     return trimmed.endsWith('/') ? trimmed : '$trimmed/';
+   }
+ 
++  static String get defaultSelfhostApiBaseUrl =>
++      _apiBaseUrlFromDefine.isNotEmpty ? _ensureTrailingSlash(_apiBaseUrlFromDefine) : '';
++
+   // static String? get apiBaseUrl => 'https://omi-backend.ngrok.app/';
+   static String? get apiBaseUrl {
+     if (_apiBaseUrlOverride != null) return _apiBaseUrlOverride;
+     if (_apiBaseUrlFromDefine.isNotEmpty) return _ensureTrailingSlash(_apiBaseUrlFromDefine);
++    if (selfhosted) return '';
+     final configuredApiBaseUrl = _instance.apiBaseUrl;
+     if (configuredApiBaseUrl != null && configuredApiBaseUrl.isNotEmpty) {
+       return _ensureTrailingSlash(configuredApiBaseUrl);
+@@ -155,6 +159,9 @@ abstract class Env {
+   static String get authApiBaseUrl => authApiBaseUrlForProfile(profile, servingApiBaseUrl: apiBaseUrl);
+ 
+   static String authApiBaseUrlForProfile(AppEnvironmentProfile configuredProfile, {String? servingApiBaseUrl}) {
++    if (selfhosted) {
++      return servingApiBaseUrl ?? '';
++    }
+     if (configuredProfile == AppEnvironmentProfile.mobileBeta) {
+       return productionApiBaseUrl;
+     }
+@@ -194,6 +201,9 @@ abstract class Env {
+     final expected = effectiveProfile.defaultApiBaseUrl.replaceFirst(RegExp(r'/+$'), '');
+ 
+     if (selfhosted) {
++      if (normalized.isEmpty && selfhostedAuth) {
++        return;
++      }
+       final uri = Uri.tryParse(normalized);
+       if (uri == null || uri.host.isEmpty || (uri.scheme != 'http' && uri.scheme != 'https')) {
+         throw StateError('Self-hosted builds require a valid http(s) API_BASE_URL (got "$normalized").');
+@@ -229,6 +239,8 @@ abstract class Env {
+ 
+   static void requireProductionRouting() => validateStartupRouting(productionFamily: true);
+ 
++  static bool isLocalDevelopmentApi(String base) => _isLocalDevelopmentApi(base);
++
+   static bool _isLocalDevelopmentApi(String base) {
+     final uri = Uri.tryParse(base);
+     if (uri == null || uri.host.isEmpty || (uri.scheme != 'http' && uri.scheme != 'https')) {
+diff --git a/app/lib/main.dart b/app/lib/main.dart
+index 5b60b89..6a8ff9c 100644
+--- a/app/lib/main.dart
++++ b/app/lib/main.dart
+@@ -319,11 +319,11 @@ Future _init() async {
+   }
+ 
+   await PhysicalQualification.startupStage('shared_preferences', SharedPreferencesUtil.init);
++  // Persisted override must be live before self-hosted auth restore, auth resolution, and product traffic.
++  BackendUrlOverride.restore(SharedPreferencesUtil().customBackendUrl);
+   if (Env.selfhostedAuth) {
+     await PhysicalQualification.startupStage('selfhost_auth_restore', AuthService.instance.restoreSelfhostSession);
+   }
+-  // Persisted override must be live before auth resolution and product traffic.
+-  BackendUrlOverride.restore(SharedPreferencesUtil().customBackendUrl);
+   // ConnectivityService snapshots its health-check URLs when ServiceManager
+   // initializes, so initialize it only after restoring (or clearing) the
+   // persisted override. This also makes release builds pin their flavor URL
+diff --git a/app/lib/pages/onboarding/auth.dart b/app/lib/pages/onboarding/auth.dart
+index f8321fc..56fd12b 100644
+--- a/app/lib/pages/onboarding/auth.dart
++++ b/app/lib/pages/onboarding/auth.dart
+@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
+ import 'package:font_awesome_flutter/font_awesome_flutter.dart';
+ import 'package:provider/provider.dart';
+ 
++import 'package:omi/env/backend_url_override.dart';
+ import 'package:omi/env/env.dart';
+ import 'package:omi/pages/onboarding/widgets/onboarding_card.dart';
+ import 'package:omi/providers/auth_provider.dart';
+@@ -26,6 +27,7 @@ class AuthComponent extends StatefulWidget {
+ class _AuthComponentState extends State<AuthComponent> {
+   final _buttonsTop = GlobalKey();
+   late final VoidCallback _releaseFeedbackClearance;
++  final _serverUrlController = TextEditingController();
+   final _emailController = TextEditingController();
+   final _passwordController = TextEditingController();
+   final _nameController = TextEditingController();
+@@ -33,6 +35,10 @@ class _AuthComponentState extends State<AuthComponent> {
+   bool _obscurePassword = true;
+   bool _canRegister = true;
+   bool _hasUsers = true;
++  bool _editingServerUrl = false;
++  bool _probingServer = false;
++  SelfhostServerProbe? _serverProbe;
++  String? _serverError;
+   String? _errorMessage;
+ 
+   @override
+@@ -42,15 +48,62 @@ class _AuthComponentState extends State<AuthComponent> {
+     // buttons through the root clearance rather than a page OmiFeedbackClearance.
+     _releaseFeedbackClearance = OmiFeedback.claimBottomClearance(_clearSignInButtons);
+     if (Env.selfhostedAuth) {
+-      WidgetsBinding.instance.addPostFrameCallback((_) => _loadSelfhostAuthMode());
++      final initialUrl = (Env.apiBaseUrl ?? '').trim().replaceFirst(RegExp(r'/+$'), '');
++      _serverUrlController.text = initialUrl;
++      _editingServerUrl = initialUrl.isEmpty;
++      if (initialUrl.isNotEmpty) {
++        WidgetsBinding.instance.addPostFrameCallback((_) => _probeAndApplyServer(initialUrl, persist: false));
++      }
+     }
+   }
+ 
+-  Future<void> _loadSelfhostAuthMode() async {
++  Future<bool> _probeAndApplyServer(String rawUrl, {bool persist = true}) async {
++    final trimmed = rawUrl.trim();
++    if (trimmed.isEmpty) {
++      setState(() {
++        _serverProbe = null;
++        _serverError = 'Enter your server URL (for example https://omi.example.com).';
++        _editingServerUrl = true;
++      });
++      return false;
++    }
++    String normalized;
+     try {
+-      final mode = await context.read<AuthenticationProvider>().fetchSelfhostAuthMode();
+-      if (!mounted) return;
++      normalized = BackendUrlOverride.parse(trimmed).url;
++    } on FormatException catch (e) {
++      setState(() {
++        _serverProbe = null;
++        _serverError = e.message;
++        _editingServerUrl = true;
++      });
++      return false;
++    }
++    setState(() {
++      _probingServer = true;
++      _serverError = null;
++    });
++    final provider = context.read<AuthenticationProvider>();
++    final probe = await provider.probeSelfhostServer(normalized);
++    if (!mounted) return false;
++    if (!probe.healthy) {
+       setState(() {
++        _probingServer = false;
++        _serverProbe = probe;
++        _serverError = probe.error ?? 'Could not connect to server.';
++      });
++      return false;
++    }
++    if (persist) {
++      provider.applySelfhostServerUrl(normalized);
++    }
++    final mode = probe.authMode;
++    setState(() {
++      _probingServer = false;
++      _serverProbe = probe;
++      _serverError = null;
++      _editingServerUrl = false;
++      _serverUrlController.text = normalized.replaceFirst(RegExp(r'/+$'), '');
++      if (mode != null) {
+         _canRegister = mode.canRegister;
+         _hasUsers = mode.hasUsers;
+         if (!mode.canRegister) {
+@@ -58,12 +111,18 @@ class _AuthComponentState extends State<AuthComponent> {
+         } else if (!mode.hasUsers) {
+           _isRegisterMode = true;
+         }
+-      });
+-    } catch (_) {}
++      }
++    });
++    return true;
+   }
+ 
+   Future<void> _submitSelfhostAuth(AuthenticationProvider provider) async {
+     FocusManager.instance.primaryFocus?.unfocus();
++    final currentServer = (Env.apiBaseUrl ?? '').trim();
++    if (_editingServerUrl || currentServer.isEmpty) {
++      final ok = await _probeAndApplyServer(_serverUrlController.text, persist: true);
++      if (!ok || !mounted) return;
++    }
+     final email = _emailController.text.trim();
+     final password = _passwordController.text;
+     if (email.isEmpty || !email.contains('@')) {
+@@ -100,6 +159,7 @@ class _AuthComponentState extends State<AuthComponent> {
+   @override
+   void dispose() {
+     _releaseFeedbackClearance();
++    _serverUrlController.dispose();
+     _emailController.dispose();
+     _passwordController.dispose();
+     _nameController.dispose();
+@@ -132,7 +192,7 @@ class _AuthComponentState extends State<AuthComponent> {
+ 
+               // Title text
+               Text(
+-                context.l10n.speakTranscribeSummarize,
++                provider.isSelfhostAuth ? 'Self-Host Omi' : context.l10n.speakTranscribeSummarize,
+                 style: TextStyle(
+                   color: OmiColors.textPrimary,
+                   fontSize: 32,
+@@ -143,16 +203,18 @@ class _AuthComponentState extends State<AuthComponent> {
+                 textAlign: TextAlign.center,
+               ),
+ 
+-              const SizedBox(height: 32),
++              SizedBox(height: provider.isSelfhostAuth ? 20 : 32),
+ 
+               // Where the sign-in buttons start; toasts float above it.
+               SizedBox(key: _buttonsTop, width: double.infinity),
+ 
+               if (provider.isSelfhostAuth) ...[
++                _buildSelfhostServerSection(provider),
++                const SizedBox(height: 16),
+                 Text(
+                   _isRegisterMode && !_hasUsers
+                       ? 'First-Time Server Setup'
+-                      : (_isRegisterMode ? 'Create Local Server Account' : 'Sign In to Your Server'),
++                      : (_isRegisterMode ? 'Create Local Account' : 'Sign In'),
+                   style: TextStyle(
+                     color: OmiColors.textPrimary,
+                     fontSize: 16,
+@@ -161,27 +223,17 @@ class _AuthComponentState extends State<AuthComponent> {
+                   ),
+                   textAlign: TextAlign.center,
+                 ),
+-                const SizedBox(height: 6),
+-                Text(
+-                  'Server: ${(Env.apiBaseUrl ?? '').replaceFirst(RegExp(r'/+$'), '')}',
+-                  style: TextStyle(
+-                    color: OmiColors.textPrimary.withValues(alpha: 0.75),
+-                    fontSize: 12,
+-                    fontFamily: 'Manrope',
+-                  ),
+-                  textAlign: TextAlign.center,
+-                ),
+                 const SizedBox(height: 4),
+                 Text(
+-                  'Local account stored only on your self-hosted server. Nothing is sent to Omi cloud.',
++                  'Accounts and recordings stay on your server.',
+                   style: TextStyle(
+-                    color: OmiColors.textPrimary.withValues(alpha: 0.6),
++                    color: OmiColors.textPrimary.withValues(alpha: 0.65),
+                     fontSize: 12,
+                     fontFamily: 'Manrope',
+                   ),
+                   textAlign: TextAlign.center,
+                 ),
+-                const SizedBox(height: 16),
++                const SizedBox(height: 14),
+                 if (_isRegisterMode) ...[
+                   TextField(
+                     controller: _nameController,
+@@ -362,38 +414,188 @@ class _AuthComponentState extends State<AuthComponent> {
+               ],
+               ],
+ 
+-              const SizedBox(height: 24),
++              if (!provider.isSelfhostAuth) ...[
++                const SizedBox(height: 24),
+ 
+-              // Privacy policy text (same as welcome page)
+-              RichText(
+-                textAlign: TextAlign.center,
+-                text: TextSpan(
+-                  style: TextStyle(
+-                    color: OmiColors.textPrimary.withValues(alpha: 0.6),
+-                    fontSize: 11,
+-                    fontFamily: 'Manrope',
++                // Privacy policy text (same as welcome page)
++                RichText(
++                  textAlign: TextAlign.center,
++                  text: TextSpan(
++                    style: TextStyle(
++                      color: OmiColors.textPrimary.withValues(alpha: 0.6),
++                      fontSize: 11,
++                      fontFamily: 'Manrope',
++                    ),
++                    children: [
++                      TextSpan(text: context.l10n.byContinuingAgree),
++                      TextSpan(
++                        text: context.l10n.privacyPolicy,
++                        style: const TextStyle(decoration: TextDecoration.underline),
++                        recognizer: TapGestureRecognizer()..onTap = provider.openPrivacyPolicy,
++                      ),
++                      const TextSpan(text: ' & '),
++                      TextSpan(
++                        text: context.l10n.termsOfUse,
++                        style: const TextStyle(decoration: TextDecoration.underline),
++                        recognizer: TapGestureRecognizer()..onTap = provider.openTermsOfService,
++                      ),
++                      const TextSpan(text: '.'),
++                    ],
+                   ),
+-                  children: [
+-                    TextSpan(text: context.l10n.byContinuingAgree),
+-                    TextSpan(
+-                      text: context.l10n.privacyPolicy,
+-                      style: const TextStyle(decoration: TextDecoration.underline),
+-                      recognizer: TapGestureRecognizer()..onTap = provider.openPrivacyPolicy,
++                ),
++              ] else
++                const SizedBox(height: 12),
++            ],
++          ),
++        );
++      },
++    );
++  }
++
++  Widget _buildSelfhostServerSection(AuthenticationProvider provider) {
++    final currentUrl = (Env.apiBaseUrl ?? '').trim();
++    final hostLabel = BackendUrlOverride.formatDisplayHost(currentUrl);
++    final isHttps = currentUrl.toLowerCase().startsWith('https://');
++    final probe = _serverProbe;
++
++    if (!_editingServerUrl && currentUrl.isNotEmpty) {
++      final statusColor = _probingServer
++          ? OmiColors.textTertiary
++          : (probe?.healthy == true ? OmiColors.success : OmiColors.warning);
++      final statusText = _probingServer
++          ? 'Checking server...'
++          : (probe?.healthy == true
++              ? 'Connected (${probe!.latencyMs} ms)${isHttps ? ' · HTTPS' : ' · HTTP'}'
++              : (_serverError ?? 'Tap Change to check server'));
++
++      return Container(
++        width: double.infinity,
++        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
++        decoration: BoxDecoration(
++          color: OmiColors.surface1,
++          borderRadius: BorderRadius.circular(14),
++          border: Border.all(color: OmiColors.border),
++        ),
++        child: Row(
++          children: [
++            Icon(
++              isHttps ? Icons.lock_outline : Icons.dns_outlined,
++              size: 18,
++              color: statusColor,
++            ),
++            const SizedBox(width: 10),
++            Expanded(
++              child: Column(
++                crossAxisAlignment: CrossAxisAlignment.start,
++                children: [
++                  Text(
++                    hostLabel,
++                    maxLines: 1,
++                    overflow: TextOverflow.ellipsis,
++                    style: TextStyle(
++                      color: OmiColors.textPrimary,
++                      fontSize: 13,
++                      fontWeight: FontWeight.w600,
++                      fontFamily: 'Manrope',
+                     ),
+-                    const TextSpan(text: ' & '),
+-                    TextSpan(
+-                      text: context.l10n.termsOfUse,
+-                      style: const TextStyle(decoration: TextDecoration.underline),
+-                      recognizer: TapGestureRecognizer()..onTap = provider.openTermsOfService,
++                  ),
++                  const SizedBox(height: 2),
++                  Text(
++                    statusText,
++                    maxLines: 2,
++                    overflow: TextOverflow.ellipsis,
++                    style: TextStyle(
++                      color: statusColor,
++                      fontSize: 11,
++                      fontFamily: 'Manrope',
+                     ),
+-                    const TextSpan(text: '.'),
+-                  ],
++                  ),
++                ],
++              ),
++            ),
++            TextButton(
++              onPressed: provider.loading || _probingServer
++                  ? null
++                  : () => setState(() {
++                        _editingServerUrl = true;
++                        _serverError = null;
++                      }),
++              child: const Text('Change'),
++            ),
++          ],
++        ),
++      );
++    }
++
++    return Container(
++      width: double.infinity,
++      padding: const EdgeInsets.all(12),
++      decoration: BoxDecoration(
++        color: OmiColors.surface1,
++        borderRadius: BorderRadius.circular(14),
++        border: Border.all(color: OmiColors.border),
++      ),
++      child: Column(
++        crossAxisAlignment: CrossAxisAlignment.stretch,
++        children: [
++          TextField(
++            controller: _serverUrlController,
++            keyboardType: TextInputType.url,
++            autocorrect: false,
++            textInputAction: TextInputAction.go,
++            onSubmitted: (_) {
++              if (!_probingServer && !provider.loading) {
++                _probeAndApplyServer(_serverUrlController.text, persist: true);
++              }
++            },
++            style: TextStyle(color: OmiColors.textPrimary, fontSize: 14),
++            decoration: InputDecoration(
++              labelText: 'Server URL',
++              hintText: 'https://omi.example.com',
++              filled: true,
++              fillColor: OmiColors.surface2,
++              isDense: true,
++              border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
++            ),
++          ),
++          if (_serverError != null) ...[
++            const SizedBox(height: 8),
++            Text(
++              _serverError!,
++              style: TextStyle(color: OmiColors.danger, fontSize: 12),
++            ),
++          ],
++          const SizedBox(height: 8),
++          Row(
++            children: [
++              if (currentUrl.isNotEmpty)
++                TextButton(
++                  onPressed: _probingServer
++                      ? null
++                      : () => setState(() {
++                            _serverUrlController.text = currentUrl.replaceFirst(RegExp(r'/+$'), '');
++                            _editingServerUrl = false;
++                            _serverError = null;
++                          }),
++                  child: const Text('Cancel'),
+                 ),
++              const Spacer(),
++              FilledButton(
++                onPressed: _probingServer || provider.loading
++                    ? null
++                    : () => _probeAndApplyServer(_serverUrlController.text, persist: true),
++                child: _probingServer
++                    ? const SizedBox(
++                        width: 14,
++                        height: 14,
++                        child: CircularProgressIndicator(strokeWidth: 2),
++                      )
++                    : const Text('Connect'),
+               ),
+             ],
+           ),
+-        );
+-      },
++        ],
++      ),
+     );
+   }
+ }
+diff --git a/app/lib/pages/settings/data_privacy_page.dart b/app/lib/pages/settings/data_privacy_page.dart
+index c403a39..5e76752 100644
+--- a/app/lib/pages/settings/data_privacy_page.dart
++++ b/app/lib/pages/settings/data_privacy_page.dart
+@@ -9,6 +9,8 @@ import 'package:provider/provider.dart';
+ import 'package:url_launcher/url_launcher.dart';
+ 
+ import 'package:omi/backend/schema/app.dart';
++import 'package:omi/env/backend_url_override.dart';
++import 'package:omi/env/env.dart';
+ import 'package:omi/pages/apps/app_detail/app_detail.dart';
+ import 'package:omi/providers/app_provider.dart';
+ import 'package:omi/providers/user_provider.dart';
+@@ -76,6 +78,36 @@ class _DataPrivacyPageState extends State<DataPrivacyPage> {
+   }
+ 
+   Widget _buildEncryptionBanner(BuildContext context) {
++    if (Env.selfhosted) {
++      final host = BackendUrlOverride.formatDisplayHost(Env.apiBaseUrl);
++      final serverLabel = host.isEmpty ? 'your self-hosted server' : host;
++      return Container(
++        padding: const EdgeInsets.all(OmiSpacing.md),
++        decoration: BoxDecoration(
++          color: OmiColors.surface1,
++          borderRadius: OmiRadius.lgAll,
++          border: Border.all(color: OmiColors.border),
++        ),
++        child: Row(
++          crossAxisAlignment: CrossAxisAlignment.start,
++          children: [
++            Container(
++              width: 40,
++              height: 40,
++              decoration: BoxDecoration(color: OmiColors.surface2, borderRadius: OmiRadius.mdAll),
++              child: Icon(Icons.lock_outline, color: OmiColors.textPrimary, size: 20),
++            ),
++            const SizedBox(width: 14),
++            Expanded(
++              child: Text(
++                'Your recordings, transcripts, and memories are stored on $serverLabel. Nothing is sent to Omi cloud servers.',
++                style: OmiType.subhead.copyWith(color: OmiColors.textSecondary, height: 1.5),
++              ),
++            ),
++          ],
++        ),
++      );
++    }
+     return Container(
+       padding: const EdgeInsets.all(OmiSpacing.md),
+       decoration: BoxDecoration(
+diff --git a/app/lib/pages/settings/developer.dart b/app/lib/pages/settings/developer.dart
+index 206f398..d4a6bbe 100644
+--- a/app/lib/pages/settings/developer.dart
++++ b/app/lib/pages/settings/developer.dart
+@@ -15,6 +15,7 @@ import 'package:omi/pages/settings/developer_mcp_section.dart';
+ import 'package:omi/pages/settings/settings_destinations.dart';
+ import 'package:omi/pages/settings/settings_search_index.dart';
+ import 'package:omi/pages/settings/widgets/developer_api_keys_section.dart';
++import 'package:omi/env/env.dart';
+ import 'package:omi/providers/developer_mode_provider.dart';
+ import 'package:omi/providers/device_provider.dart';
+ import 'package:omi/providers/mcp_provider.dart';
+@@ -378,32 +379,34 @@ class _DeveloperSettingsPageState extends State<_DeveloperSettingsPageView> {
+               body: ListView(
+                 padding: const EdgeInsets.fromLTRB(OmiSpacing.lg, OmiSpacing.xs, OmiSpacing.lg, OmiSpacing.xxl),
+                 children: [
+-                  // Agent setup leads: most people open this page to connect Claude, ChatGPT or
+-                  // Codex, and the web developer home is where prompts and keys live.
+-                  OmiSettingsGroup(
+-                    children: [
+-                      OmiSettingsRow(
+-                        key: const ValueKey('developer_connect_agent'),
+-                        leading: const FaIcon(FontAwesomeIcons.terminal),
+-                        title: l10n.connectAnAgent,
+-                        subtitle: l10n.connectAnAgentSubtitle,
+-                        showChevron: true,
+-                        onTap: () => openSettingsDestination(context, SettingsDestination.connectAgent),
+-                      ),
+-                    ],
+-                  ),
+-                  const SizedBox(height: OmiSpacing.xxl),
+-                  OmiSettingsGroup(
+-                    header: l10n.appCreators,
+-                    children: [
+-                      OmiSettingsRow(
+-                        leading: const FaIcon(FontAwesomeIcons.solidCreditCard),
+-                        title: l10n.creatorPayouts,
+-                        onTap: () => openSettingsDestination(context, SettingsDestination.creatorPayouts),
+-                      ),
+-                    ],
+-                  ),
+-                  const SizedBox(height: OmiSpacing.xxl),
++                  if (!Env.selfhosted) ...[
++                    // Agent setup leads: most people open this page to connect Claude, ChatGPT or
++                    // Codex, and the web developer home is where prompts and keys live.
++                    OmiSettingsGroup(
++                      children: [
++                        OmiSettingsRow(
++                          key: const ValueKey('developer_connect_agent'),
++                          leading: const FaIcon(FontAwesomeIcons.terminal),
++                          title: l10n.connectAnAgent,
++                          subtitle: l10n.connectAnAgentSubtitle,
++                          showChevron: true,
++                          onTap: () => openSettingsDestination(context, SettingsDestination.connectAgent),
++                        ),
++                      ],
++                    ),
++                    const SizedBox(height: OmiSpacing.xxl),
++                    OmiSettingsGroup(
++                      header: l10n.appCreators,
++                      children: [
++                        OmiSettingsRow(
++                          leading: const FaIcon(FontAwesomeIcons.solidCreditCard),
++                          title: l10n.creatorPayouts,
++                          onTap: () => openSettingsDestination(context, SettingsDestination.creatorPayouts),
++                        ),
++                      ],
++                    ),
++                    const SizedBox(height: OmiSpacing.xxl),
++                  ],
+                   _buildDebugLogs(),
+                   const SizedBox(height: OmiSpacing.xxl),
+                   const DeveloperApiKeysSection(),
+diff --git a/app/lib/pages/settings/notifications_settings_page.dart b/app/lib/pages/settings/notifications_settings_page.dart
+index 907522d..337cca7 100644
+--- a/app/lib/pages/settings/notifications_settings_page.dart
++++ b/app/lib/pages/settings/notifications_settings_page.dart
+@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
+ import 'package:font_awesome_flutter/font_awesome_flutter.dart';
+ import 'package:omi/backend/http/api/users.dart';
+ import 'package:omi/backend/preferences.dart';
++import 'package:omi/env/env.dart';
+ import 'package:omi/utils/l10n_extensions.dart';
+ import 'package:omi/widgets/shimmer_with_timeout.dart';
+ import 'package:omi/ui/ui.dart';
+@@ -245,6 +246,30 @@ class _NotificationsSettingsPageState extends State<NotificationsSettingsPage> {
+                 : ListView(
+                     padding: const EdgeInsets.all(OmiSpacing.md),
+                     children: [
++                      if (Env.selfhosted) ...[
++                        Container(
++                          padding: const EdgeInsets.all(OmiSpacing.md),
++                          decoration: BoxDecoration(
++                            color: OmiColors.surface1,
++                            borderRadius: OmiRadius.lgAll,
++                            border: Border.all(color: OmiColors.border),
++                          ),
++                          child: Row(
++                            crossAxisAlignment: CrossAxisAlignment.start,
++                            children: [
++                              Icon(Icons.info_outline, color: OmiColors.textSecondary, size: 20),
++                              const SizedBox(width: OmiSpacing.sm),
++                              Expanded(
++                                child: Text(
++                                  'Push notifications are disabled in self-hosted builds. Daily summaries still generate on your server at the scheduled time and appear in the app.',
++                                  style: OmiType.footnote.copyWith(color: OmiColors.textSecondary, height: 1.5),
++                                ),
++                              ),
++                            ],
++                          ),
++                        ),
++                        const SizedBox(height: OmiSpacing.lg),
++                      ],
+                       OmiSectionHeader(
+                         context.l10n.notificationFrequency,
+                         subtitle: context.l10n.notificationFrequencyDescription,
+diff --git a/app/lib/pages/settings/profile.dart b/app/lib/pages/settings/profile.dart
+index 1073cfd..d9fe037 100644
+--- a/app/lib/pages/settings/profile.dart
++++ b/app/lib/pages/settings/profile.dart
+@@ -3,12 +3,17 @@ import 'package:flutter/material.dart';
+ import 'package:font_awesome_flutter/font_awesome_flutter.dart';
+ 
+ import 'package:omi/backend/preferences.dart';
++import 'package:omi/env/backend_url_override.dart';
++import 'package:omi/env/env.dart';
+ import 'package:omi/pages/settings/change_name_widget.dart';
++import 'package:omi/pages/settings/selfhost_server_page.dart';
+ import 'package:omi/pages/settings/settings_destinations.dart';
+ import 'package:omi/pages/settings/settings_groups.dart';
+ import 'package:omi/pages/settings/settings_search_index.dart';
++import 'package:omi/services/auth_service.dart';
+ import 'package:omi/ui/ui.dart';
+ import 'package:omi/utils/l10n_extensions.dart';
++import 'package:omi/utils/other/temp.dart';
+ import 'package:omi/utils/platform/platform_manager.dart';
+ 
+ /// Account: who you are (name, email), your plan and referrals, your user id, and at the bottom
+@@ -37,6 +42,13 @@ class _ProfilePageState extends State<ProfilePage> {
+     if (mounted) setState(() {});
+   }
+ 
++  Future<void> _changePassword() async {
++    final updated = await showDialog<bool>(context: context, builder: (_) => const _SelfhostChangePasswordDialog());
++    if (updated == true && mounted) {
++      OmiFeedback.confirm(context, 'Password updated');
++    }
++  }
++
+   @override
+   Widget build(BuildContext context) {
+     final l10n = context.l10n;
+@@ -74,6 +86,31 @@ class _ProfilePageState extends State<ProfilePage> {
+               ),
+             ],
+           ),
++          if (Env.selfhostedAuth) ...[
++            const SizedBox(height: OmiSpacing.xl),
++            OmiSettingsGroup(
++              header: 'Self-Hosted Account',
++              children: [
++                OmiSettingsRow(
++                  key: const ValueKey('settings_row_account_server'),
++                  leading: const FaIcon(FontAwesomeIcons.server),
++                  title: 'Server',
++                  value: BackendUrlOverride.formatDisplayHost(Env.apiBaseUrl).isEmpty
++                      ? 'Not configured'
++                      : BackendUrlOverride.formatDisplayHost(Env.apiBaseUrl),
++                  showChevron: true,
++                  onTap: () => routeToPage(context, const SelfhostServerPage()),
++                ),
++                OmiSettingsRow(
++                  key: const ValueKey('settings_row_change_password'),
++                  leading: const FaIcon(FontAwesomeIcons.key),
++                  title: 'Change Password',
++                  showChevron: true,
++                  onTap: _changePassword,
++                ),
++              ],
++            ),
++          ],
+           const SizedBox(height: OmiSpacing.xl),
+           OmiSettingsGroup(
+             children: [
+@@ -100,3 +137,152 @@ class _ProfilePageState extends State<ProfilePage> {
+     );
+   }
+ }
++
++class _SelfhostChangePasswordDialog extends StatefulWidget {
++  const _SelfhostChangePasswordDialog();
++
++  @override
++  State<_SelfhostChangePasswordDialog> createState() => _SelfhostChangePasswordDialogState();
++}
++
++class _SelfhostChangePasswordDialogState extends State<_SelfhostChangePasswordDialog> {
++  final _currentController = TextEditingController();
++  final _newController = TextEditingController();
++  final _confirmController = TextEditingController();
++  bool _saving = false;
++  bool _obscure = true;
++  String? _error;
++
++  @override
++  void dispose() {
++    _currentController.dispose();
++    _newController.dispose();
++    _confirmController.dispose();
++    super.dispose();
++  }
++
++  Future<void> _submit() async {
++    final current = _currentController.text;
++    final next = _newController.text;
++    final confirm = _confirmController.text;
++    if (current.isEmpty) {
++      setState(() => _error = 'Enter your current password.');
++      return;
++    }
++    if (next.length < 8) {
++      setState(() => _error = 'New password must be at least 8 characters.');
++      return;
++    }
++    if (next != confirm) {
++      setState(() => _error = 'New passwords do not match.');
++      return;
++    }
++    if (next == current) {
++      setState(() => _error = 'New password must be different from your current password.');
++      return;
++    }
++    setState(() {
++      _saving = true;
++      _error = null;
++    });
++    try {
++      await AuthService.instance.changeSelfhostPassword(
++        currentPassword: current,
++        newPassword: next,
++      );
++      if (mounted) Navigator.of(context).pop(true);
++    } catch (e) {
++      if (mounted) {
++        setState(() {
++          _saving = false;
++          _error = e.toString();
++        });
++      }
++    }
++  }
++
++  InputDecoration _decoration(String hint) => InputDecoration(
++        hintText: hint,
++        hintStyle: OmiType.body.copyWith(color: OmiColors.textTertiary),
++        filled: true,
++        fillColor: OmiColors.surface2,
++        isDense: true,
++        contentPadding: const EdgeInsets.symmetric(horizontal: OmiSpacing.sm, vertical: OmiSpacing.sm),
++        border: const OutlineInputBorder(borderRadius: OmiRadius.smAll, borderSide: BorderSide.none),
++        enabledBorder: const OutlineInputBorder(borderRadius: OmiRadius.smAll, borderSide: BorderSide.none),
++        focusedBorder: OutlineInputBorder(
++          borderRadius: OmiRadius.smAll,
++          borderSide: BorderSide(color: OmiColors.textTertiary),
++        ),
++      );
++
++  @override
++  Widget build(BuildContext context) {
++    return OmiAlertDialog(
++      title: 'Change Password',
++      message: 'Updates your password on this self-hosted server and signs out other sessions.',
++      content: Material(
++        type: MaterialType.transparency,
++        child: Column(
++          mainAxisSize: MainAxisSize.min,
++          crossAxisAlignment: CrossAxisAlignment.stretch,
++          children: [
++            TextField(
++              controller: _currentController,
++              obscureText: _obscure,
++              enabled: !_saving,
++              textInputAction: TextInputAction.next,
++              style: OmiType.body,
++              decoration: _decoration('Current password'),
++            ),
++            const SizedBox(height: OmiSpacing.xs),
++            TextField(
++              controller: _newController,
++              obscureText: _obscure,
++              enabled: !_saving,
++              textInputAction: TextInputAction.next,
++              style: OmiType.body,
++              decoration: _decoration('New password (8+ characters)'),
++            ),
++            const SizedBox(height: OmiSpacing.xs),
++            TextField(
++              controller: _confirmController,
++              obscureText: _obscure,
++              enabled: !_saving,
++              textInputAction: TextInputAction.done,
++              onSubmitted: (_) {
++                if (!_saving) _submit();
++              },
++              style: OmiType.body,
++              decoration: _decoration('Confirm new password'),
++            ),
++            const SizedBox(height: OmiSpacing.xs),
++            Align(
++              alignment: Alignment.centerRight,
++              child: TextButton(
++                onPressed: _saving ? null : () => setState(() => _obscure = !_obscure),
++                child: Text(_obscure ? 'Show passwords' : 'Hide passwords'),
++              ),
++            ),
++            if (_error != null) ...[
++              const SizedBox(height: OmiSpacing.xxs),
++              Text(
++                _error!,
++                style: OmiType.footnote.copyWith(color: OmiColors.danger),
++                textAlign: TextAlign.center,
++              ),
++            ],
++          ],
++        ),
++      ),
++      actions: [
++        OmiDialogAction(label: context.l10n.cancel, onPressed: _saving ? null : () => Navigator.of(context).pop(false)),
++        OmiDialogAction(
++          label: _saving ? 'Saving...' : context.l10n.save,
++          isDefault: true,
++          onPressed: _saving ? null : _submit,
++        ),
++      ],
++    );
++  }
++}
+diff --git a/app/lib/pages/settings/selfhost_server_page.dart b/app/lib/pages/settings/selfhost_server_page.dart
+new file mode 100644
+index 0000000..fb9b075
+--- /dev/null
++++ b/app/lib/pages/settings/selfhost_server_page.dart
+@@ -0,0 +1,140 @@
++import 'package:flutter/material.dart';
++import 'package:font_awesome_flutter/font_awesome_flutter.dart';
++
++import 'package:omi/env/backend_url_override.dart';
++import 'package:omi/env/env.dart';
++import 'package:omi/pages/settings/sign_out.dart';
++import 'package:omi/services/auth/selfhost_auth_service.dart';
++import 'package:omi/services/auth_service.dart';
++import 'package:omi/ui/ui.dart';
++
++class SelfhostServerPage extends StatefulWidget {
++  const SelfhostServerPage({super.key});
++
++  @override
++  State<SelfhostServerPage> createState() => _SelfhostServerPageState();
++}
++
++class _SelfhostServerPageState extends State<SelfhostServerPage> {
++  bool _testing = false;
++  SelfhostServerProbe? _probe;
++
++  @override
++  void initState() {
++    super.initState();
++    _runProbe();
++  }
++
++  Future<void> _runProbe() async {
++    final url = (Env.apiBaseUrl ?? '').trim();
++    if (url.isEmpty) return;
++    setState(() => _testing = true);
++    final result = await AuthService.instance.probeSelfhostServer(url);
++    if (!mounted) return;
++    setState(() {
++      _testing = false;
++      _probe = result;
++    });
++  }
++
++  String _registrationSummary(SelfhostAuthMode mode) {
++    if (mode.canRegister) return 'Open';
++    if (mode.singleUser) return 'Locked (single user)';
++    return 'Closed';
++  }
++
++  @override
++  Widget build(BuildContext context) {
++    final rawUrl = (Env.apiBaseUrl ?? '').trim().replaceFirst(RegExp(r'/+$'), '');
++    final isHttps = rawUrl.toLowerCase().startsWith('https://');
++    final probe = _probe;
++
++    final String statusTitle;
++    final Color statusColor;
++    if (_testing) {
++      statusTitle = 'Checking...';
++      statusColor = OmiColors.textTertiary;
++    } else if (probe == null) {
++      statusTitle = rawUrl.isEmpty ? 'Not configured' : 'Unknown';
++      statusColor = OmiColors.textTertiary;
++    } else if (probe.healthy) {
++      statusTitle = 'Connected (${probe.latencyMs} ms)';
++      statusColor = OmiColors.success;
++    } else {
++      statusTitle = 'Unreachable';
++      statusColor = OmiColors.danger;
++    }
++
++    return Scaffold(
++      key: const ValueKey('settings_page_selfhost_server'),
++      appBar: AppBar(leading: const OmiBackButton(), title: const Text('Server')),
++      body: ListView(
++        padding: const EdgeInsets.fromLTRB(OmiSpacing.lg, OmiSpacing.lg, OmiSpacing.lg, OmiSpacing.xxl),
++        children: [
++          OmiSettingsGroup(
++            header: 'Connection',
++            children: [
++              OmiSettingsRow(
++                leading: Icon(Icons.circle, size: 12, color: statusColor),
++                title: 'Status',
++                value: statusTitle,
++                subtitle: probe != null && !probe.healthy ? probe.error : null,
++                showChevron: false,
++              ),
++              OmiSettingsRow(
++                leading: const FaIcon(FontAwesomeIcons.server),
++                title: 'Server URL',
++                subtitle: rawUrl.isEmpty ? 'Not configured' : rawUrl,
++                showChevron: false,
++                onTap: rawUrl.isEmpty ? null : () => OmiClipboard.copy(context, rawUrl, what: 'Server URL'),
++              ),
++              OmiSettingsRow(
++                leading: FaIcon(isHttps ? FontAwesomeIcons.lock : FontAwesomeIcons.globe),
++                title: 'Transport',
++                value: rawUrl.isEmpty ? 'None' : (isHttps ? 'HTTPS' : 'HTTP (local)'),
++                showChevron: false,
++              ),
++              if (probe?.authMode != null)
++                OmiSettingsRow(
++                  leading: const FaIcon(FontAwesomeIcons.userShield),
++                  title: 'Registration',
++                  value: _registrationSummary(probe!.authMode!),
++                  showChevron: false,
++                ),
++            ],
++          ),
++          const SizedBox(height: OmiSpacing.md),
++          OmiButton.secondary(
++            label: _testing ? 'Testing...' : 'Test Connection',
++            expand: true,
++            isLoading: _testing,
++            onPressed: _testing || rawUrl.isEmpty ? null : _runProbe,
++          ),
++          const SizedBox(height: OmiSpacing.xxl),
++          OmiSettingsGroup(
++            header: 'Switch Server',
++            headerSubtitle:
++                'Sign out to connect to a different server URL. Your paired Omi device stays remembered on this phone.',
++            children: [
++              OmiSettingsRow(
++                leading: const FaIcon(FontAwesomeIcons.rightFromBracket),
++                title: 'Sign Out & Switch Server',
++                isDestructive: true,
++                showChevron: false,
++                onTap: () => confirmAndSignOut(context),
++              ),
++            ],
++          ),
++          if (Env.defaultSelfhostApiBaseUrl.isNotEmpty) ...[
++            const SizedBox(height: OmiSpacing.xl),
++            Text(
++              'Default build server: ${BackendUrlOverride.formatDisplayHost(Env.defaultSelfhostApiBaseUrl)}',
++              textAlign: TextAlign.center,
++              style: OmiType.footnote.copyWith(color: OmiColors.textTertiary),
++            ),
++          ],
++        ],
++      ),
++    );
++  }
++}
+diff --git a/app/lib/pages/settings/settings_drawer.dart b/app/lib/pages/settings/settings_drawer.dart
+index 1aa2fab..6976267 100644
+--- a/app/lib/pages/settings/settings_drawer.dart
++++ b/app/lib/pages/settings/settings_drawer.dart
+@@ -4,6 +4,9 @@ import 'package:font_awesome_flutter/font_awesome_flutter.dart';
+ import 'package:provider/provider.dart';
+ 
+ import 'package:omi/backend/preferences.dart';
++import 'package:omi/env/backend_url_override.dart';
++import 'package:omi/env/env.dart';
++import 'package:omi/pages/settings/selfhost_server_page.dart';
+ import 'package:omi/pages/settings/settings_destinations.dart';
+ import 'package:omi/pages/settings/settings_groups.dart';
+ import 'package:omi/providers/usage_provider.dart';
+@@ -12,6 +15,7 @@ import 'package:omi/pages/settings/settings_search_index.dart';
+ import 'package:omi/providers/device_provider.dart';
+ import 'package:omi/ui/ui.dart';
+ import 'package:omi/utils/l10n_extensions.dart';
++import 'package:omi/utils/other/temp.dart';
+ import 'package:omi/utils/platform/platform_service.dart';
+ 
+ /// The Settings sheet: Account, then eight groups (Device, Recording & Transcription, Voice,
+@@ -76,9 +80,10 @@ class _SettingsDrawerState extends State<SettingsDrawer> {
+ 
+   SettingsSearchScope _searchScope(BuildContext context) => SettingsSearchScope(
+         deviceConnected: context.read<DeviceProvider>().isConnected,
+-        supportLinks: PlatformService.isIntercomSupported,
++        supportLinks: !Env.selfhosted && PlatformService.isIntercomSupported,
+         android: PlatformService.isAndroid,
+         rememberedDevice: context.read<DeviceProvider>().hasRememberedDevice,
++        selfhosted: Env.selfhosted,
+       );
+ 
+   // ---------------------------------------------------------------------------------------------
+@@ -145,33 +150,55 @@ class _SettingsDrawerState extends State<SettingsDrawer> {
+           ],
+         ),
+         const SizedBox(height: OmiSpacing.xl),
+-        // Plan, referrals and feedback stay one tap from the sheet (David, 2026-09-24).
+-        OmiSettingsGroup(
+-          children: [
+-            if (showUpgrade)
++        if (Env.selfhosted)
++          OmiSettingsGroup(
++            children: [
++              OmiSettingsRow(
++                key: const ValueKey('settings_row_selfhost_server'),
++                leading: const FaIcon(FontAwesomeIcons.server),
++                title: 'Server',
++                subtitle: BackendUrlOverride.formatDisplayHost(Env.apiBaseUrl).isEmpty
++                    ? 'Not configured'
++                    : BackendUrlOverride.formatDisplayHost(Env.apiBaseUrl),
++                trailing: (Env.apiBaseUrl ?? '').toLowerCase().startsWith('https://')
++                    ? SettingsTag('HTTPS', OmiColors.success)
++                    : SettingsTag('HTTP', OmiColors.warning),
++                showChevron: true,
++                onTap: () async {
++                  await routeToPage(context, const SelfhostServerPage());
++                  if (mounted) setState(() {});
++                },
++              ),
++            ],
++          )
++        else
++          // Plan, referrals and feedback stay one tap from the sheet (David, 2026-09-24).
++          OmiSettingsGroup(
++            children: [
++              if (showUpgrade)
++                _row(
++                  SettingsDestination.upgrade,
++                  key: 'settings_row_upgrade',
++                  icon: FontAwesomeIcons.crown,
++                  title: l10n.upgrade,
++                  subtitle: l10n.settingsUpgradeTrialSubtitle(7),
++                ),
+               _row(
+-                SettingsDestination.upgrade,
+-                key: 'settings_row_upgrade',
+-                icon: FontAwesomeIcons.crown,
+-                title: l10n.upgrade,
+-                subtitle: l10n.settingsUpgradeTrialSubtitle(7),
++                SettingsDestination.planAndUsage,
++                key: 'settings_row_planAndUsage',
++                icon: FontAwesomeIcons.chartLine,
++                title: l10n.planAndUsage,
++                value: planValue,
+               ),
+-            _row(
+-              SettingsDestination.planAndUsage,
+-              key: 'settings_row_planAndUsage',
+-              icon: FontAwesomeIcons.chartLine,
+-              title: l10n.planAndUsage,
+-              value: planValue,
+-            ),
+-            _row(
+-              SettingsDestination.referral,
+-              key: 'settings_row_referral',
+-              icon: FontAwesomeIcons.gift,
+-              title: l10n.referralProgram,
+-              tag: SettingsTag(l10n.newTag, OmiColors.success),
+-            ),
+-          ],
+-        ),
++              _row(
++                SettingsDestination.referral,
++                key: 'settings_row_referral',
++                icon: FontAwesomeIcons.gift,
++                title: l10n.referralProgram,
++                tag: SettingsTag(l10n.newTag, OmiColors.success),
++              ),
++            ],
++          ),
+         const SizedBox(height: OmiSpacing.xl),
+         OmiSettingsGroup(
+           children: [
+@@ -206,12 +233,13 @@ class _SettingsDrawerState extends State<SettingsDrawer> {
+               title: l10n.integrations,
+               tag: SettingsTag(l10n.beta, OmiColors.warning),
+             ),
+-            _row(
+-              SettingsDestination.connectAgent,
+-              key: 'settings_row_connect_agent',
+-              icon: FontAwesomeIcons.terminal,
+-              title: l10n.connectAnAgent,
+-            ),
++            if (!Env.selfhosted)
++              _row(
++                SettingsDestination.connectAgent,
++                key: 'settings_row_connect_agent',
++                icon: FontAwesomeIcons.terminal,
++                title: l10n.connectAnAgent,
++              ),
+             _row(
+               SettingsDestination.privacyGroup,
+               key: 'settings_group_privacy',
+@@ -247,7 +275,7 @@ class _SettingsDrawerState extends State<SettingsDrawer> {
+               icon: FontAwesomeIcons.circleQuestion,
+               title: l10n.helpAndAbout,
+             ),
+-            if (PlatformService.isIntercomSupported)
++            if (!Env.selfhosted && PlatformService.isIntercomSupported)
+               _row(
+                 SettingsDestination.feedback,
+                 key: 'settings_row_feedback',
+diff --git a/app/lib/pages/settings/settings_groups.dart b/app/lib/pages/settings/settings_groups.dart
+index 4cc4e91..075d8cb 100644
+--- a/app/lib/pages/settings/settings_groups.dart
++++ b/app/lib/pages/settings/settings_groups.dart
+@@ -9,8 +9,11 @@ import 'package:provider/provider.dart';
+ 
+ import 'package:omi/pages/phone_calls/phone_calls_feature.dart';
+ import 'package:omi/backend/preferences.dart';
++import 'package:omi/env/backend_url_override.dart';
++import 'package:omi/env/env.dart';
+ import 'package:omi/models/stt_provider.dart';
+ import 'package:omi/pages/settings/data_export.dart';
++import 'package:omi/pages/settings/selfhost_server_page.dart';
+ import 'package:omi/pages/settings/settings_destinations.dart';
+ import 'package:omi/pages/settings/settings_search_index.dart';
+ import 'package:omi/providers/capture_provider.dart';
+@@ -18,6 +21,7 @@ import 'package:omi/providers/appearance_provider.dart';
+ import 'package:omi/providers/device_provider.dart';
+ import 'package:omi/ui/ui.dart';
+ import 'package:omi/utils/l10n_extensions.dart';
++import 'package:omi/utils/other/temp.dart';
+ import 'package:omi/utils/platform/platform_service.dart';
+ 
+ /// The Settings group pages. The Settings sheet shows Account, the five groups here, Integrations
+@@ -424,8 +428,16 @@ class _HelpAboutGroupPageState extends State<HelpAboutGroupPage> with _GroupRows
+   }
+ 
+   Future<void> _copyVersionInfo() async {
+-    final versionPart = _buildNumber != null ? 'Omi AI ${_version ?? ""} ($_buildNumber)' : 'Omi AI ${_version ?? ""}';
++    const appName = Env.selfhosted ? 'Self-Host Omi' : 'Omi AI';
++    final versionPart =
++        _buildNumber != null ? '$appName ${_version ?? ""} ($_buildNumber)' : '$appName ${_version ?? ""}';
+     final devicePart = _shortDeviceInfo ?? context.l10n.unknownDevice;
++    if (Env.selfhosted) {
++      final host = BackendUrlOverride.formatDisplayHost(Env.apiBaseUrl);
++      final serverPart = host.isEmpty ? 'no server configured' : host;
++      await OmiClipboard.copy(context, '$versionPart — $devicePart — $serverPart');
++      return;
++    }
+     await OmiClipboard.copy(context, '$versionPart — $devicePart');
+   }
+ 
+@@ -450,6 +462,34 @@ class _HelpAboutGroupPageState extends State<HelpAboutGroupPage> with _GroupRows
+   @override
+   Widget build(BuildContext context) {
+     final l10n = context.l10n;
++    if (Env.selfhosted) {
++      final host = BackendUrlOverride.formatDisplayHost(Env.apiBaseUrl);
++      return _GroupPage(
++        pageKey: 'settings_page_help',
++        title: l10n.helpAndAbout,
++        children: [
++          OmiSettingsGroup(
++            children: [
++              OmiSettingsRow(
++                leading: const FaIcon(FontAwesomeIcons.server),
++                title: 'Server',
++                value: host.isEmpty ? 'Not configured' : host,
++                showChevron: true,
++                onTap: () => routeToPage(context, const SelfhostServerPage()),
++              ),
++              const OmiSettingsRow(
++                leading: FaIcon(FontAwesomeIcons.shieldHalved),
++                title: 'Mode',
++                value: 'Self-Hosted',
++                showChevron: false,
++              ),
++            ],
++          ),
++          const SizedBox(height: OmiSpacing.xl),
++          _buildVersionInfo(),
++        ],
++      );
++    }
+     return _GroupPage(
+       pageKey: 'settings_page_help',
+       title: l10n.helpAndAbout,
+diff --git a/app/lib/pages/settings/settings_search_index.dart b/app/lib/pages/settings/settings_search_index.dart
+index ddaf0e2..5fb5571 100644
+--- a/app/lib/pages/settings/settings_search_index.dart
++++ b/app/lib/pages/settings/settings_search_index.dart
+@@ -1,3 +1,4 @@
++import 'package:omi/env/env.dart';
+ import 'package:omi/pages/phone_calls/phone_calls_feature.dart';
+ import 'package:omi/l10n/app_localizations.dart';
+ 
+@@ -58,6 +59,7 @@ class SettingsSearchScope {
+     required this.supportLinks,
+     required this.android,
+     this.rememberedDevice = false,
++    this.selfhosted = Env.selfhosted,
+   });
+ 
+   /// The Device row is shown only while a device is connected.
+@@ -72,6 +74,9 @@ class SettingsSearchScope {
+ 
+   /// Background Mode is an Android-only row.
+   final bool android;
++
++  /// Self-hosted builds hide Omi cloud plan, referral, changelog, and payout rows.
++  final bool selfhosted;
+ }
+ 
+ /// One searchable Settings row.
+@@ -111,8 +116,9 @@ const _developer = 'lib/pages/settings/developer.dart';
+ 
+ bool _whenDeviceConnected(SettingsSearchScope s) => s.deviceConnected;
+ bool _whenDeviceConnectedOrRemembered(SettingsSearchScope s) => s.deviceConnected || s.rememberedDevice;
+-bool _whenSupportLinks(SettingsSearchScope s) => s.supportLinks;
++bool _whenSupportLinks(SettingsSearchScope s) => s.supportLinks && !s.selfhosted;
+ bool _whenAndroid(SettingsSearchScope s) => s.android;
++bool _whenCloud(SettingsSearchScope s) => !s.selfhosted;
+ 
+ /// Every searchable Settings row, in the order Settings shows them: the sheet's rows, each group
+ /// page's rows followed by the group's own title (so a search for "Transcription" lists the
+@@ -128,9 +134,27 @@ final List<SettingsSearchEntry> settingsSearchEntries = [
+   SettingsSearchEntry('deleteAccountTitle', (l) => l.deleteAccountTitle, SettingsDestination.deleteAccount, _account),
+ 
+   // Plan, referrals (on the sheet)
+-  SettingsSearchEntry('planAndUsage', (l) => l.planAndUsage, SettingsDestination.planAndUsage, _drawer),
+-  SettingsSearchEntry('upgrade', (l) => l.upgrade, SettingsDestination.upgrade, _drawer),
+-  SettingsSearchEntry('referralProgram', (l) => l.referralProgram, SettingsDestination.referral, _drawer),
++  SettingsSearchEntry(
++    'planAndUsage',
++    (l) => l.planAndUsage,
++    SettingsDestination.planAndUsage,
++    _drawer,
++    visible: _whenCloud,
++  ),
++  SettingsSearchEntry(
++    'upgrade',
++    (l) => l.upgrade,
++    SettingsDestination.upgrade,
++    _drawer,
++    visible: _whenCloud,
++  ),
++  SettingsSearchEntry(
++    'referralProgram',
++    (l) => l.referralProgram,
++    SettingsDestination.referral,
++    _drawer,
++    visible: _whenCloud,
++  ),
+ 
+   // Device group
+   SettingsSearchEntry(
+@@ -222,7 +246,7 @@ final List<SettingsSearchEntry> settingsSearchEntries = [
+     _groups,
+     visible: _whenSupportLinks,
+   ),
+-  SettingsSearchEntry('whatsNew', (l) => l.whatsNew, SettingsDestination.whatsNew, _groups),
++  SettingsSearchEntry('whatsNew', (l) => l.whatsNew, SettingsDestination.whatsNew, _groups, visible: _whenCloud),
+   SettingsSearchEntry('helpAndAbout', (l) => l.helpAndAbout, SettingsDestination.helpGroup, _drawer),
+ 
+   // Feedback (on the sheet, where Intercom is supported)
+@@ -247,6 +271,7 @@ final List<SettingsSearchEntry> settingsSearchEntries = [
+     (l) => l.connectAnAgent,
+     SettingsDestination.connectAgent,
+     _drawer,
++    visible: _whenCloud,
+     aliases: (l) => [l.mcp, l.mcpServer, l.developerApi, l.claudeCode],
+   ),
+ 
+@@ -298,7 +323,13 @@ final List<SettingsSearchEntry> settingsSearchEntries = [
+   SettingsSearchEntry('backgroundActivity', (l) => l.backgroundActivity, SettingsDestination.permissions, _permissions),
+ 
+   // Developer settings
+-  SettingsSearchEntry('creatorPayouts', (l) => l.creatorPayouts, SettingsDestination.creatorPayouts, _developer),
++  SettingsSearchEntry(
++    'creatorPayouts',
++    (l) => l.creatorPayouts,
++    SettingsDestination.creatorPayouts,
++    _developer,
++    visible: _whenCloud,
++  ),
+   SettingsSearchEntry('debugLogs', (l) => l.debugLogs, SettingsDestination.developer, _developer),
+   SettingsSearchEntry(
+     'developerApi',
+diff --git a/app/lib/pages/settings/sign_out.dart b/app/lib/pages/settings/sign_out.dart
+index 80a68ea..47b0f27 100644
+--- a/app/lib/pages/settings/sign_out.dart
++++ b/app/lib/pages/settings/sign_out.dart
+@@ -44,6 +44,7 @@ const Set<String> kPreferencesKeptOnSignOut = {
+   'showDiscardedMemories',
+   'voiceResponseMode',
+   'devLogsToFileEnabled',
++  'customBackendUrl',
+   // So announcements already seen on this phone do not come back
+   'lastKnownAppVersion',
+   'lastAnnouncementCheckTime',
+diff --git a/app/lib/pages/settings/widgets/plans/contextual_plans.dart b/app/lib/pages/settings/widgets/plans/contextual_plans.dart
+index a43b3a3..3a757e3 100644
+--- a/app/lib/pages/settings/widgets/plans/contextual_plans.dart
++++ b/app/lib/pages/settings/widgets/plans/contextual_plans.dart
+@@ -3,6 +3,7 @@ import 'package:provider/provider.dart';
+ 
+ import 'package:omi/backend/http/api_result.dart';
+ import 'package:omi/backend/preferences.dart';
++import 'package:omi/env/env.dart';
+ import 'package:omi/backend/http/plan_storefront_api.dart';
+ import 'package:omi/models/plan_storefront.dart';
+ import 'package:omi/pages/paywall/paywall_router.dart';
+@@ -21,6 +22,7 @@ Future<bool> openContextualPlans(
+   String trigger = '',
+   PlanStorefront? storefront,
+ }) async {
++  if (Env.selfhosted) return false;
+   final provider = context.read<UsageProvider>();
+   // Not gated on the storefront flag: PlansSheet shows the legacy plan list when it is off,
+   // so Upgrade always opens a working payment sheet.
+@@ -72,6 +74,7 @@ class _ContextualPlansHostState extends State<_ContextualPlansHost> with TickerP
+ /// Returns true only when the server explicitly gates this action and a sheet was shown.
+ /// Existing legacy access is never inferred from a canonical tier name.
+ Future<bool> showProGateUpsell(BuildContext context, {required String feature, required String source}) async {
++  if (Env.selfhosted) return false;
+   final provider = context.read<UsageProvider>();
+   if (!provider.showSubscriptionUI || !await PlanStorefrontGate.contextualEnabled()) {
+     return false;
+diff --git a/app/lib/providers/auth_provider.dart b/app/lib/providers/auth_provider.dart
+index 01c3048..993d7f8 100644
+--- a/app/lib/providers/auth_provider.dart
++++ b/app/lib/providers/auth_provider.dart
+@@ -12,8 +12,10 @@ import 'package:omi/backend/preferences.dart';
+ import 'package:omi/backend/http/api/account_deletion.dart';
+ import 'package:omi/backend/http/api_result.dart';
+ import 'package:omi/services/account_deletion_data.dart';
++import 'package:omi/env/backend_url_override.dart';
+ import 'package:omi/env/env.dart';
+ import 'package:omi/env/environment_profile.dart';
++import 'package:omi/services/connectivity_service.dart';
+ import 'package:omi/app_globals.dart';
+ import 'package:omi/providers/base_provider.dart';
+ import 'package:omi/services/account_cutover/account_cutover_runtime.dart';
+@@ -253,6 +255,36 @@ class AuthenticationProvider extends BaseProvider {
+ 
+   Future<SelfhostAuthMode> fetchSelfhostAuthMode() => AuthService.instance.fetchSelfhostAuthMode();
+ 
++  Future<SelfhostServerProbe> probeSelfhostServer(String serverUrl) =>
++      AuthService.instance.probeSelfhostServer(serverUrl);
++
++  String applySelfhostServerUrl(String serverUrl) {
++    final normalized = BackendUrlOverride.parse(serverUrl).url;
++    SharedPreferencesUtil().customBackendUrl = normalized;
++    BackendUrlOverride.restore(normalized);
++    ConnectivityService().refreshForBackendChange();
++    notifyListeners();
++    return normalized;
++  }
++
++  Future<String?> changeSelfhostPassword({
++    required String currentPassword,
++    required String newPassword,
++  }) async {
++    try {
++      final session = await AuthService.instance.changeSelfhostPassword(
++        currentPassword: currentPassword,
++        newPassword: newPassword,
++      );
++      authToken = session.accessToken;
++      notifyListeners();
++      return null;
++    } catch (e) {
++      Logger.debug('Selfhost change password error: $e');
++      return e.toString();
++    }
++  }
++
+   Future<String?> onSelfhostSignIn({
+     required String email,
+     required String password,
+diff --git a/app/lib/services/auth/selfhost_auth_service.dart b/app/lib/services/auth/selfhost_auth_service.dart
+index 51b4aae..b903bf7 100644
+--- a/app/lib/services/auth/selfhost_auth_service.dart
++++ b/app/lib/services/auth/selfhost_auth_service.dart
+@@ -5,6 +5,7 @@ import 'dart:io';
+ import 'package:http/http.dart' as http;
+ 
+ import 'package:omi/backend/preferences.dart';
++import 'package:omi/env/backend_url_override.dart';
+ import 'package:omi/env/env.dart';
+ import 'package:omi/services/auth/auth_token_result.dart';
+ import 'package:omi/utils/logger.dart';
+@@ -53,6 +54,22 @@ final class SelfhostAuthMode {
+       );
+ }
+ 
++final class SelfhostServerProbe {
++  const SelfhostServerProbe({
++    required this.serverUrl,
++    required this.healthy,
++    required this.latencyMs,
++    this.authMode,
++    this.error,
++  });
++
++  final String serverUrl;
++  final bool healthy;
++  final int latencyMs;
++  final SelfhostAuthMode? authMode;
++  final String? error;
++}
++
+ final class SelfhostAuthSession {
+   const SelfhostAuthSession({
+     required this.uid,
+@@ -193,6 +210,97 @@ class SelfhostAuthClient {
+     return SelfhostAuthSession.fromJson(jsonDecode(response.body) as Map<String, dynamic>);
+   }
+ 
++  Future<SelfhostServerProbe> probeServer(String serverUrl) async {
++    final normalized = BackendUrlOverride.parse(serverUrl).url;
++    final stopwatch = Stopwatch()..start();
++    try {
++      final healthResponse =
++          await _client.get(Uri.parse('${normalized}v1/health')).timeout(const Duration(seconds: 8));
++      stopwatch.stop();
++      if (healthResponse.statusCode != 200) {
++        return SelfhostServerProbe(
++          serverUrl: normalized,
++          healthy: false,
++          latencyMs: stopwatch.elapsedMilliseconds,
++          error: 'Server health check returned HTTP ${healthResponse.statusCode}.',
++        );
++      }
++      final modeResponse =
++          await _client.get(Uri.parse('${normalized}v1/auth/mode')).timeout(const Duration(seconds: 8));
++      if (modeResponse.statusCode != 200) {
++        return SelfhostServerProbe(
++          serverUrl: normalized,
++          healthy: false,
++          latencyMs: stopwatch.elapsedMilliseconds,
++          error: _extractErrorMessage(modeResponse.body, modeResponse.statusCode),
++        );
++      }
++      final mode = SelfhostAuthMode.fromJson(jsonDecode(modeResponse.body) as Map<String, dynamic>);
++      return SelfhostServerProbe(
++        serverUrl: normalized,
++        healthy: true,
++        latencyMs: stopwatch.elapsedMilliseconds,
++        authMode: mode,
++      );
++    } on TimeoutException {
++      stopwatch.stop();
++      return SelfhostServerProbe(
++        serverUrl: normalized,
++        healthy: false,
++        latencyMs: stopwatch.elapsedMilliseconds,
++        error: 'Timed out connecting to server.',
++      );
++    } on SocketException catch (e) {
++      stopwatch.stop();
++      return SelfhostServerProbe(
++        serverUrl: normalized,
++        healthy: false,
++        latencyMs: stopwatch.elapsedMilliseconds,
++        error: 'Could not reach server (${e.message}).',
++      );
++    } on HandshakeException {
++      stopwatch.stop();
++      return SelfhostServerProbe(
++        serverUrl: normalized,
++        healthy: false,
++        latencyMs: stopwatch.elapsedMilliseconds,
++        error: 'TLS certificate check failed.',
++      );
++    } catch (e) {
++      stopwatch.stop();
++      return SelfhostServerProbe(
++        serverUrl: normalized,
++        healthy: false,
++        latencyMs: stopwatch.elapsedMilliseconds,
++        error: 'Could not connect to server ($e).',
++      );
++    }
++  }
++
++  Future<SelfhostAuthSession> changePassword({
++    required String accessToken,
++    required String currentPassword,
++    required String newPassword,
++  }) async {
++    final response = await _client
++        .post(
++          _endpoint('v1/auth/change-password'),
++          headers: {
++            'Content-Type': 'application/json',
++            'Authorization': 'Bearer $accessToken',
++          },
++          body: jsonEncode({
++            'current_password': currentPassword,
++            'new_password': newPassword,
++          }),
++        )
++        .timeout(_requestTimeout);
++    if (response.statusCode != 200) {
++      throw SelfhostAuthException(response.statusCode, _extractErrorMessage(response.body, response.statusCode));
++    }
++    return SelfhostAuthSession.fromJson(jsonDecode(response.body) as Map<String, dynamic>);
++  }
++
+   Future<void> logout({String? accessToken, String? refreshToken}) async {
+     final headers = <String, String>{'Content-Type': 'application/json'};
+     if (accessToken != null && accessToken.isNotEmpty) {
+diff --git a/app/lib/services/auth_service.dart b/app/lib/services/auth_service.dart
+index fc50617..37127f1 100644
+--- a/app/lib/services/auth_service.dart
++++ b/app/lib/services/auth_service.dart
+@@ -274,6 +274,26 @@ class AuthService {
+ 
+   Future<SelfhostAuthMode> fetchSelfhostAuthMode() => _selfhostClient.fetchMode();
+ 
++  Future<SelfhostServerProbe> probeSelfhostServer(String serverUrl) => _selfhostClient.probeServer(serverUrl);
++
++  Future<SelfhostAuthSession> changeSelfhostPassword({
++    required String currentPassword,
++    required String newPassword,
++  }) async {
++    final token = await getIdToken();
++    if (token == null || token.isEmpty) {
++      throw const SelfhostAuthException(401, 'Session expired. Sign in again to change your password.');
++    }
++    final session = await _selfhostClient.changePassword(
++      accessToken: token,
++      currentPassword: currentPassword,
++      newPassword: newPassword,
++    );
++    await SelfhostAuthTokenGateway.instance.establishSession(session);
++    markAuthenticatedUser(session.uid);
++    return session;
++  }
++
+   Future<SelfhostAuthSession> signInWithSelfhostEmailPassword({
+     required String email,
+     required String password,
+diff --git a/app/lib/services/connectivity_service.dart b/app/lib/services/connectivity_service.dart
+index 823939f..40a7bf0 100644
+--- a/app/lib/services/connectivity_service.dart
++++ b/app/lib/services/connectivity_service.dart
+@@ -34,13 +34,21 @@ class ConnectivityService {
+   final Future<bool> Function()? _probeInternet;
+   final Stream<void>? _refreshTicks;
+ 
+-  // Lazy: Env is not initialized when tests construct the singleton.
+-  late final InternetConnection _internetConnection = createConnectivityChecker(
+-    physicalQualification: PhysicalQualification.enabled,
+-    profile: Env.profile,
+-    apiBaseUrl: Env.apiBaseUrl!,
+-  );
+-  InternetConnection get internetConnection => _internetConnection;
++  InternetConnection? _internetConnection;
++  String? _internetConnectionBaseUrl;
++
++  InternetConnection get internetConnection {
++    final currentUrl = Env.apiBaseUrl ?? '';
++    if (_internetConnection == null || _internetConnectionBaseUrl != currentUrl) {
++      _internetConnectionBaseUrl = currentUrl;
++      _internetConnection = createConnectivityChecker(
++        physicalQualification: PhysicalQualification.enabled,
++        profile: Env.profile,
++        apiBaseUrl: currentUrl,
++      );
++    }
++    return _internetConnection!;
++  }
+   late final Connectivity _connectivity = Connectivity();
+   StreamSubscription? _connectivitySubscription;
+   StreamSubscription? _probeSubscription;
+@@ -141,9 +149,13 @@ class ConnectivityService {
+       _updateConnectionState(false);
+       return;
+     }
++    if (_probeInternet == null && Env.selfhosted && (Env.apiBaseUrl ?? '').trim().isEmpty) {
++      _updateConnectionState(false);
++      return;
++    }
+     bool connected;
+     try {
+-      connected = await (_probeInternet?.call() ?? _internetConnection.hasInternetAccess);
++      connected = await (_probeInternet?.call() ?? internetConnection.hasInternetAccess);
+     } catch (error) {
+       Logger.debug('Internet reachability probe failed: ${error.runtimeType}');
+       connected = false;
+@@ -152,6 +164,14 @@ class ConnectivityService {
+     _updateConnectionState(connected);
+   }
+ 
++  void refreshForBackendChange() {
++    _internetConnection = null;
++    _internetConnectionBaseUrl = null;
++    if (_isInitialized && !_disposed) {
++      unawaited(_refreshInternet());
++    }
++  }
++
+   void _updateConnectionState(bool newIsConnected) {
+     if (_isConnected != newIsConnected) {
+       _isConnected = newIsConnected;
+@@ -186,10 +206,14 @@ List<InternetCheckOption> connectivityProbeOptions({
+   required AppEnvironmentProfile profile,
+   required String apiBaseUrl,
+ }) {
+-  final base = Uri.parse(apiBaseUrl.endsWith('/') ? apiBaseUrl : '$apiBaseUrl/');
+-  final privateProbe = physicalQualification || profile != AppEnvironmentProfile.production;
++  final trimmed = apiBaseUrl.trim();
++  final base = trimmed.isEmpty ? null : Uri.tryParse(trimmed.endsWith('/') ? trimmed : '$trimmed/');
++  final privateProbe = physicalQualification || Env.selfhosted || profile != AppEnvironmentProfile.production;
++  if (privateProbe && (base == null || base.host.isEmpty)) {
++    return const [];
++  }
+   // Even a dev override must not restore the production edge's periodic load.
+-  final uris = privateProbe && base.host != 'api.omi.me'
++  final uris = privateProbe && base != null && base.host != 'api.omi.me'
+       ? [base.resolve('v1/health')]
+       : [
+           Uri.parse('https://one.one.one.one'),
+diff --git a/app/test/unit/selfhost_app_experience_test.dart b/app/test/unit/selfhost_app_experience_test.dart
+new file mode 100644
+index 0000000..01af9b9
+--- /dev/null
++++ b/app/test/unit/selfhost_app_experience_test.dart
+@@ -0,0 +1,76 @@
++import 'package:flutter/widgets.dart';
++import 'package:flutter_test/flutter_test.dart';
++
++import 'package:omi/env/backend_url_override.dart';
++import 'package:omi/env/env.dart';
++import 'package:omi/env/environment_profile.dart';
++import 'package:omi/l10n/app_localizations.dart';
++import 'package:omi/pages/settings/settings_search_index.dart';
++import 'package:omi/pages/settings/sign_out.dart';
++import 'package:omi/services/connectivity_service.dart';
++
++void main() {
++  tearDown(Env.clearApiBaseUrlOverrideForTesting);
++
++  test('BackendUrlOverride parses private, .local, and public HTTPS URLs', () {
++    expect(BackendUrlOverride.parse('https://omi.example.com').url, 'https://omi.example.com/');
++    expect(BackendUrlOverride.parse('http://192.168.1.50:8000').url, 'http://192.168.1.50:8000/');
++    expect(BackendUrlOverride.parse('http://omi-server.local:8000').url, 'http://omi-server.local:8000/');
++    expect(() => BackendUrlOverride.parse('http://omi.example.com'), throwsFormatException);
++
++    expect(BackendUrlOverride.formatDisplayHost('https://omi.example.com/'), 'omi.example.com');
++    expect(BackendUrlOverride.formatDisplayHost('https://omi.example.com:8444/'), 'omi.example.com:8444');
++    expect(BackendUrlOverride.formatDisplayHost(''), '');
++  });
++
++  test('Sign-out preserves customBackendUrl for server switching', () {
++    expect(kPreferencesKeptOnSignOut, contains('customBackendUrl'));
++  });
++
++  test('Settings search hides cloud SaaS rows in self-hosted scope', () {
++    final en = lookupAppLocalizations(const Locale('en'));
++    const selfhostScope = SettingsSearchScope(
++      deviceConnected: false,
++      supportLinks: true,
++      android: true,
++      selfhosted: true,
++    );
++    expect(searchSettings(en, en.planAndUsage, selfhostScope), isEmpty);
++    expect(searchSettings(en, en.upgrade, selfhostScope), isEmpty);
++    expect(searchSettings(en, en.referralProgram, selfhostScope), isEmpty);
++    expect(searchSettings(en, en.whatsNew, selfhostScope), isEmpty);
++    expect(searchSettings(en, en.creatorPayouts, selfhostScope), isEmpty);
++    expect(searchSettings(en, en.connectAnAgent, selfhostScope), isEmpty);
++    expect(searchSettings(en, en.helpCenter, selfhostScope), isEmpty);
++    expect(searchSettings(en, en.feedbackBug, selfhostScope), isEmpty);
++    expect(searchSettings(en, en.dataProtection, selfhostScope), isNotEmpty);
++  });
++
++  test('Self-hosted universal APK allows empty startup URL and updates connectivity probe', () {
++    if (!Env.selfhosted) return;
++
++    expect(BackendUrlOverride.runtimeOverrideAllowed, isTrue);
++    expect(Env.apiBaseUrl, isEmpty);
++    expect(
++      () => Env.validateStartupRouting(productionFamily: false, configuredProfile: AppEnvironmentProfile.localDev),
++      returnsNormally,
++    );
++    expect(
++      connectivityProbeOptions(
++        physicalQualification: false,
++        profile: AppEnvironmentProfile.localDev,
++        apiBaseUrl: '',
++      ),
++      isEmpty,
++    );
++
++    expect(BackendUrlOverride.restore('https://omi.example.com'), isTrue);
++    expect(Env.apiBaseUrl, 'https://omi.example.com/');
++    final options = connectivityProbeOptions(
++      physicalQualification: false,
++      profile: AppEnvironmentProfile.localDev,
++      apiBaseUrl: Env.apiBaseUrl!,
++    );
++    expect(options.map((o) => o.uri.toString()), ['https://omi.example.com/v1/health']);
++  });
++}

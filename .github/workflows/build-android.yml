@@ -4,8 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       api_url:
-        description: "Self-hosted Omi backend URL (e.g. https://omi.example.com)"
-        required: true
+        description: "Optional default backend URL (leave empty for a universal APK configured in-app)"
+        required: false
+        default: ""
         type: string
       app_name:
         description: "Android launcher app name"
@@ -65,11 +66,15 @@ jobs:
       - name: Build and verify APK
         run: |
           mkdir -p dist /tmp/gradle-cache
+          EXTRA_ARGS=()
+          if [[ -n "${{ inputs.api_url }}" ]]; then
+            EXTRA_ARGS+=(--api-url "${{ inputs.api_url }}")
+          fi
           docker run --rm --platform linux/amd64 \
             -v "${{ github.workspace }}/dist:/out" \
             -v "/tmp/gradle-cache:/root/.gradle" \
             omi-selfhost-android-builder:ci \
-            --api-url "${{ inputs.api_url }}" \
+            "${EXTRA_ARGS[@]}" \
             --app-name "${{ inputs.app_name }}" \
             --mode "${{ inputs.mode }}" \
             --arch "${{ inputs.arch }}" \

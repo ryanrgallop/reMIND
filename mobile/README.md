@@ -4,14 +4,18 @@ Builds a sideloadable Android APK for `omi-selfhost` inside Docker with no local
 
 ## What the patch changes on upstream Omi (`app/`)
 
-- **Native self-hosted auth (`OMI_SELFHOST_AUTH=true`)**: Replaces Firebase Auth sign-in/refresh/sign-out with email/password login, registration, and refresh token rotation against `/v1/auth/*` (`mode`, `login`, `register`, `refresh`, `logout`), persisting tokens in `FlutterSecureStorage` with clear self-hosted server account and privacy copy.
-- **Self-hosted branding (`--app-name`)**: Labels the default `dev` flavor `Self-Host Omi` (customizable via `--app-name` / `OMI_APP_NAME`).
-- **Custom backend URL (`--api-url`)**: Allows any `http://` or `https://` backend URL at startup and embeds `com.friend.ios.omi_api_base_url` in `AndroidManifest.xml` for verification.
+- **Native self-hosted auth (`OMI_SELFHOST_AUTH=true`)**: Replaces Firebase Auth sign-in/refresh/sign-out with email/password login, registration, in-app password change (`/v1/auth/change-password`), and refresh token rotation against `/v1/auth/*`, persisting tokens in `FlutterSecureStorage` with self-hosted account and privacy copy.
+- **Runtime server URL & universal APK (`--api-url` optional)**: Allows entering or switching the self-hosted server URL directly on the sign-in screen (with live `/v1/health` and `/v1/auth/mode` probe). Omit `--api-url` to build a universal APK, or pass `--api-url` to pre-fill a default server URL (embedded in `AndroidManifest.xml` as `com.friend.ios.omi_api_base_url`).
+- **Self-hosted Settings & identity**: Replaces Omi Cloud subscription/upgrade/referral rows with a `Server` status & connection-test page, adds in-app password change under Account, removes Omi Cloud links/changelogs/creator-payouts/agent-relay clutter, labels the default `dev` flavor `Self-Host Omi` (customizable via `--app-name`), and ships a distinct self-hosted adaptive Android launcher icon (including Material You monochrome).
 - **External SDK isolation (`OMI_SELFHOSTED=true`)**: Disables Firebase Analytics, Crashlytics, FCM push registration, PostHog, Intercom, Play Store review prompts, and store upgrade checks.
 
 ## Build locally
 
 ```bash
+# Universal APK (configure server URL in-app on first launch)
+./scripts/build-android.sh
+
+# Or pre-configure a default server URL
 ./scripts/build-android.sh --api-url https://omi.example.com
 ```
 

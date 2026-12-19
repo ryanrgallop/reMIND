@@ -6,10 +6,11 @@ cd "$ROOT_DIR"
 
 usage() {
   cat <<'EOF'
-Usage: ./scripts/build-android.sh --api-url <url> [options]
+Usage: ./scripts/build-android.sh [options]
 
 Options:
-  --api-url <url>        Backend base URL (required, e.g. https://omi.example.com)
+  --api-url <url>        Optional default backend URL (e.g. https://omi.example.com).
+                         Omit to build a universal APK where users enter their server URL in-app.
   --app-name <name>      Launcher app name (default: Self-Host Omi for dev flavor)
   --mode <mode>          release | profile | debug (default: release)
   --flavor <flavor>      dev | prod (default: dev)
@@ -89,13 +90,7 @@ while (($#)); do
   esac
 done
 
-if [[ -z "$API_URL" ]]; then
-  echo "ERROR: --api-url is required." >&2
-  usage >&2
-  exit 2
-fi
-
-if [[ ! "$API_URL" =~ ^https?://[^[:space:]]+$ ]]; then
+if [[ -n "$API_URL" && ! "$API_URL" =~ ^https?://[^[:space:]]+$ ]]; then
   echo "ERROR: --api-url must start with http:// or https:// (got '$API_URL')." >&2
   exit 2
 fi
@@ -154,12 +149,14 @@ fi
 
 echo "==> Running containerized Android APK build"
 CMD_ARGS=(
-  --api-url "$API_URL"
   --mode "$MODE"
   --flavor "$FLAVOR"
   --arch "$ARCH"
   --out "/out/${OUT_FILE}"
 )
+if [[ -n "$API_URL" ]]; then
+  CMD_ARGS+=(--api-url "$API_URL")
+fi
 if [[ -n "$APP_NAME" ]]; then
   CMD_ARGS+=(--app-name "$APP_NAME")
 fi
