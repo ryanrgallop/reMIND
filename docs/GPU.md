@@ -4,7 +4,7 @@
 
 ## Prerequisites
 
-1. A Linux host with an NVIDIA GPU and a recent NVIDIA driver (`>= 525` for `cu126`; `>= 570` for `cu128` / Blackwell RTX 50-series).
+1. An **`x86_64` Linux** host with an NVIDIA GPU and a recent NVIDIA driver (`>= 525` for `cu126`; `>= 570` for `cu128` / Blackwell RTX 50-series). *(ARM64 Linux CUDA hosts such as DGX Spark / Jetson are not supported by this overlay because PyTorch's `cu126`/`cu128` wheel indices do not publish `aarch64` wheels for `torch==2.8.0`.)*
 2. Docker Engine with the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html) installed and configured (`nvidia-ctk runtime configure --runtime=docker`).
 
 Verify Docker can see your GPU before starting the stack:
@@ -71,13 +71,13 @@ All `GPU_*` variables are optional and can be set in `.env`:
 
 ```env
 LLM_BASE_URL=http://host.docker.internal:11434/v1
-LLM_MODEL=qwen3:32b
+LLM_MODEL=qwen2.5:14b
 EMBED_BASE_URL=http://host.docker.internal:11434/v1
 EMBED_MODEL=nomic-embed-text
 EMBED_DIMS=768
 ```
 
-On a multi-GPU host, pin `speech` to a specific GPU with `NVIDIA_VISIBLE_DEVICES=1` while reserving GPU `0` for your LLM server.
+When using Ollama, set `OLLAMA_CONTEXT_LENGTH=32768` (Ollama's default 4096-token context silently truncates Ask Omi tool/attachment prompts and memory extraction) and use a 14B+ model (`qwen2.5:14b`, `qwen3:32b`, etc.) for reliable structured JSON output. On a multi-GPU host, pin `speech` to a specific GPU by replacing `count: 1` with `device_ids: ['1']` in `docker-compose.gpu.yml` while reserving GPU `0` for your LLM server.
 
 ## VRAM Sizing
 
@@ -113,18 +113,25 @@ Notes on CPU tuning:
 - Because the container sets `OMP_NUM_THREADS=1` to prevent BLAS thread oversubscription across services, `speech` now explicitly sets CTranslate2 `cpu_threads = min(4, cpu_count)` when `STT_DEVICE=cpu` and `STT_CPU_THREADS=0` (auto). That cuts CPU latency roughly in half compared to single-threaded CTranslate2.
 - On 1-2 vCPU hosts or constrained VPS instances, set `STT_MODEL=whisper-base` in `.env`.
 
-### Reference GPU and Apple Silicon MLX Ranges (Unmeasured in CPU VM)
+### Measured NVIDIA CUDA Performance (x86_64 Linux, RTX 4070 Ti SUPER 16 GB, `cu126`)
 
-Exact GPU and MLX latency depends on the host GPU and driver; the ranges below are typical reference expectations rather than measurements from this CPU-only test environment:
+Measured on a clean `omi-selfhost` stack using a **14.29s** English speech clip (`/v1/transcribe?language=en`, `int8` CPU vs `float16` CUDA on the same host) plus the full 6-proof E2E suite (`scripts/verify-stack.py --use-running`) paired with Ollama (`qwen2.5:14b` + `nomic-embed-text`, `OLLAMA_CONTEXT_LENGTH=32768`):
+
+| Backend | Model | 14.29s Speech Clip (warm) | Measured RTF | Full 6/6 E2E |
+| --- | --- | --- | --- | --- |
+| CPU (`int8`, 4 threads, i9-14900KF) | `whisper-small` | 4.31-4.39s | `0.30-0.31x` | `5/6` with `qwen2.5:7b` (`6/6` with mock LLM) |
+| NVIDIA CUDA (`float16`, RTX 4070 Ti SUPER) | `whisper-large-v3-turbo` | 0.42s (`0.52s` first warm call) | `0.029x` (`10.3x` faster) | **6/6 PASS** (`390.47s` total) |
+
+### Reference Apple Silicon MLX Range
 
 | Backend | Typical Model | Expected RTF (estimate) | Overlay |
 | --- | --- | --- | --- |
-| NVIDIA CUDA (`float16`, RTX 3060 / L4 / 4090) | `whisper-large-v3-turbo` | `~0.02x-0.08x` | `docker-compose.gpu.yml` |
-| Apple Silicon Metal (M2/M3/M4 host MLX) | `parakeet-tdt-0.6b-v3` or `whisper-large-v3-turbo` | `~0.01x-0.05x` | `docker-compose.mlx.yml` |
+| Apple Silicon Metal (M2/M3/M4/M5 host MLX) | `parakeet-tdt-0.6b-v3` or `Qwen3-ASR-1.7B` | `~0.01x-0.05x` | `docker-compose.mlx.yml` |
 
 ## Troubleshooting
 
 - **`could not select device driver "nvidia"`:** Install `nvidia-container-toolkit`, run `sudo nvidia-ctk runtime configure --runtime=docker`, and restart the Docker daemon (`sudo systemctl restart docker`).
+- **Rootless Docker (`bpf_prog_query(BPF_CGROUP_DEVICE) failed: operation not permitted`):** Configure your user daemon (`nvidia-ctk runtime configure --runtime=docker --config="$HOME/.config/docker/daemon.json"`), set `sudo nvidia-ctk config --set nvidia-container-cli.no-cgroups --in-place`, and run `systemctl --user restart docker`.
 - **`CUDA error: no kernel image is available for execution on the device` on RTX 50-series:** Set `GPU_TORCH_FLAVOR=cu128` in `.env` and rebuild (`docker compose -f docker-compose.yml -f docker-compose.gpu.yml build speech`).
 - **`libcublas.so.12` or `libcudnn_ops.so.9` not found:** Rebuild the GPU image with `--no-cache` (`docker compose -f docker-compose.yml -f docker-compose.gpu.yml build --no-cache speech`) so `/etc/ld.so.conf.d/nvidia-pip.conf` and `ldconfig` run with `TORCH_FLAVOR=cu126` (or `cu128`).
 - **GPU out of memory when running a local LLM on the same card:** Set `GPU_STT_COMPUTE_TYPE=int8_float16`, `GPU_SPEECH_MAX_CONCURRENCY=1`, and `GPU_LID_DEVICE=cpu` in `.env`, or switch `GPU_STT_MODEL=whisper-small`.

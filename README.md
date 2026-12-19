@@ -150,7 +150,7 @@ EMBED_MODEL=nomic-embed-text
 EMBED_DIMS=768
 ```
 
-If Ollama runs on the same Linux/macOS host, ensure it listens on an interface reachable from containers (`OLLAMA_HOST=0.0.0.0:11434` when required by your Docker runtime).
+If Ollama runs on the same Linux/macOS host, ensure it listens on an interface reachable from containers (`OLLAMA_HOST=0.0.0.0:11434` when required by your Docker runtime) and raise its context window to at least **32K** (`OLLAMA_CONTEXT_LENGTH=32768`). Ollama's default 4096-token context silently truncates Ask Omi's tool/attachment prompts and memory extraction. Use a **14B+ instruction-following model** (for example `qwen2.5:14b` or `qwen3:32b`; smaller 7B models can fail strict JSON parsing on memory extraction).
 
 ### vLLM
 
