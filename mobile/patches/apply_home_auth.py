@@ -232,7 +232,7 @@ new_omi_tap = """              final batteryPill = _DevicePill(
                 semanticsLabel: semantics,
                 onTap: () {
                   OmiHaptics.selection();
-                  if (Env.selfhosted && wear.isConnected) {
+                  if (Env.selfhosted) {
                     showRecordingDevicesSheet(context, onOpenOmiDevice: () => routeToPage(context, const ConnectedDevice()));
                   } else {
                     routeToPage(context, const ConnectedDevice());
@@ -241,6 +241,58 @@ new_omi_tap = """              final batteryPill = _DevicePill(
                 },"""
 assert old_omi_tap in battery_text
 battery_text = battery_text.replace(old_omi_tap, new_omi_tap, 1)
+
+old_paired_tap = """              return _DevicePill(
+                semanticsLabel: '${pairedDevice.name}, $status',
+                onTap: () async {
+                  OmiHaptics.selection();
+                  await routeToPage(context, const ConnectedDevice());
+                },"""
+new_paired_tap = """              return _DevicePill(
+                semanticsLabel: '${pairedDevice.name}, $status',
+                onTap: () async {
+                  OmiHaptics.selection();
+                  if (Env.selfhosted) {
+                    await showRecordingDevicesSheet(
+                      context,
+                      onOpenOmiDevice: () => routeToPage(context, const ConnectedDevice()),
+                    );
+                  } else {
+                    await routeToPage(context, const ConnectedDevice());
+                  }
+                },"""
+assert old_paired_tap in battery_text
+battery_text = battery_text.replace(old_paired_tap, new_paired_tap, 1)
+
+old_connect_tap = """              return _DevicePill(
+                semanticsLabel: label,
+                onTap: () async {
+                  OmiHaptics.selection();
+                  if (SharedPreferencesUtil().btDevice.id.isEmpty) {
+                    routeToPage(context, const ConnectDevicePage());
+                    PlatformManager.instance.analytics.connectFriendClicked();
+                  } else {
+                    await routeToPage(context, const ConnectedDevice());
+                  }
+                },"""
+new_connect_tap = """              return _DevicePill(
+                semanticsLabel: label,
+                onTap: () async {
+                  OmiHaptics.selection();
+                  if (Env.selfhosted) {
+                    await showRecordingDevicesSheet(
+                      context,
+                      onOpenOmiDevice: () => routeToPage(context, const ConnectedDevice()),
+                    );
+                  } else if (SharedPreferencesUtil().btDevice.id.isEmpty) {
+                    routeToPage(context, const ConnectDevicePage());
+                    PlatformManager.instance.analytics.connectFriendClicked();
+                  } else {
+                    await routeToPage(context, const ConnectedDevice());
+                  }
+                },"""
+assert old_connect_tap in battery_text
+battery_text = battery_text.replace(old_connect_tap, new_connect_tap, 1)
 
 old_omi_bat_end = """                      '$batteryLevel%',
                       style: OmiType.caption.copyWith(
