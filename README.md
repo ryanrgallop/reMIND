@@ -1,12 +1,26 @@
-# omi-selfhost
+# reMIND (`omi-selfhost`)
 
-Self-hosted Docker Compose stack and containerized Android APK builder for running Omi with your own LLM, embedding, and voice services.
+[![CI](https://github.com/ryanrgallop/omi-selfhost/actions/workflows/ci.yml/badge.svg)](https://github.com/ryanrgallop/omi-selfhost/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
+Self-hosted personal memory backend, Android client (**reMIND**), and Wear OS watch companion built on the Omi ecosystem. Runs entirely on your own hardware with your own LLM, embeddings, speech-to-text, and local storage, with zero Firebase, Google Cloud, or telemetry dependencies.
+
+## What's Included
+
+| Component | Path | Summary |
+| --- | --- | --- |
+| **Backend stack** | `docker-compose.yml`, `services/`, `patches/` | FastAPI backend, native email/password auth, Kor (Firestore on Postgres), Redis, Typesense, Qdrant, local signed audio storage, inline v3 audio merge, WeSpeaker diarization, Kokoro TTS, and scheduler |
+| **Android app (`reMIND`)** | `mobile/`, `scripts/build-android.sh` | Self-hosted Android client with runtime server URL, native auth, Android Device Calendar sync, on-device Whisper STT option, Omi BLE pendant support, and multi-device recording switcher |
+| **Wear OS companion** | `wear/`, `scripts/build-wear.sh` | Standalone Wear OS 3-6 watch recorder with Silero VAD v5, local Opus flash queue, charging-only upload toggle, and Bluetooth DataLayer sync ([docs/WEAR_OS.md](docs/WEAR_OS.md)) |
+| **Hardware overlays** | `docker-compose.gpu.yml`, `docker-compose.mlx.yml` | Optional Linux NVIDIA CUDA ([docs/GPU.md](docs/GPU.md)) and Apple Silicon Metal host-bridge ([docs/APPLE_SILICON.md](docs/APPLE_SILICON.md)) acceleration |
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-  Mobile["Android APK (mobile/)"] -->|"HTTP / WebSocket :8000"| Backend["omi-backend (:8080)"]
+  Watch["Wear OS Watch (wear/)"] -->|"Bluetooth DataLayer"| Mobile["reMIND Android APK (mobile/)"]
+  Pendant["Omi BLE Pendant"] -->|"BLE Audio"| Mobile
+  Mobile -->|"HTTP / WebSocket :8000"| Backend["omi-backend (:8080)"]
   Backend -->|"WS proxy"| Pusher["omi-pusher (:8080)"]
   Backend -->|"HTTP / loopback queue"| Finalizer["omi-finalizer (:8080)"]
   Scheduler["scheduler (:8099)"] -->|"Outbox & cron loops"| Backend
@@ -115,27 +129,35 @@ COMPOSE_PROJECT_NAME=omi-selfhost python3 scripts/verify-stack.py --use-running
 
 `omi-backend` binds `127.0.0.1:8000` by default. Put Caddy, Nginx, or Tailscale Serve in front of it and set `OMI_PUBLIC_URL=https://omi.example.com` in `.env` before connecting mobile devices over LAN or the internet. See [docs/REVERSE_PROXY.md](docs/REVERSE_PROXY.md).
 
-5. **Build and sideload the Android APK (optional):**
+5. **Build and sideload the Android and Wear OS APKs:**
+
+   The fastest path is running the unified GitHub Actions workflow (`.github/workflows/build-android.yml`) from a fork, which builds both the **reMIND** phone APK and the matching Wear OS companion APK with a shared signing certificate and verifies DataLayer parity automatically.
+
+   To build locally instead:
 
 ```bash
-# Universal APK (enter your server URL in-app on first launch)
+# Universal Phone APK (enter your server URL in-app on first launch)
 ./scripts/build-android.sh
 
-# Or pre-configure a default server URL
-./scripts/build-android.sh --api-url https://omi.example.com
+# Or pre-configure a default server URL and sign with your own keystore
+./scripts/build-android.sh --api-url https://omi.example.com --keystore-dir /path/to/keystore
+
+# Optional: Wear OS companion APK (must use the same keystore as the phone APK)
+./scripts/build-wear.sh --key-props /path/to/keystore/key.properties
 ```
 
-This outputs `dist/omi-selfhost-dev-release.apk` (`arm64` release build by default) and `dist/omi-selfhost-dev-release.apk.sha256`. Sideload onto an Android device or emulator:
+This outputs `dist/omi-selfhost-dev-release.apk` (`arm64` release build by default) and optionally `dist/remind-wear-release.apk`, each with a `.sha256` checksum. Sideload onto your devices:
 
-- **Via ADB (USB or wireless debugging):**
+- **Phone via ADB (USB or wireless debugging):**
   ```bash
   adb install dist/omi-selfhost-dev-release.apk
   ```
   Use `adb install -r` to upgrade an existing install signed with the same keystore. For local emulator or USB debugging against `http://127.0.0.1:8000`, run `adb reverse tcp:8000 tcp:8000` and enter `http://127.0.0.1:8000` in the app (or pass `--api-url http://127.0.0.1:8000`).
-- **Via direct file transfer:** Copy `dist/omi-selfhost-dev-release.apk` to your phone, open it in the Android Files app, allow **Install unknown apps** when prompted, and confirm install.
+- **Phone via direct file transfer:** Copy the APK to your phone, open it in the Android Files app, allow **Install unknown apps** when prompted, and confirm install.
+- **Wear OS watch (optional):** Enable **Developer options -> Wireless debugging** on your watch, pair via `adb pair` / `adb connect`, and run `adb install -r dist/remind-wear-release.apk`. Both APKs must share the same `applicationId` and signing certificate for Wear OS Bluetooth DataLayer sync.
 - Launch **reMIND**, verify or enter your server URL, register or sign in with email and password against `/v1/auth/*`, and complete onboarding.
 
-See [mobile/README.md](mobile/README.md) for custom release keystores, `--arch` options, and the GitHub Actions workflow template (`.github/workflows/build-android.yml`).
+See [mobile/README.md](mobile/README.md) for custom release keystores, GitHub Secrets release signing, and `.github/workflows/build-android.yml`, and [docs/WEAR_OS.md](docs/WEAR_OS.md) for the Wear OS companion guide.
 
 ## BYO Provider `.env` Examples
 
@@ -276,12 +298,12 @@ When bumping a pinned upstream SHA:
 | Core backend, Kor/Postgres, Redis, Typesense, Qdrant | Supported | Single `docker compose up -d --build --wait` stack with healthchecks and `scheduler` background loops |
 | Native auth, rate limiting, password reset | Supported | Email/password `/v1/auth/*` with JWT rotation, fail-closed secrets, `./scripts/init-env.sh`, `./scripts/reset-password.sh` |
 | Unlimited plan / paywall bypass | Supported | `OMI_SELFHOST_UNLIMITED=true` enabled by default (`Plan & Usage` shows active access with no paywall) |
-| Authenticated `/_local/storage` + HTTPS reverse proxy | Supported | Fail-closed signed URLs / Bearer JWTs + `X-Forwarded-Proto` rewriting (`docs/REVERSE_PROXY.md`) |
+| Authenticated `/_local/storage`, inline audio merge & HTTPS proxy | Supported | Fail-closed signed URLs / Bearer JWTs, inline v3 conversation audio merge (no Cloud Tasks required), and `X-Forwarded-Proto` rewriting (`docs/REVERSE_PROXY.md`) |
 | BYO LLM & embeddings + local document Q&A | Supported | OpenAI-compatible `/v1` via `llm-shim` (Ollama, vLLM, OpenRouter, MLX) + local `/v1/files` extraction |
 | Local or external STT, speaker diarization, LID, TTS | Supported | CPU `whisper-small` default (`speech`), CUDA overlay (`docs/GPU.md`), Apple Silicon Metal overlay (`docs/APPLE_SILICON.md`), Kokoro TTS |
 | Backup, restore, upgrade & restore drill | Supported | `./scripts/backup.sh`, `./scripts/restore.sh`, `./scripts/upgrade.sh`, `./scripts/restore-drill.sh` (`docs/OPERATIONS.md`) |
-| Android mobile client (`mobile/`) | Supported (Android only) | `reMIND` APK builder (`./scripts/build-android.sh`), native auth, runtime Server URL, native Android Device Calendar sync, on-device Whisper STT option, signed playback, firmware 3.0.21 ring parser |
-| Wear OS watch companion (`wear/`) | Supported (Wear OS 3–6) | Silero VAD-gated Opus flash-buffered watch recorder (`./scripts/build-wear.sh`), charging-only upload toggle, two-way Watch/Phone control, coexists with Omi pendant ([docs/WEAR_OS.md](docs/WEAR_OS.md)) |
+| Android mobile client (`mobile/`) | Supported (Android only) | `reMIND` APK builder (`./scripts/build-android.sh` + CI), native auth, runtime Server URL, native Android Device Calendar sync, on-device Whisper STT option, signed playback, firmware 3.0.21 ring parser |
+| Wear OS watch companion (`wear/`) | Supported (Wear OS 3-6) | Silero VAD-gated Opus flash-buffered watch recorder (`./scripts/build-wear.sh` + unified CI), charging-only upload toggle, two-way Watch/Phone control, coexists with Omi pendant ([docs/WEAR_OS.md](docs/WEAR_OS.md)) |
 | iOS mobile client | Not supported yet | Android-only in v0.2; no iOS build or TestFlight packaging yet |
 | Push notifications (FCM) | Disabled by design | External Firebase/Crashlytics/Intercom/Analytics SDKs are isolated off; no push notifications are sent |
 | Dream background agent sweeps | Opt-in (`DREAM_AGENT_ENABLED=true`) | Runs in `scheduler` during `DREAM_SWEEP_HOURS` (`1,2,3,4` local by default) on your BYO LLM (14B+/32K+ recommended) |

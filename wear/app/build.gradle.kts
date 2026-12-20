@@ -22,6 +22,10 @@ val releaseKeyProps = Properties().apply {
     }
 }
 
+val omiVersionCode = (project.findProperty("omiVersionCode") as String?)?.trim()?.toIntOrNull() ?: 1
+val omiVersionName = (project.findProperty("omiVersionName") as String?)?.trim().takeUnless { it.isNullOrEmpty() }
+    ?: "0.2.0"
+
 android {
     namespace = "dev.remind.wear"
     compileSdk = 36
@@ -30,8 +34,8 @@ android {
         applicationId = omiAppId
         minSdk = 30
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.2.0"
+        versionCode = omiVersionCode
+        versionName = omiVersionName
 
         ndk {
             abiFilters += listOf("armeabi-v7a", "arm64-v8a")
@@ -39,9 +43,13 @@ android {
     }
 
     signingConfigs {
-        if (releaseKeyProps.getProperty("storeFile") != null) {
+        val rawStoreFile = releaseKeyProps.getProperty("storeFile")?.trim()
+        if (!rawStoreFile.isNullOrEmpty()) {
+            val resolvedStoreFile = File(rawStoreFile).let { candidate ->
+                if (candidate.isAbsolute) candidate else File(keyPropsFile.parentFile, rawStoreFile)
+            }
             create("release") {
-                storeFile = file(releaseKeyProps.getProperty("storeFile"))
+                storeFile = resolvedStoreFile
                 storePassword = releaseKeyProps.getProperty("storePassword")
                 keyAlias = releaseKeyProps.getProperty("keyAlias")
                 keyPassword = releaseKeyProps.getProperty("keyPassword")

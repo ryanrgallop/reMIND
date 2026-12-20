@@ -1,10 +1,13 @@
-name: Build Self-Hosted Android APK
+name: Build & Release Android APKs
 
 on:
+  push:
+    tags:
+      - "v*"
   workflow_dispatch:
     inputs:
       api_url:
-        description: "Optional default backend URL (leave empty for a universal APK configured in-app)"
+        description: "Optional default backend URL (leave empty for universal APKs configured in-app)"
         required: false
         default: ""
         type: string
@@ -13,6 +16,14 @@ on:
         required: false
         default: "reMIND"
         type: string
+      flavor:
+        description: "Android build flavor (dev = com.friend.ios.dev, prod = com.friend.ios)"
+        required: true
+        default: "dev"
+        type: choice
+        options:
+          - dev
+          - prod
       mode:
         description: "Flutter build mode"
         required: true
@@ -23,7 +34,7 @@ on:
           - profile
           - debug
       arch:
-        description: "Target Android ABI"
+        description: "Target Phone Android ABI"
         required: true
         default: "arm64"
         type: choice
@@ -32,25 +43,151 @@ on:
           - arm32
           - x86_64
           - all
+      build_wear:
+        description: "Also build matching Wear OS companion APK (same applicationId and signing key)"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
 
 jobs:
-  build-android-apk:
+  build-android-apks:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 50
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Resolve build configuration
+        id: cfg
+        run: |
+          IS_TAG="false"
+          TAG_NAME=""
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
+            IS_TAG="true"
+            TAG_NAME="${GITHUB_REF_NAME}"
+          fi
+          FLAVOR="${{ inputs.flavor || 'dev' }}"
+          MODE="${{ inputs.mode || 'release' }}"
+          ARCH="${{ inputs.arch || 'arm64' }}"
+          APP_NAME="${{ inputs.app_name || 'reMIND' }}"
+          API_URL="${{ inputs.api_url || '' }}"
+          BUILD_WEAR="${{ inputs.build_wear == false && 'false' || 'true' }}"
+          if [[ "$FLAVOR" == "prod" ]]; then
+            APP_ID="com.friend.ios"
+          else
+            APP_ID="com.friend.ios.dev"
+          fi
+          WEAR_VERSION="${TAG_NAME#v}"
+          if [[ -z "$WEAR_VERSION" ]]; then
+            WEAR_VERSION="0.2.0"
+          fi
+          {
+            echo "is_tag=${IS_TAG}"
+            echo "tag_name=${TAG_NAME}"
+            echo "flavor=${FLAVOR}"
+            echo "mode=${MODE}"
+            echo "arch=${ARCH}"
+            echo "app_name=${APP_NAME}"
+            echo "api_url=${API_URL}"
+            echo "build_wear=${BUILD_WEAR}"
+            echo "app_id=${APP_ID}"
+            echo "wear_version=${WEAR_VERSION}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Prepare shared Android signing keystore
+        id: sign
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASS: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          KS_DIR="${RUNNER_TEMP}/android-keystore"
+          mkdir -p "$KS_DIR"
+          chmod 700 "$KS_DIR"
+
+          if [[ -n "${KEYSTORE_B64}" ]]; then
+            if [[ -z "${STORE_PASS}" || -z "${KEY_ALIAS}" || -z "${KEY_PASS}" ]]; then
+              echo "ERROR: ANDROID_KEYSTORE_BASE64 is set, so ANDROID_STORE_PASSWORD, ANDROID_KEY_ALIAS, and ANDROID_KEY_PASSWORD must also be set." >&2
+              exit 1
+            fi
+            printf '%s' "$KEYSTORE_B64" | base64 -d > "${KS_DIR}/release.jks"
+            chmod 600 "${KS_DIR}/release.jks"
+            SIGNING_MODE="release-secret"
+          else
+            if [[ "${{ steps.cfg.outputs.is_tag }}" == "true" ]]; then
+              echo "ERROR: Tagged releases require ANDROID_KEYSTORE_BASE64 (+ password/alias secrets) so users can upgrade in place." >&2
+              exit 1
+            fi
+            # Generate one ephemeral keystore shared by both Phone and Wear OS APKs so
+            # Wear OS DataLayer signature parity still holds on forks and ad-hoc runs.
+            STORE_PASS="remind-ci-ephemeral"
+            KEY_ALIAS="remind-ci"
+            KEY_PASS="remind-ci-ephemeral"
+            keytool -genkeypair -v \
+              -keystore "${KS_DIR}/release.jks" \
+              -storepass "${STORE_PASS}" \
+              -keypass "${KEY_PASS}" \
+              -alias "${KEY_ALIAS}" \
+              -keyalg RSA -keysize 2048 -validity 365 \
+              -dname "CN=reMIND CI Ephemeral, OU=SelfHost, O=reMIND, L=Local, ST=NA, C=US" >/dev/null 2>&1
+            chmod 600 "${KS_DIR}/release.jks"
+            SIGNING_MODE="ephemeral-shared"
+          fi
+
+          # Containerized phone build mounts KS_DIR at /keystore
+          cat > "${KS_DIR}/key.properties" <<EOF
+          storePassword=${STORE_PASS}
+          keyPassword=${KEY_PASS}
+          keyAlias=${KEY_ALIAS}
+          storeFile=/keystore/release.jks
+          EOF
+          chmod 600 "${KS_DIR}/key.properties"
+
+          # Host Wear OS build reads the same keystore directly from KS_DIR
+          cat > "${KS_DIR}/wear-key.properties" <<EOF
+          storePassword=${STORE_PASS}
+          keyPassword=${KEY_PASS}
+          keyAlias=${KEY_ALIAS}
+          storeFile=${KS_DIR}/release.jks
+          EOF
+          chmod 600 "${KS_DIR}/wear-key.properties"
+
+          echo "ks_dir=${KS_DIR}" >> "$GITHUB_OUTPUT"
+          echo "mode=${SIGNING_MODE}" >> "$GITHUB_OUTPUT"
+          echo "Signing mode: ${SIGNING_MODE}"
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Cache Gradle artifacts
+      - name: Cache Phone Gradle artifacts
         uses: actions/cache@v4
         with:
           path: /tmp/gradle-cache
           key: android-gradle-${{ hashFiles('patches/upstream.env', 'mobile/patches/*.patch', 'mobile/assets/fonts/*') }}
           restore-keys: |
             android-gradle-
+
+      - name: Cache Wear Gradle artifacts
+        if: steps.cfg.outputs.build_wear == 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: wear-gradle-${{ hashFiles('wear/**/*.gradle*', 'wear/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            wear-gradle-
 
       - name: Build Android builder image
         run: |
@@ -63,30 +200,102 @@ jobs:
             -t omi-selfhost-android-builder:ci \
             .
 
-      - name: Build and verify APK
+      - name: Build and verify Phone APK
         run: |
           mkdir -p dist /tmp/gradle-cache
           EXTRA_ARGS=()
-          if [[ -n "${{ inputs.api_url }}" ]]; then
-            EXTRA_ARGS+=(--api-url "${{ inputs.api_url }}")
+          if [[ -n "${{ steps.cfg.outputs.api_url }}" ]]; then
+            EXTRA_ARGS+=(--api-url "${{ steps.cfg.outputs.api_url }}")
           fi
           docker run --rm --platform linux/amd64 \
             -v "${{ github.workspace }}/dist:/out" \
             -v "/tmp/gradle-cache:/root/.gradle" \
+            -v "${{ steps.sign.outputs.ks_dir }}:/keystore:ro" \
             omi-selfhost-android-builder:ci \
             "${EXTRA_ARGS[@]}" \
-            --app-name "${{ inputs.app_name }}" \
-            --mode "${{ inputs.mode }}" \
-            --arch "${{ inputs.arch }}" \
+            --app-name "${{ steps.cfg.outputs.app_name }}" \
+            --flavor "${{ steps.cfg.outputs.flavor }}" \
+            --mode "${{ steps.cfg.outputs.mode }}" \
+            --arch "${{ steps.cfg.outputs.arch }}" \
             --gradle-xmx 4096m \
-            --out "/out/omi-selfhost-${{ inputs.mode }}-${{ inputs.arch }}.apk"
+            --out "/out/remind-android-${{ steps.cfg.outputs.mode }}-${{ steps.cfg.outputs.arch }}.apk"
           sudo chown -R "$(id -u):$(id -g)" /tmp/gradle-cache || true
 
-      - name: Upload APK artifact
+      - name: Build and test Wear OS companion APK
+        if: steps.cfg.outputs.build_wear == 'true'
+        run: |
+          chmod +x wear/gradlew scripts/build-wear.sh
+          WEAR_MODE="${{ steps.cfg.outputs.mode }}"
+          if [[ "$WEAR_MODE" == "profile" ]]; then
+            WEAR_MODE="release"
+          fi
+          (cd wear && ./gradlew testDebugUnitTest \
+            "$([ "$WEAR_MODE" = "debug" ] && echo assembleDebug || echo assembleRelease)" \
+            "-PomiAppId=${{ steps.cfg.outputs.app_id }}" \
+            "-PomiVersionName=${{ steps.cfg.outputs.wear_version }}" \
+            "-PomiKeyProperties=${{ steps.sign.outputs.ks_dir }}/wear-key.properties")
+          BUILT="wear/app/build/outputs/apk/${WEAR_MODE}/app-${WEAR_MODE}.apk"
+          OUT="dist/remind-wear-${WEAR_MODE}.apk"
+          cp -f "$BUILT" "$OUT"
+          sha256sum "$OUT" > "${OUT}.sha256"
+          ls -lh "$OUT"
+
+      - name: Verify Phone + Wear OS applicationId and signing certificate parity
+        if: steps.cfg.outputs.build_wear == 'true'
+        run: |
+          set -euo pipefail
+          BT_DIR="$(find "${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
+          PHONE_APK="dist/remind-android-${{ steps.cfg.outputs.mode }}-${{ steps.cfg.outputs.arch }}.apk"
+          WEAR_MODE="${{ steps.cfg.outputs.mode }}"
+          if [[ "$WEAR_MODE" == "profile" ]]; then
+            WEAR_MODE="release"
+          fi
+          WEAR_APK="dist/remind-wear-${WEAR_MODE}.apk"
+
+          PHONE_ID="$("$BT_DIR/aapt2" dump badging "$PHONE_APK" | sed -n "s/^package: name='\([^']*\)'.*/\1/p")"
+          WEAR_ID="$("$BT_DIR/aapt2" dump badging "$WEAR_APK" | sed -n "s/^package: name='\([^']*\)'.*/\1/p")"
+          PHONE_CERT="$("$BT_DIR/apksigner" verify --print-certs "$PHONE_APK" | awk '/SHA-256 digest:/ {print $NF; exit}')"
+          WEAR_CERT="$("$BT_DIR/apksigner" verify --print-certs "$WEAR_APK" | awk '/SHA-256 digest:/ {print $NF; exit}')"
+
+          echo "Phone APK: id=${PHONE_ID} cert=${PHONE_CERT}"
+          echo "Wear  APK: id=${WEAR_ID} cert=${WEAR_CERT}"
+          if [[ -z "$PHONE_ID" || "$PHONE_ID" != "$WEAR_ID" ]]; then
+            echo "ERROR: Phone and Wear OS applicationId mismatch (${PHONE_ID} != ${WEAR_ID})" >&2
+            exit 1
+          fi
+          if [[ "${{ steps.cfg.outputs.mode }}" != "debug" ]]; then
+            if [[ -z "$PHONE_CERT" || "$PHONE_CERT" != "$WEAR_CERT" ]]; then
+              echo "ERROR: Phone and Wear OS signing certificate mismatch (${PHONE_CERT} != ${WEAR_CERT})" >&2
+              exit 1
+            fi
+          fi
+          echo "Verified Phone + Wear OS DataLayer parity (matching applicationId and signing cert)."
+
+      - name: Generate combined SHA256SUMS.txt
+        run: |
+          (cd dist && sha256sum *.apk > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload APK artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: omi-selfhost-android-${{ inputs.mode }}-${{ inputs.arch }}
+          name: remind-android-${{ steps.cfg.outputs.mode }}-${{ steps.cfg.outputs.arch }}
           path: |
             dist/*.apk
             dist/*.apk.sha256
+            dist/SHA256SUMS.txt
           if-no-files-found: error
+
+      - name: Create draft GitHub Release on version tag
+        if: steps.cfg.outputs.is_tag == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ steps.cfg.outputs.tag_name }}"
+          gh release create "$TAG" \
+            dist/*.apk \
+            dist/*.apk.sha256 \
+            dist/SHA256SUMS.txt \
+            --draft \
+            --title "reMIND ${TAG}" \
+            --generate-notes

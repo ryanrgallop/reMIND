@@ -8,6 +8,8 @@ WEAR_DIR="${REPO_ROOT}/wear"
 APP_ID="com.friend.ios.dev"
 MODE="release"
 KEY_PROPS=""
+VERSION_CODE=""
+VERSION_NAME=""
 OUT_PATH="${REPO_ROOT}/dist/remind-wear-release.apk"
 INSTALL_SERIAL=""
 
@@ -21,6 +23,8 @@ Options:
   --app-id <id>          Android applicationId matching the phone APK (default: com.friend.ios.dev)
   --mode <release|debug> Build variant (default: release)
   --key-props <path>     Path to Android key.properties (must match the phone APK signing keystore)
+  --version-code <int>   Optional Android versionCode override (default: 1)
+  --version-name <str>   Optional Android versionName override (default: 0.2.0)
   --out <path>           Output APK path (default: dist/remind-wear-release.apk)
   --install [serial]     Install onto a connected Wear OS watch via adb after building
   -h, --help             Show this help message
@@ -39,6 +43,14 @@ while (($#)); do
       ;;
     --key-props)
       KEY_PROPS="${2:-}"
+      shift 2
+      ;;
+    --version-code)
+      VERSION_CODE="${2:-}"
+      shift 2
+      ;;
+    --version-name)
+      VERSION_NAME="${2:-}"
       shift 2
       ;;
     --out)
@@ -75,6 +87,12 @@ esac
 GRADLE_ARGS=("testDebugUnitTest" "$TASK" "-PomiAppId=${APP_ID}")
 if [[ -n "$KEY_PROPS" ]]; then
   GRADLE_ARGS+=("-PomiKeyProperties=$(cd "$(dirname "$KEY_PROPS")" && pwd)/$(basename "$KEY_PROPS")")
+fi
+if [[ -n "$VERSION_CODE" ]]; then
+  GRADLE_ARGS+=("-PomiVersionCode=${VERSION_CODE}")
+fi
+if [[ -n "$VERSION_NAME" ]]; then
+  GRADLE_ARGS+=("-PomiVersionName=${VERSION_NAME}")
 fi
 
 echo "==> Building reMIND Wear OS (${MODE}, appId=${APP_ID})"

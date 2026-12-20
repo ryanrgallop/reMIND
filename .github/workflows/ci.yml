@@ -1,0 +1,82 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  hygiene-and-compose:
+    name: Hygiene, Compose & Patch Stack
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run public-repo hygiene check
+        run: bash ./scripts/hygiene.sh
+
+      - name: Validate Docker Compose configs
+        run: |
+          cp .env.example .env
+          docker compose config > /dev/null
+          docker compose -f docker-compose.yml -f docker-compose.mlx.yml config > /dev/null
+          docker compose -f docker-compose.yml -f docker-compose.gpu.yml config > /dev/null
+          docker compose --profile desktop config > /dev/null
+          rm -f .env
+
+      - name: Verify clean-room upstream patch application
+        run: |
+          set -euo pipefail
+          source patches/upstream.env
+          WORK="$(mktemp -d)"
+          trap 'rm -rf "$WORK"' EXIT
+          git init "$WORK"
+          git -C "$WORK" remote add origin "$OMI_UPSTREAM_REPO"
+          git -C "$WORK" sparse-checkout init --cone
+          git -C "$WORK" sparse-checkout set backend app
+          git -C "$WORK" fetch --depth 1 --filter=blob:none origin "$OMI_UPSTREAM_SHA"
+          git -C "$WORK" checkout --detach FETCH_HEAD
+          for p in patches/backend/*.patch patches/auth/*.patch mobile/patches/*.patch; do
+            [ -e "$p" ] || continue
+            echo "Checking $(basename "$p")"
+            git -C "$WORK" apply --check "$PWD/$p"
+            git -C "$WORK" apply "$PWD/$p"
+          done
+          (cd "$WORK" && python3 "$OLDPWD/mobile/patches/apply_home_auth.py")
+          echo "All backend, auth, and mobile patches applied cleanly."
+
+  wear-os:
+    name: Wear OS Unit Tests & APK Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Cache Wear Gradle packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: wear-gradle-${{ hashFiles('wear/**/*.gradle*', 'wear/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            wear-gradle-
+
+      - name: Run Wear OS unit tests and build release APK
+        run: |
+          chmod +x wear/gradlew scripts/build-wear.sh
+          ./scripts/build-wear.sh --mode release --out dist/remind-wear-ci.apk
+
+      - name: Verify Wear OS APK with aapt2
+        run: |
+          AAPT2="$(find "${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}/build-tools" -name aapt2 | sort -V | tail -n 1)"
+          "$AAPT2" dump badging dist/remind-wear-ci.apk | grep -E "^(package:|application-label:)"

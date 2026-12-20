@@ -1,6 +1,6 @@
 # reMIND Wear OS Companion
 
-`wear/` is a standalone Wear OS 3–6 (Android 11–16) companion app for `reMIND` that turns any Wear OS watch (Samsung Galaxy Watch 4/5/6/7/Ultra, Pixel Watch, OnePlus Watch) into a voice-activated, flash-buffered recording device alongside or in place of an Omi BLE pendant.
+`wear/` is a standalone Wear OS 3-6 (Android 11-16) companion app for **reMIND** that turns a Wear OS watch (Samsung Galaxy Watch 4/5/6/7/Ultra, Pixel Watch, OnePlus Watch) into a voice-activated, flash-buffered recording device alongside or in place of an Omi BLE pendant.
 
 ## Architecture
 
@@ -10,32 +10,43 @@ Watch Mic (16 kHz mono)
   -> Android MediaCodec Opus encoder (24 kbps, 20 ms frames -> audio_wear_opus_fs320_<epoch>.bin)
   -> Local watch flash queue (bounded 512 MB ring, atomic .part -> .bin rename)
   -> Wear OS DataLayer ChannelClient (Bluetooth, zero Wi-Fi locks)
-  -> Phone WearAudioSyncService (wakes in background)
-  -> POST /v2/sync-local-files (uses phone server URL, TLS/VPN, and native JWT)
+  -> Phone WearAudioSyncService (process-lifetime I/O executor, wakes in background)
+  -> POST /v2/sync-local-files (uses phone server URL, TLS/VPN, and single-owner Flutter JWT)
   -> ACK -> watch deletes local chunk
 ```
 
 ### Battery-First Recording Design
-- **Silero VAD v5 gate (enabled by default):** Inspired by [Bitty](https://github.com/avilabss/bitty.cool) (MIT), silence is held only in a 1-second rolling RAM lead-in buffer so the first syllable is never clipped, while quiet hours encode zero bytes and wake zero radios. Toggleable to continuous capture from either Watch or Phone.
-- **Upload only when charging (optional toggle):** Synced two-way between Watch and Phone. When enabled, chunks accumulate safely on watch flash and drain automatically when the watch is placed on its charging puck (`ACTION_POWER_CONNECTED`).
+- **Silero VAD v5 gate (enabled by default):** Silence is held only in a 1-second rolling RAM lead-in buffer so the first syllable is not clipped, while quiet periods encode zero bytes and keep radios asleep. Toggleable to continuous capture from either Watch or Phone.
+- **Rolling partial WakeLock & `START_STICKY`:** `WearRecorderService` renews its partial WakeLock on a 15-minute rolling window every 30 seconds so multi-hour sessions stay alive cleanly while recording.
+- **Upload only when charging (optional toggle):** Synced two-way between Watch and Phone. When enabled, chunks accumulate safely on watch flash and drain asynchronously when placed on the charging puck (`ACTION_POWER_CONNECTED`).
 - **Low-battery guard:** Capture pauses cleanly at 10% watch battery when off-charger.
-- **Zero persistent BLE audio socket & zero Wi-Fi locks:** Transfers use short Play Services Bluetooth bursts (`ChannelClient`), letting Wear OS keep Wi-Fi asleep.
+- **Zero persistent BLE audio socket and zero Wi-Fi locks:** Transfers use short Play Services Bluetooth bursts (`ChannelClient`), letting Wear OS keep Wi-Fi off.
 
 ### Coexisting Omi Pendant + Wear OS Watch
-- Both an Omi BLE pendant and a Wear OS watch stay connected to `reMIND` on your phone at the same time.
-- Only one device is the **active** recording source at a time. The top-left device pill on `reMIND` Home shows which device is active (and glows orange with a `REC` badge when the watch is recording).
-- Tapping the pill opens the **Recording Devices** switcher to change the active device, toggle Watch recording remotely, flip **Upload only when charging** or **Silero VAD**, and drain queued watch chunks.
-- Starting recording directly on the watch automatically marks the watch active and pauses Omi pendant capture so conversations are not duplicated.
+- Both an Omi BLE pendant and a Wear OS watch stay connected to **reMIND** on your phone at the same time.
+- Only one device is the active recording source at a time. The Home capture card labels the active source explicitly (`Watch · Listening`, `Pendant · Listening`, `Pendant · Paused`, `Phone · Recording`), and Omi's suppressed paused card is hidden while Watch owns capture.
+- Open **Recording Devices** from the top-left device pill, the Home Watch card, or **Settings -> Recording Devices** to inspect live statuses for Watch, Omi Pendant (`Standby (paused for Watch)` when suppressed), and Phone Microphone together, switch the active source, toggle Watch recording remotely, flip **Upload only when charging** or **Silero VAD**, and drain queued watch chunks.
+- Starting recording directly on the watch automatically activates the watch and pauses Omi pendant capture; stopping watch recording resumes Omi automatically when connected.
 
 ## Build & Install Requirements
 
 Google Play Services Wear OS `DataLayer` requires the phone APK and watch APK to share **both**:
 1. The exact same `applicationId` (`com.friend.ios.dev` for the default `dev` flavor, or `com.friend.ios` for `prod`).
-2. The exact same Android signing keystore (`key.properties`).
+2. The exact same Android signing certificate (`key.properties`).
+
+### Option 1: Unified GitHub Actions Build (Recommended)
+
+Run `.github/workflows/build-android.yml` with `build_wear: true` (default). The workflow builds both `remind-android-release-arm64.apk` and `remind-wear-release.apk` using the same signing keystore (either your configured GitHub Secrets or a shared per-run keystore) and enforces `applicationId` + `apksigner` SHA-256 certificate parity before uploading artifacts.
+
+### Option 2: Local Build
 
 ```bash
 # Build and sign the watch APK with the same keystore as your phone APK
 ./scripts/build-wear.sh --key-props /path/to/key.properties
+
+# Verify both APKs share the exact same package ID and SHA-256 signing certificate
+apksigner verify --print-certs dist/omi-selfhost-dev-release.apk | grep "SHA-256 digest"
+apksigner verify --print-certs dist/remind-wear-release.apk | grep "SHA-256 digest"
 
 # Install over Wireless ADB (enable Developer options -> Wireless debugging on the watch)
 adb pair <watch-ip>:<pair-port> <6-digit-code>
@@ -44,7 +55,13 @@ adb install -r dist/remind-wear-release.apk
 ```
 
 ### Galaxy Watch Ultra Quick Button Setup
-`reMIND Wear` registers as a launcher app, Wear OS Tile, and `ASSIST`/`VOICE_ASSIST` target. On Samsung Galaxy Watch Ultra, you can map the orange Quick Button under **Settings → Buttons and gestures → Quick button → Open app → reMIND** (or add the `reMIND` Tile next to your watch face).
+`reMIND` registers as a launcher app, Wear OS Tile, and `ASSIST`/`VOICE_ASSIST` target. On Samsung Galaxy Watch Ultra, map the orange Quick Button under **Settings -> Buttons and gestures -> Quick button -> Open app -> reMIND** (or add the `reMIND` Tile next to your watch face).
+
+## Troubleshooting
+
+- **Phone shows "Not connected" even though the watch is paired:** Verify both APKs have identical `applicationId` and signing certificate SHA-256 digests (`apksigner verify --print-certs`), and confirm the watch and phone are connected in the Galaxy Wearable / Wear OS companion app.
+- **Chunks stay queued on the watch:** Check whether **Upload only when charging** is enabled (chunks drain automatically when placed on the puck, or immediately on tapping **Sync now**). If the phone app was idle for more than an hour, opening **reMIND** refreshes the rotating auth token and automatically triggers backlog drain.
+- **Wireless ADB disconnects:** Wear OS disables Wireless Debugging automatically when the watch leaves Wi-Fi. Re-enable **Developer options -> Wireless debugging** on the watch when sideloading updates.
 
 ## Attribution
 - Silero VAD (`wear/app/src/main/assets/vad/silero_vad.onnx`): MIT License (`silero-LICENSE.txt`).
