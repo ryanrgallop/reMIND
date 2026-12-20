@@ -29,7 +29,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -97,11 +96,10 @@ class MainActivity : ComponentActivity() {
         setContent {
             MaterialTheme {
                 val state by WearStore.state.collectAsStateWithLifecycle()
-                val scope = rememberCoroutineScope()
 
                 LaunchedEffect(Unit) {
-                    WearSyncManager.broadcastState(this@MainActivity)
-                    WearSyncManager.drainIfAllowed(this@MainActivity)
+                    WearSyncManager.launchBroadcastState(applicationContext)
+                    WearSyncManager.launchDrain(applicationContext)
                 }
 
                 RemindWatchScreen(
@@ -115,17 +113,15 @@ class MainActivity : ComponentActivity() {
                     },
                     onToggleChargingOnly = { enabled ->
                         WearStore.setUploadOnlyOnCharger(this@MainActivity, enabled)
-                        scope.launch {
-                            WearSyncManager.broadcastState(this@MainActivity)
-                            if (!enabled) WearSyncManager.drainIfAllowed(this@MainActivity)
-                        }
+                        WearSyncManager.launchBroadcastState(applicationContext)
+                        if (!enabled) WearSyncManager.launchDrain(applicationContext)
                     },
                     onToggleVad = { enabled ->
                         WearStore.setVadEnabled(this@MainActivity, enabled)
-                        scope.launch { WearSyncManager.broadcastState(this@MainActivity) }
+                        WearSyncManager.launchBroadcastState(applicationContext)
                     },
                     onSyncNow = {
-                        scope.launch { WearSyncManager.drainIfAllowed(this@MainActivity, force = true) }
+                        WearSyncManager.launchDrain(applicationContext, force = true)
                     },
                 )
             }

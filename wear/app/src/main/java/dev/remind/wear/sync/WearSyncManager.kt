@@ -6,7 +6,10 @@ import com.google.android.gms.wearable.Node
 import com.google.android.gms.wearable.Wearable
 import dev.remind.wear.WearStore
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.tasks.await
@@ -30,15 +33,39 @@ object WearSyncManager {
 
     private const val ACK_TIMEOUT_MS = 45_000L
 
+    private val syncScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val drainMutex = Mutex()
     private val pendingAcks = ConcurrentHashMap<String, CompletableDeferred<AckOutcome>>()
 
     enum class AckOutcome { ACCEPTED, REJECTED }
 
-    fun onAckReceived(filename: String, accepted: Boolean) {
-        pendingAcks.remove(filename)?.complete(
-            if (accepted) AckOutcome.ACCEPTED else AckOutcome.REJECTED,
-        )
+    fun launchBroadcastState(context: Context) {
+        val appContext = context.applicationContext
+        syncScope.launch { broadcastState(appContext) }
+    }
+
+    fun launchDrain(context: Context, force: Boolean = false) {
+        val appContext = context.applicationContext
+        syncScope.launch { drainIfAllowed(appContext, force = force) }
+    }
+
+    fun onAckReceived(context: Context, filename: String, accepted: Boolean) {
+        val appContext = context.applicationContext
+        val waiter = pendingAcks.remove(filename)
+        if (waiter != null) {
+            waiter.complete(if (accepted) AckOutcome.ACCEPTED else AckOutcome.REJECTED)
+            return
+        }
+        if (WearChunkQueue.deleteByName(WearChunkQueue.pendingDir(appContext), filename)) {
+            if (accepted) {
+                WearStore.markSynced(appContext)
+                Log.i(TAG, "Chunk cleared on async ACK: $filename")
+            } else {
+                Log.w(TAG, "Chunk cleared on async reject: $filename")
+            }
+            WearChunkQueue.refreshState(appContext)
+            launchBroadcastState(appContext)
+        }
     }
 
     suspend fun refreshPhoneConnection(context: Context): Node? = withContext(Dispatchers.IO) {

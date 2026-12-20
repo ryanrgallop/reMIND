@@ -7,21 +7,9 @@ import com.google.android.gms.wearable.WearableListenerService
 import dev.remind.wear.WearStore
 import dev.remind.wear.audio.WearRecorderService
 import dev.remind.wear.ui.MainActivity
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.launch
 import org.json.JSONObject
 
 class WearCommandListenerService : WearableListenerService() {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-
-    override fun onDestroy() {
-        scope.cancel()
-        super.onDestroy()
-    }
-
     override fun onMessageReceived(event: MessageEvent) {
         val path = event.path
         Log.i(TAG, "Received message path=$path")
@@ -40,10 +28,10 @@ class WearCommandListenerService : WearableListenerService() {
                 WearRecorderService.stop(this)
             }
             path == WearSyncManager.PATH_CMD_SYNC -> {
-                scope.launch { WearSyncManager.drainIfAllowed(this@WearCommandListenerService, force = true) }
+                WearSyncManager.launchDrain(applicationContext, force = true)
             }
             path == WearSyncManager.PATH_CMD_PING -> {
-                scope.launch { WearSyncManager.broadcastState(this@WearCommandListenerService) }
+                WearSyncManager.launchBroadcastState(applicationContext)
             }
             path == WearSyncManager.PATH_CMD_CONFIG -> {
                 try {
@@ -54,21 +42,19 @@ class WearCommandListenerService : WearableListenerService() {
                     if (json.has("vadEnabled")) {
                         WearStore.setVadEnabled(this, json.getBoolean("vadEnabled"))
                     }
-                    scope.launch {
-                        WearSyncManager.broadcastState(this@WearCommandListenerService)
-                        WearSyncManager.drainIfAllowed(this@WearCommandListenerService)
-                    }
+                    WearSyncManager.launchBroadcastState(applicationContext)
+                    WearSyncManager.launchDrain(applicationContext)
                 } catch (t: Throwable) {
                     Log.w(TAG, "Invalid config payload: ${t.message}")
                 }
             }
             path.startsWith(WearSyncManager.PATH_AUDIO_ACK_PREFIX) -> {
                 val filename = path.removePrefix(WearSyncManager.PATH_AUDIO_ACK_PREFIX)
-                WearSyncManager.onAckReceived(filename, accepted = true)
+                WearSyncManager.onAckReceived(applicationContext, filename, accepted = true)
             }
             path.startsWith(WearSyncManager.PATH_AUDIO_REJECT_PREFIX) -> {
                 val filename = path.removePrefix(WearSyncManager.PATH_AUDIO_REJECT_PREFIX)
-                WearSyncManager.onAckReceived(filename, accepted = false)
+                WearSyncManager.onAckReceived(applicationContext, filename, accepted = false)
             }
         }
     }

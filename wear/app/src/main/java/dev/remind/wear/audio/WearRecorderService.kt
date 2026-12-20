@@ -55,7 +55,7 @@ class WearRecorderService : Service() {
                 if (!running.get()) {
                     if (!promoteForeground()) {
                         WearStore.update { it.copy(isRecording = false, lastError = "Open reMIND on watch to start mic") }
-                        serviceScope.launch { WearSyncManager.broadcastState(this@WearRecorderService) }
+                        WearSyncManager.launchBroadcastState(applicationContext)
                         stopSelf()
                         return START_NOT_STICKY
                     }
@@ -200,7 +200,7 @@ class WearRecorderService : Service() {
             )
         }
         RemindWatchTile.requestUpdate(this)
-        serviceScope.launch { WearSyncManager.broadcastState(this@WearRecorderService) }
+        WearSyncManager.launchBroadcastState(applicationContext)
 
         recordThread = Thread({ captureLoop(recorder) }, "remind-wear-recorder").apply { start() }
     }
@@ -227,10 +227,8 @@ class WearRecorderService : Service() {
         }
         RemindWatchTile.requestUpdate(this)
         WearChunkQueue.refreshState(this)
-        serviceScope.launch {
-            WearSyncManager.broadcastState(this@WearRecorderService)
-            WearSyncManager.drainIfAllowed(this@WearRecorderService)
-        }
+        WearSyncManager.launchBroadcastState(applicationContext)
+        WearSyncManager.launchDrain(applicationContext)
     }
 
     private fun captureLoop(recorder: AudioRecord) {
@@ -333,10 +331,8 @@ class WearRecorderService : Service() {
         Log.i(TAG, "Finished audio piece ${completed.name} (${completed.length()} bytes)")
         WearChunkQueue.trim(this)
         WearChunkQueue.refreshState(this)
-        serviceScope.launch {
-            WearSyncManager.broadcastState(this@WearRecorderService)
-            WearSyncManager.drainIfAllowed(this@WearRecorderService)
-        }
+        WearSyncManager.launchBroadcastState(applicationContext)
+        WearSyncManager.launchDrain(applicationContext)
     }
 
     private fun acquirePartialWakeLock() {
