@@ -50,10 +50,10 @@ index 79475dcb69..6c3b430317 100644
          getSharedPreferences("FlutterSharedPreferences", MODE_PRIVATE)
 diff --git a/app/android/app/src/main/kotlin/com/friend/ios/wear/WearAudioSyncService.kt b/app/android/app/src/main/kotlin/com/friend/ios/wear/WearAudioSyncService.kt
 new file mode 100644
-index 0000000000..d3cedf6334
+index 0000000000..ace4c6052d
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/com/friend/ios/wear/WearAudioSyncService.kt
-@@ -0,0 +1,81 @@
+@@ -0,0 +1,74 @@
 +package com.friend.ios.wear
 +
 +import android.util.Log
@@ -63,16 +63,8 @@ index 0000000000..d3cedf6334
 +import com.google.android.gms.wearable.WearableListenerService
 +import java.io.File
 +import java.io.FileOutputStream
-+import java.util.concurrent.Executors
 +
 +class WearAudioSyncService : WearableListenerService() {
-+    private val ioExecutor = Executors.newSingleThreadExecutor()
-+
-+    override fun onDestroy() {
-+        ioExecutor.shutdownNow()
-+        super.onDestroy()
-+    }
-+
 +    override fun onMessageReceived(event: MessageEvent) {
 +        if (event.path == WearBridgeStore.PATH_STATE) {
 +            val json = String(event.data, Charsets.UTF_8)
@@ -93,10 +85,11 @@ index 0000000000..d3cedf6334
 +        }
 +
 +        val nodeId = channel.nodeId
-+        val channelClient = Wearable.getChannelClient(applicationContext)
++        val appContext = applicationContext
++        val channelClient = Wearable.getChannelClient(appContext)
 +        channelClient.getInputStream(channel)
-+            .addOnSuccessListener(ioExecutor) { inputStream ->
-+                val dir = WearBridgeStore.inboxDir(applicationContext)
++            .addOnSuccessListener(WearBridgeStore.ioExecutor) { inputStream ->
++                val dir = WearBridgeStore.inboxDir(appContext)
 +                val partFile = File(dir, "$filename.part")
 +                val targetFile = File(dir, filename)
 +                try {
@@ -114,7 +107,7 @@ index 0000000000..d3cedf6334
 +                    if (targetFile.exists()) targetFile.delete()
 +                    if (partFile.length() > 0L && partFile.renameTo(targetFile)) {
 +                        Log.i(TAG, "Received watch chunk ${targetFile.name} (${targetFile.length()} bytes)")
-+                        WearBridgeStore.uploadFileAndAck(applicationContext, nodeId, targetFile)
++                        WearBridgeStore.uploadFileAndAck(appContext, nodeId, targetFile)
 +                    } else {
 +                        partFile.delete()
 +                    }
@@ -137,10 +130,10 @@ index 0000000000..d3cedf6334
 +}
 diff --git a/app/android/app/src/main/kotlin/com/friend/ios/wear/WearBridgeStore.kt b/app/android/app/src/main/kotlin/com/friend/ios/wear/WearBridgeStore.kt
 new file mode 100644
-index 0000000000..e8219fa795
+index 0000000000..76f27bd8c4
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/com/friend/ios/wear/WearBridgeStore.kt
-@@ -0,0 +1,262 @@
+@@ -0,0 +1,268 @@
 +package com.friend.ios.wear
 +
 +import android.content.Context
@@ -155,6 +148,8 @@ index 0000000000..e8219fa795
 +import org.json.JSONObject
 +import java.io.File
 +import java.util.concurrent.ConcurrentHashMap
++import java.util.concurrent.ExecutorService
++import java.util.concurrent.Executors
 +import java.util.concurrent.TimeUnit
 +import java.util.concurrent.atomic.AtomicReference
 +
@@ -189,6 +184,10 @@ index 0000000000..e8219fa795
 +            .writeTimeout(60, TimeUnit.SECONDS)
 +            .build()
 +    }
++
++    // Process-lifetime executor: GMS unbinds WearableListenerService right after
++    // onChannelOpened returns, so tying I/O to the service lifecycle kills uploads mid-flight.
++    val ioExecutor: ExecutorService = Executors.newSingleThreadExecutor()
 +
 +    private val eventListener = AtomicReference<((Map<String, Any?>) -> Unit)?>(null)
 +    private val inFlightUploads = ConcurrentHashMap.newKeySet<String>()
