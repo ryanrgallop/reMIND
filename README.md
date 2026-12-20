@@ -1,6 +1,10 @@
-# reMIND (`omi-selfhost`)
+<p align="center">
+  <img src="docs/assets/remind-banner.jpg" alt="reMIND — Self-hosted personal memory stack, Android app, and Wear OS companion" width="100%" />
+</p>
 
-[![CI](https://github.com/ryanrgallop/omi-selfhost/actions/workflows/ci.yml/badge.svg)](https://github.com/ryanrgallop/omi-selfhost/actions/workflows/ci.yml)
+# reMIND
+
+[![CI](https://github.com/ryanrgallop/reMIND/actions/workflows/ci.yml/badge.svg)](https://github.com/ryanrgallop/reMIND/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 Self-hosted personal memory backend, Android client (**reMIND**), and Wear OS watch companion built on the Omi ecosystem. Runs entirely on your own hardware with your own LLM, embeddings, speech-to-text, and local storage, with zero Firebase, Google Cloud, or telemetry dependencies.
@@ -75,8 +79,8 @@ For service-by-service contracts, data flows, storage layout, and patch details,
 1. **Clone the repository and generate `.env`:**
 
 ```bash
-git clone https://github.com/ryanrgallop/omi-selfhost.git
-cd omi-selfhost
+git clone https://github.com/ryanrgallop/reMIND.git
+cd reMIND
 ./scripts/init-env.sh
 ```
 
