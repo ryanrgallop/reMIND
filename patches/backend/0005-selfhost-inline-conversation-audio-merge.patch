@@ -1,0 +1,213 @@
+diff --git a/backend/tests/unit/test_inline_conversation_audio_merge.py b/backend/tests/unit/test_inline_conversation_audio_merge.py
+new file mode 100644
+index 0000000000..748a03e908
+--- /dev/null
++++ b/backend/tests/unit/test_inline_conversation_audio_merge.py
+@@ -0,0 +1,54 @@
++import threading
++import time
++from concurrent.futures import Future
++
++
++def test_inline_conversation_artifact_build_runs_without_cloud_tasks(monkeypatch):
++    from utils.other import storage
++
++    monkeypatch.setenv('AUDIO_MERGE_DISPATCH_MODE', 'inline')
++    monkeypatch.setattr(storage, 'playback_on_demand', lambda: False)
++
++    cloud_calls = []
++    monkeypatch.setattr(storage, 'enqueue_audio_merge_job', lambda payload: cloud_calls.append(payload))
++
++    inline_calls = []
++    started = threading.Event()
++    release = threading.Event()
++
++    def fake_inline(payload):
++        inline_calls.append(payload)
++        started.set()
++        release.wait(timeout=2.0)
++
++    monkeypatch.setattr(storage, '_run_inline_conversation_merge_task', fake_inline)
++
++    f1 = storage.enqueue_conversation_artifact_build('u1', 'c1', 'fp1', caller='sync_urls')
++    assert isinstance(f1, Future)
++    assert started.wait(timeout=2.0)
++
++    # Duplicate in-flight (conversation_id, fingerprint) reuses the same future.
++    f2 = storage.enqueue_conversation_artifact_build('u1', 'c1', 'fp1', caller='sync_urls')
++    assert f2 is f1
++
++    release.set()
++    f1.result(timeout=2.0)
++    assert cloud_calls == []
++    assert len(inline_calls) == 1
++    assert inline_calls[0]['conversation_id'] == 'c1'
++    assert inline_calls[0]['fingerprint'] == 'fp1'
++
++
++def test_cloud_tasks_conversation_artifact_build_delegates_when_enabled(monkeypatch):
++    from utils.other import storage
++
++    monkeypatch.setenv('AUDIO_MERGE_DISPATCH_MODE', 'cloud_tasks')
++    monkeypatch.setattr(storage, 'playback_on_demand', lambda: False)
++
++    cloud_calls = []
++    monkeypatch.setattr(storage, 'enqueue_audio_merge_job', lambda payload: cloud_calls.append(payload))
++
++    res = storage.enqueue_conversation_artifact_build('u1', 'c2', 'fp2', caller='sync_urls')
++    assert res is None
++    assert len(cloud_calls) == 1
++    assert cloud_calls[0]['conversation_id'] == 'c2'
+diff --git a/backend/utils/other/storage.py b/backend/utils/other/storage.py
+index b74e32e726..bfad8de030 100644
+--- a/backend/utils/other/storage.py
++++ b/backend/utils/other/storage.py
+@@ -8,8 +8,10 @@ so deployed code must not assume real bucket semantics
+ """
+ 
+ from utils.observability.sync_phases import sync_phase
++import asyncio
+ import datetime
+ import base64
++from concurrent.futures import Future, ThreadPoolExecutor
+ import google_crc32c
+ import hashlib
+ import io
+@@ -2146,6 +2148,39 @@ def get_conversation_playback_unavailable_fingerprint(uid: str, conversation_id:
+     return content.split(':', 1)[0] if content else None
+ 
+ 
++_INLINE_CONV_MERGE_LOCK = threading.Lock()
++_INLINE_CONV_MERGE_IN_FLIGHT: dict[tuple[str, str], Future] = {}
++_INLINE_CONV_MERGE_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix='inline-conv-merge')
++
++
++def _run_inline_conversation_merge_task(payload: dict) -> None:
++    from routers.sync import _run_conversation_merge_job
++
++    asyncio.run(_run_conversation_merge_job(payload, 0))
++
++
++def _dispatch_conversation_artifact_build_inline(payload: dict) -> Future:
++    key = (str(payload.get('conversation_id') or ''), str(payload.get('fingerprint') or ''))
++    with _INLINE_CONV_MERGE_LOCK:
++        existing = _INLINE_CONV_MERGE_IN_FLIGHT.get(key)
++        if existing is not None and not existing.done():
++            return existing
++
++        def _runner() -> None:
++            try:
++                _run_inline_conversation_merge_task(payload)
++            except Exception as e:
++                logger.error(f"audio_merge: inline conversation build failed conv={key[0]}: {e}")
++            finally:
++                with _INLINE_CONV_MERGE_LOCK:
++                    if _INLINE_CONV_MERGE_IN_FLIGHT.get(key) is future:
++                        _INLINE_CONV_MERGE_IN_FLIGHT.pop(key, None)
++
++        future = _INLINE_CONV_MERGE_EXECUTOR.submit(_runner)
++        _INLINE_CONV_MERGE_IN_FLIGHT[key] = future
++        return future
++
++
+ def enqueue_conversation_artifact_build(
+     uid: str,
+     conversation_id: str,
+@@ -2154,26 +2189,30 @@ def enqueue_conversation_artifact_build(
+     *,
+     playback_epoch: str | None = None,
+     recovery_epoch: str | None = None,
+-) -> None:
++) -> Future | None:
+     """Enqueue the conversation-level artifact build (named-task deduped on the
+     fingerprint). Failures are swallowed: the next /urls poll re-enqueues."""
+     if playback_on_demand() and caller not in {'precache_endpoint', 'sync_urls', 'sync_download'}:
+-        return
++        return None
++    payload = {
++        'schema_version': 2,
++        'uid': uid,
++        'conversation_id': conversation_id,
++        'fingerprint': fingerprint,
++        'caller': caller,
++        **({'recovery_epoch': recovery_epoch} if recovery_epoch else {}),
++        **({'playback_epoch': playback_epoch} if playback_epoch and not playback_on_demand() else {}),
++        **({'on_demand': True, 'requested_at': time.time()} if playback_on_demand() else {}),
++    }
+     try:
+-        enqueue_audio_merge_job(
+-            {
+-                'schema_version': 2,
+-                'uid': uid,
+-                'conversation_id': conversation_id,
+-                'fingerprint': fingerprint,
+-                'caller': caller,
+-                **({'recovery_epoch': recovery_epoch} if recovery_epoch else {}),
+-                **({'playback_epoch': playback_epoch} if playback_epoch and not playback_on_demand() else {}),
+-                **({'on_demand': True, 'requested_at': time.time()} if playback_on_demand() else {}),
+-            }
+-        )
++        from utils.cloud_tasks import is_audio_merge_dispatch_enabled
++
++        if not is_audio_merge_dispatch_enabled():
++            return _dispatch_conversation_artifact_build_inline(payload)
++        enqueue_audio_merge_job(payload)
+     except Exception as e:
+         logger.error(f'audio_merge: conversation enqueue failed conv={conversation_id}: {e}')
++    return None
+ 
+ 
+ def download_legacy_merged_wav(uid: str, conversation_id: str, audio_file_id: str):
+diff --git a/backend/utils/sync/playback.py b/backend/utils/sync/playback.py
+index baa51a5cbd..81851469a8 100644
+--- a/backend/utils/sync/playback.py
++++ b/backend/utils/sync/playback.py
+@@ -284,7 +284,7 @@ def _conversation_audio_urls_entry(
+         if retry_epoch is None:
+             return {"status": "unavailable", "signed_url": None, "spans": []}
+     epoch = (conversation or {}).get('playback_eager_epoch') or (stamped if immutable else None)
+-    enqueue_conversation_artifact_build(
++    inline_future = enqueue_conversation_artifact_build(
+         uid,
+         conversation_id,
+         fingerprint,
+@@ -292,6 +292,39 @@ def _conversation_audio_urls_entry(
+         **({'playback_epoch': epoch} if epoch else {}),
+         **({'recovery_epoch': retry_epoch} if retry_epoch else {}),
+     )
++    if inline_future is not None and not is_audio_merge_dispatch_enabled():
++        try:
++            inline_future.result(timeout=8.0)
++        except Exception:
++            pass
++        else:
++            from database import conversations as conversations_db
++
++            refreshed = conversations_db.get_conversation(uid, conversation_id)
++            if refreshed and not refreshed.get('deleted'):
++                if v3:
++                    from utils.conversations.v3.audio import playback_snapshot
++
++                    refreshed = playback_snapshot(uid, refreshed)
++                new_stamp = refreshed.get('conversation_audio') or {}
++                new_fp = refreshed.get('conversation_audio_artifact_fingerprint') or new_stamp.get(
++                    'audio_files_fingerprint'
++                )
++                if new_fp:
++                    signed_url = get_conversation_playback_signed_url(
++                        uid,
++                        conversation_id,
++                        **({'fingerprint': new_fp} if immutable or refreshed.get('conversation_audio_artifact_fingerprint') else {}),
++                    )
++                    if signed_url:
++                        return {
++                            "status": "cached",
++                            "signed_url": signed_url,
++                            "content_type": "audio/mpeg",
++                            "duration": new_stamp.get('duration'),
++                            "captured_duration": new_stamp.get('captured_duration'),
++                            "spans": new_stamp.get('spans', []),
++                        }
+     return {"status": "pending", "signed_url": None, "spans": []}
+ 
+ 

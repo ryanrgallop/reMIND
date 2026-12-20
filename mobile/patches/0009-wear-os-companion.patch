@@ -130,10 +130,10 @@ index 0000000000..ace4c6052d
 +}
 diff --git a/app/android/app/src/main/kotlin/com/friend/ios/wear/WearBridgeStore.kt b/app/android/app/src/main/kotlin/com/friend/ios/wear/WearBridgeStore.kt
 new file mode 100644
-index 0000000000..76f27bd8c4
+index 0000000000..0fb62f6887
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/com/friend/ios/wear/WearBridgeStore.kt
-@@ -0,0 +1,268 @@
+@@ -0,0 +1,246 @@
 +package com.friend.ios.wear
 +
 +import android.content.Context
@@ -144,7 +144,6 @@ index 0000000000..76f27bd8c4
 +import okhttp3.OkHttpClient
 +import okhttp3.Request
 +import okhttp3.RequestBody.Companion.asRequestBody
-+import okhttp3.RequestBody.Companion.toRequestBody
 +import org.json.JSONObject
 +import java.io.File
 +import java.util.concurrent.ConcurrentHashMap
@@ -161,7 +160,6 @@ index 0000000000..76f27bd8c4
 +    private const val KEY_NODE_NAME = "last_watch_node_name"
 +    private const val KEY_BASE_URL = "auth_base_url"
 +    private const val KEY_ACCESS_TOKEN = "auth_access_token"
-+    private const val KEY_REFRESH_TOKEN = "auth_refresh_token"
 +
 +    const val PATH_STATE = "/remind/state"
 +    const val PATH_AUDIO_CHUNK_PREFIX = "/remind/audio-chunk/"
@@ -175,7 +173,6 @@ index 0000000000..76f27bd8c4
 +
 +    private val BIN_PATTERN = Regex("""^audio_wear_[a-z0-9_]+_\d+\.bin$""")
 +    private val OCTET_STREAM = "application/octet-stream".toMediaType()
-+    private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
 +
 +    private val httpClient: OkHttpClient by lazy {
 +        OkHttpClient.Builder()
@@ -237,13 +234,12 @@ index 0000000000..76f27bd8c4
 +    fun lastNodeName(context: Context): String? =
 +        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_NODE_NAME, null)
 +
-+    fun saveAuthContext(context: Context, baseUrl: String, accessToken: String, refreshToken: String) {
++    fun saveAuthContext(context: Context, baseUrl: String, accessToken: String) {
 +        val normalized = baseUrl.trim().let { if (it.isEmpty() || it.endsWith("/")) it else "$it/" }
 +        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 +            .edit()
 +            .putString(KEY_BASE_URL, normalized)
 +            .putString(KEY_ACCESS_TOKEN, accessToken.trim())
-+            .putString(KEY_REFRESH_TOKEN, refreshToken.trim())
 +            .apply()
 +    }
 +
@@ -251,7 +247,6 @@ index 0000000000..76f27bd8c4
 +        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 +            .edit()
 +            .remove(KEY_ACCESS_TOKEN)
-+            .remove(KEY_REFRESH_TOKEN)
 +            .apply()
 +    }
 +
@@ -317,23 +312,28 @@ index 0000000000..76f27bd8c4
 +    private fun uploadToServer(context: Context, file: File): UploadOutcome {
 +        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 +        val baseUrl = prefs.getString(KEY_BASE_URL, "").orEmpty().trim()
-+        var token = prefs.getString(KEY_ACCESS_TOKEN, "").orEmpty().trim()
-+        val refresh = prefs.getString(KEY_REFRESH_TOKEN, "").orEmpty().trim()
-+        if (baseUrl.isEmpty() || (token.isEmpty() && refresh.isEmpty())) {
-+            Log.w(TAG, "No auth context synced yet; deferring ${file.name}")
++        val token = prefs.getString(KEY_ACCESS_TOKEN, "").orEmpty().trim()
++        if (baseUrl.isEmpty() || token.isEmpty()) {
++            Log.w(TAG, "No auth access token synced yet; deferring ${file.name}")
++            emitEvent(
++                mapOf(
++                    "type" to "authNeeded",
++                    "pendingInboxCount" to pendingInboxFiles(context).size,
++                ),
++            )
 +            return UploadOutcome.RETRY_LATER
 +        }
 +
-+        if (token.isEmpty() && refresh.isNotEmpty()) {
-+            token = refreshAccessToken(context, baseUrl, refresh) ?: return UploadOutcome.RETRY_LATER
-+        }
-+
-+        var code = postChunk(baseUrl, token, file)
-+        if (code == 401 && refresh.isNotEmpty()) {
-+            val refreshed = refreshAccessToken(context, baseUrl, refresh)
-+            if (refreshed != null) {
-+                code = postChunk(baseUrl, refreshed, file)
-+            }
++        val code = postChunk(baseUrl, token, file)
++        if (code == 401) {
++            // Flutter AuthService is the sole owner of rotating single-use refresh tokens.
++            emitEvent(
++                mapOf(
++                    "type" to "authNeeded",
++                    "pendingInboxCount" to pendingInboxFiles(context).size,
++                ),
++            )
++            return UploadOutcome.RETRY_LATER
 +        }
 +
 +        return when (code) {
@@ -371,28 +371,6 @@ index 0000000000..76f27bd8c4
 +        }
 +    }
 +
-+    private fun refreshAccessToken(context: Context, baseUrl: String, refreshToken: String): String? {
-+        val payload = JSONObject().put("refresh_token", refreshToken).toString()
-+        val req = Request.Builder()
-+            .url("${baseUrl}v1/auth/refresh")
-+            .post(payload.toRequestBody(JSON_MEDIA))
-+            .build()
-+        return try {
-+            httpClient.newCall(req).execute().use { resp ->
-+                if (!resp.isSuccessful) return null
-+                val json = JSONObject(resp.body?.string().orEmpty())
-+                val newAccess = json.optString("access_token", "")
-+                val newRefresh = json.optString("refresh_token", refreshToken)
-+                if (newAccess.isEmpty()) return null
-+                saveAuthContext(context, baseUrl, newAccess, newRefresh)
-+                newAccess
-+            }
-+        } catch (t: Throwable) {
-+            Log.w(TAG, "Token refresh failed: ${t.message}")
-+            null
-+        }
-+    }
-+
 +    private fun sendAck(context: Context, nodeId: String, filename: String, accepted: Boolean) {
 +        val path = (if (accepted) PATH_AUDIO_ACK_PREFIX else PATH_AUDIO_REJECT_PREFIX) + filename
 +        Wearable.getMessageClient(context)
@@ -404,10 +382,10 @@ index 0000000000..76f27bd8c4
 +}
 diff --git a/app/android/app/src/main/kotlin/com/friend/ios/wear/WearCompanionPlugin.kt b/app/android/app/src/main/kotlin/com/friend/ios/wear/WearCompanionPlugin.kt
 new file mode 100644
-index 0000000000..4fd8b84eba
+index 0000000000..b7c3d754de
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/com/friend/ios/wear/WearCompanionPlugin.kt
-@@ -0,0 +1,138 @@
+@@ -0,0 +1,147 @@
 +package com.friend.ios.wear
 +
 +import android.content.Context
@@ -420,14 +398,12 @@ index 0000000000..4fd8b84eba
 +import io.flutter.plugin.common.MethodCall
 +import io.flutter.plugin.common.MethodChannel
 +import org.json.JSONObject
-+import java.util.concurrent.Executors
 +
 +class WearCompanionPlugin private constructor(
 +    private val context: Context,
 +) : MethodChannel.MethodCallHandler, EventChannel.StreamHandler {
 +
 +    private val mainHandler = Handler(Looper.getMainLooper())
-+    private val ioExecutor = Executors.newSingleThreadExecutor()
 +    @Volatile
 +    private var eventSink: EventChannel.EventSink? = null
 +
@@ -450,7 +426,7 @@ index 0000000000..4fd8b84eba
 +            "stopWatchRecording" -> sendCommandToWatch(WearBridgeStore.PATH_CMD_STOP, ByteArray(0), result)
 +            "syncWatchNow" -> {
 +                sendCommandToWatch(WearBridgeStore.PATH_CMD_SYNC, ByteArray(0), result)
-+                ioExecutor.execute { WearBridgeStore.drainInbox(context) }
++                WearBridgeStore.ioExecutor.execute { WearBridgeStore.drainInbox(context) }
 +            }
 +            "setWatchConfig" -> {
 +                val json = JSONObject()
@@ -465,9 +441,9 @@ index 0000000000..4fd8b84eba
 +            "syncAuthContext" -> {
 +                val baseUrl = call.argument<String>("baseUrl").orEmpty()
 +                val accessToken = call.argument<String>("accessToken").orEmpty()
-+                val refreshToken = call.argument<String>("refreshToken").orEmpty()
-+                WearBridgeStore.saveAuthContext(context, baseUrl, accessToken, refreshToken)
-+                ioExecutor.execute { WearBridgeStore.drainInbox(context) }
++                WearBridgeStore.saveAuthContext(context, baseUrl, accessToken)
++                WearBridgeStore.ioExecutor.execute { WearBridgeStore.drainInbox(context) }
++                pingConnectedWatch()
 +                result.success(true)
 +            }
 +            "clearAuthContext" -> {
@@ -476,6 +452,17 @@ index 0000000000..4fd8b84eba
 +            }
 +            else -> result.notImplemented()
 +        }
++    }
++
++    private fun pingConnectedWatch() {
++        Wearable.getNodeClient(context).connectedNodes
++            .addOnSuccessListener { nodes ->
++                val watch = nodes.firstOrNull { it.isNearby } ?: nodes.firstOrNull()
++                if (watch != null) {
++                    Wearable.getMessageClient(context)
++                        .sendMessage(watch.id, WearBridgeStore.PATH_CMD_PING, ByteArray(0))
++                }
++            }
 +    }
 +
 +    private fun getStatus(result: MethodChannel.Result) {
@@ -571,12 +558,197 @@ index 204b2063cc..42b4741641 100644
        ],
        builder: (context, child) {
          final mode = context.watch<AppearanceProvider>().mode;
+diff --git a/app/lib/pages/conversations/widgets/live_capture_card.dart b/app/lib/pages/conversations/widgets/live_capture_card.dart
+index 3ebddb7994..28f89e35f0 100644
+--- a/app/lib/pages/conversations/widgets/live_capture_card.dart
++++ b/app/lib/pages/conversations/widgets/live_capture_card.dart
+@@ -1,6 +1,7 @@
+ import 'package:flutter/material.dart';
+ 
+ import 'package:omi/backend/schema/bt_device/bt_device.dart';
++import 'package:omi/env/env.dart';
+ import 'package:omi/ui/ui.dart';
+ import 'package:omi/utils/l10n_extensions.dart';
+ import 'package:omi/widgets/capture_sources.dart';
+@@ -29,6 +30,7 @@ class LiveCaptureCard extends StatelessWidget {
+     this.lastLine,
+     this.note,
+     this.onPauseToggle,
++    this.stopControl = false,
+   });
+ 
+   /// A conversation source ('omi', 'phone', …) or [callSource].
+@@ -55,6 +57,9 @@ class LiveCaptureCard extends StatelessWidget {
+   /// Null hides the Pause/Resume control.
+   final VoidCallback? onPauseToggle;
+ 
++  /// When true, renders a Stop glyph instead of Pause/Resume (e.g., Wear OS chunked capture).
++  final bool stopControl;
++
+   static const String callSource = 'call';
+ 
+   /// Diameter of the leading source glyph's circle.
+@@ -124,9 +129,10 @@ class LiveCaptureCard extends StatelessWidget {
+         : source == 'phone'
+             ? l10n.phone
+             : CaptureSources.label(context, source);
++    final displayStatus = Env.selfhosted && !status.startsWith(sourceName) ? '$sourceName · $status' : status;
+ 
+     Widget statusText = Text(
+-      status,
++      displayStatus,
+       maxLines: 1,
+       overflow: TextOverflow.ellipsis,
+       style: OmiType.subhead.copyWith(fontWeight: FontWeight.w600, color: statusColor),
+@@ -164,7 +170,7 @@ class LiveCaptureCard extends StatelessWidget {
+           // without a main-axis bound, so a LayoutBuilder inside it would see infinity.
+           LayoutBuilder(builder: (context, constraints) {
+             final statusMax =
+-                (constraints.maxWidth - _pillFixedBeforeStatus - _pillReservedAfterStatus).clamp(0.0, 168.0);
++                (constraints.maxWidth - _pillFixedBeforeStatus - _pillReservedAfterStatus).clamp(0.0, 210.0);
+             return Row(
+               children: [
+                 Semantics(
+@@ -193,8 +199,13 @@ class LiveCaptureCard extends StatelessWidget {
+                 else if (onPauseToggle != null) ...[
+                   const SizedBox(width: 8),
+                   OmiIconButton.filled(
+-                    icon: Icon(paused ? Icons.play_arrow_rounded : Icons.pause_rounded, size: 22),
+-                    label: paused ? l10n.resume : l10n.pause,
++                    icon: Icon(
++                      stopControl
++                          ? Icons.stop_rounded
++                          : (paused ? Icons.play_arrow_rounded : Icons.pause_rounded),
++                      size: 22,
++                    ),
++                    label: stopControl ? l10n.stop : (paused ? l10n.resume : l10n.pause),
+                     diameter: 36,
+                     fillColor: OmiColors.surface3,
+                     onPressed: onPauseToggle,
+diff --git a/app/lib/pages/conversations/widgets/processing_capture.dart b/app/lib/pages/conversations/widgets/processing_capture.dart
+index afea8697ba..e31c7f0d28 100644
+--- a/app/lib/pages/conversations/widgets/processing_capture.dart
++++ b/app/lib/pages/conversations/widgets/processing_capture.dart
+@@ -17,6 +17,9 @@ import 'package:provider/provider.dart';
+ 
+ import 'package:omi/backend/preferences.dart';
+ import 'package:omi/backend/schema/bt_device/bt_device.dart';
++import 'package:omi/env/env.dart';
++import 'package:omi/providers/wear_device_provider.dart';
++import 'package:omi/ui/selfhost/wear_device_sheet.dart';
+ import 'package:omi/utils/l10n_extensions.dart';
+ import 'package:omi/pages/episodes/episode_presentation.dart';
+ import 'package:omi/pages/episodes/live_episode_page.dart';
+@@ -122,19 +125,58 @@ class _ConversationCaptureWidgetState extends State<ConversationCaptureWidget> {
+       );
+     }
+ 
++    final wear = context.watch<WearDeviceProvider>();
++
+     return Consumer<CaptureProvider>(
+       builder: (context, provider, child) {
++        final phoneLive = provider.recordingState == RecordingState.record ||
++            provider.recordingState == RecordingState.initialising ||
++            provider.recordingState == RecordingState.interrupted ||
++            provider.recordingState == RecordingState.systemAudioRecord ||
++            provider.isPhoneMicPaused;
++
++        if (Env.selfhosted && wear.isConnected && wear.isRecording && !phoneLive) {
++          final watchStatus = wear.isSyncing
++              ? 'Syncing'
++              : (wear.voiceDetected ? 'Voice' : (wear.vadEnabled ? 'Listening' : 'Recording'));
++          final watchDetail = wear.queuedChunks > 0
++              ? '${wear.queuedChunks} queued'
++              : (wear.vadEnabled ? 'VAD chunked' : 'Chunked');
++          final omiStandby = provider.havingRecordingDevice
++              ? 'Pendant on standby · resumes when watch stops'
++              : null;
++          return GestureDetector(
++            onTap: () => showRecordingDevicesSheet(context),
++            child: _cardShell(
++              LiveCaptureCard(
++                source: 'wear_os',
++                status: watchStatus,
++                lastLine: watchDetail,
++                note: omiStandby,
++                compact: true,
++                stopControl: true,
++                onPauseToggle: () {
++                  OmiHaptics.medium();
++                  unawaited(wear.stopWatchRecording());
++                },
++              ),
++              padding: EdgeInsets.zero,
++              decorated: false,
++            ),
++          );
++        }
++
++        // Never show a suppressed Pendant "Paused" card while Watch owns active capture.
++        if (Env.selfhosted && wear.isSuppressingOmi && !phoneLive) {
++          return const SizedBox.shrink();
++        }
++
+         // The card means "what's recording now": hidden when nothing is (a connected pendant that
+         // is not capturing, a stopped phone, or a pendant that dropped mid-capture — the header
+         // chip already says Disconnected / Connecting… for that, and the drop needs no action, so
+         // a row here would only repeat the chip). Transcribe Later keeps its own card.
+         final batch = provider.isPhoneMicBatchRecording ||
+             (SharedPreferencesUtil().batchModeEnabled && provider.havingRecordingDevice);
+-        final phoneLive = provider.recordingState == RecordingState.record ||
+-            provider.recordingState == RecordingState.initialising ||
+-            provider.recordingState == RecordingState.interrupted ||
+-            provider.recordingState == RecordingState.systemAudioRecord ||
+-            provider.isPhoneMicPaused;
+         if (provider.liveCaptureSource == null && !phoneLive && !batch) {
+           return const SizedBox.shrink();
+         }
+diff --git a/app/lib/pages/settings/settings_drawer.dart b/app/lib/pages/settings/settings_drawer.dart
+index 6976267021..f4cc0ba620 100644
+--- a/app/lib/pages/settings/settings_drawer.dart
++++ b/app/lib/pages/settings/settings_drawer.dart
+@@ -13,6 +13,8 @@ import 'package:omi/providers/usage_provider.dart';
+ import 'package:omi/pages/settings/widgets/plans/plan_display_name.dart';
+ import 'package:omi/pages/settings/settings_search_index.dart';
+ import 'package:omi/providers/device_provider.dart';
++import 'package:omi/providers/wear_device_provider.dart';
++import 'package:omi/ui/selfhost/wear_device_sheet.dart';
+ import 'package:omi/ui/ui.dart';
+ import 'package:omi/utils/l10n_extensions.dart';
+ import 'package:omi/utils/other/temp.dart';
+@@ -169,6 +171,26 @@ class _SettingsDrawerState extends State<SettingsDrawer> {
+                   if (mounted) setState(() {});
+                 },
+               ),
++              Builder(
++                builder: (ctx) {
++                  final wear = ctx.watch<WearDeviceProvider>();
++                  final omiConnected = ctx.select<DeviceProvider, bool>((d) => d.connectedDevice != null);
++                  final statusParts = <String>[
++                    if (wear.isConnected) wear.isRecording ? 'Watch REC' : 'Watch',
++                    if (omiConnected) 'Omi Pendant',
++                  ];
++                  return OmiSettingsRow(
++                    key: const ValueKey('settings_row_recording_devices'),
++                    leading: const Icon(Icons.devices_other_rounded),
++                    title: 'Recording Devices',
++                    subtitle: statusParts.isEmpty
++                        ? 'Watch, Omi Pendant, Phone Mic'
++                        : '${statusParts.join(' + ')} connected',
++                    showChevron: true,
++                    onTap: () => showRecordingDevicesSheet(ctx),
++                  );
++                },
++              ),
+             ],
+           )
+         else
 diff --git a/app/lib/providers/wear_device_provider.dart b/app/lib/providers/wear_device_provider.dart
 new file mode 100644
-index 0000000000..c3f5a182bc
+index 0000000000..af5f136848
 --- /dev/null
 +++ b/app/lib/providers/wear_device_provider.dart
-@@ -0,0 +1,350 @@
+@@ -0,0 +1,369 @@
 +import 'dart:async';
 +import 'dart:convert';
 +import 'dart:io';
@@ -588,6 +760,7 @@ index 0000000000..c3f5a182bc
 +import 'package:omi/env/env.dart';
 +import 'package:omi/providers/capture_provider.dart';
 +import 'package:omi/providers/conversation_provider.dart';
++import 'package:omi/services/auth_service.dart';
 +import 'package:omi/utils/logger.dart';
 +
 +enum ActiveRecordingDevice { omi, wear, phone }
@@ -597,6 +770,7 @@ index 0000000000..c3f5a182bc
 +  static const _eventChannel = EventChannel('com.omi/wear_companion/events');
 +
 +  StreamSubscription<dynamic>? _eventSub;
++  Timer? _authRefreshTimer;
 +  CaptureProvider? _captureProvider;
 +  ConversationProvider? _conversationProvider;
 +
@@ -637,6 +811,8 @@ index 0000000000..c3f5a182bc
 +  bool get isSyncing => _isSyncing;
 +  int get lastSyncAtMs => _lastSyncAtMs;
 +  ActiveRecordingDevice get activeDevice => _activeDevice;
++  bool get isSuppressingOmi =>
++      _pausedOmiForWear || (_isConnected && (_isRecording || _activeDevice == ActiveRecordingDevice.wear));
 +
 +  void bindProviders(CaptureProvider capture, ConversationProvider conversations) {
 +    _captureProvider = capture;
@@ -646,6 +822,10 @@ index 0000000000..c3f5a182bc
 +      _listenEvents();
 +      unawaited(syncAuthContext());
 +      unawaited(refreshStatus());
++      _authRefreshTimer?.cancel();
++      _authRefreshTimer = Timer.periodic(const Duration(minutes: 40), (_) {
++        unawaited(syncAuthContext());
++      });
 +    }
 +    _enforceActiveDeviceExclusivity();
 +  }
@@ -688,6 +868,9 @@ index 0000000000..c3f5a182bc
 +          _lastSyncAtMs = DateTime.now().millisecondsSinceEpoch;
 +          notifyListeners();
 +          unawaited(_conversationProvider?.fetchConversations());
++        } else if (type == 'authNeeded') {
++          _pendingInboxCount = (raw['pendingInboxCount'] as num?)?.toInt() ?? _pendingInboxCount;
++          unawaited(syncAuthContext());
 +        }
 +      },
 +      onError: (Object err) {
@@ -699,18 +882,20 @@ index 0000000000..c3f5a182bc
 +  Future<void> syncAuthContext() async {
 +    if (!isSupported) return;
 +    try {
-+      final prefs = SharedPreferencesUtil();
 +      final baseUrl = Env.apiBaseUrl ?? '';
-+      final accessToken = prefs.authToken;
-+      final refreshToken = await SharedPreferencesUtil.getSelfhostRefreshToken();
-+      if (baseUrl.isEmpty || (accessToken.isEmpty && refreshToken.isEmpty)) {
++      // Route token retrieval through AuthService so Flutter remains the sole owner
++      // of rotating single-use self-hosted refresh tokens.
++      final freshToken = await AuthService.instance.getIdToken();
++      final accessToken = (freshToken != null && freshToken.isNotEmpty)
++          ? freshToken
++          : SharedPreferencesUtil().authToken;
++      if (baseUrl.isEmpty || accessToken.isEmpty) {
 +        await _methodChannel.invokeMethod<bool>('clearAuthContext');
 +        return;
 +      }
 +      await _methodChannel.invokeMethod<bool>('syncAuthContext', {
 +        'baseUrl': baseUrl,
 +        'accessToken': accessToken,
-+        'refreshToken': refreshToken,
 +      });
 +    } catch (e) {
 +      Logger.debug('[WearDeviceProvider] syncAuthContext error: $e');
@@ -743,6 +928,11 @@ index 0000000000..c3f5a182bc
 +    } catch (e) {
 +      Logger.debug('[WearDeviceProvider] refreshStatus error: $e');
 +    }
++  }
++
++  @visibleForTesting
++  void setConnectedForTesting(bool connected) {
++    _isConnected = connected;
 +  }
 +
 +  @visibleForTesting
@@ -923,36 +1113,46 @@ index 0000000000..c3f5a182bc
 +
 +  @override
 +  void dispose() {
++    _authRefreshTimer?.cancel();
 +    _eventSub?.cancel();
 +    super.dispose();
 +  }
 +}
 diff --git a/app/lib/ui/selfhost/wear_device_sheet.dart b/app/lib/ui/selfhost/wear_device_sheet.dart
 new file mode 100644
-index 0000000000..d5e6e92698
+index 0000000000..b3691ef573
 --- /dev/null
 +++ b/app/lib/ui/selfhost/wear_device_sheet.dart
-@@ -0,0 +1,226 @@
+@@ -0,0 +1,268 @@
 +import 'dart:async';
 +
 +import 'package:flutter/material.dart';
 +import 'package:provider/provider.dart';
 +
 +import 'package:omi/pages/capture/connect.dart';
++import 'package:omi/providers/capture_provider.dart';
 +import 'package:omi/providers/device_provider.dart';
 +import 'package:omi/providers/wear_device_provider.dart';
 +import 'package:omi/ui/ui.dart';
++import 'package:omi/utils/enums.dart';
 +import 'package:omi/utils/other/temp.dart';
++
++void Function(BuildContext context)? _defaultOpenOmiDevice;
++
++void registerDefaultOpenOmiDevice(void Function(BuildContext context) opener) {
++  _defaultOpenOmiDevice = opener;
++}
 +
 +Future<void> showRecordingDevicesSheet(
 +  BuildContext context, {
-+  required VoidCallback onOpenOmiDevice,
++  VoidCallback? onOpenOmiDevice,
 +}) async {
 +  unawaited(context.read<WearDeviceProvider>().refreshStatus());
++  final openOmi = onOpenOmiDevice ?? () => _defaultOpenOmiDevice?.call(context);
 +  await showOmiSheet<void>(
 +    context: context,
 +    title: 'Recording Devices',
-+    builder: (sheetContext) => _RecordingDevicesSheetBody(onOpenOmiDevice: onOpenOmiDevice),
++    builder: (sheetContext) => _RecordingDevicesSheetBody(onOpenOmiDevice: openOmi),
 +  );
 +}
 +
@@ -964,6 +1164,7 @@ index 0000000000..d5e6e92698
 +  @override
 +  Widget build(BuildContext context) {
 +    final deviceProvider = context.watch<DeviceProvider>();
++    final captureProvider = context.watch<CaptureProvider>();
 +    final wear = context.watch<WearDeviceProvider>();
 +
 +    final omiConnected = deviceProvider.connectedDevice != null;
@@ -972,10 +1173,32 @@ index 0000000000..d5e6e92698
 +        'Omi Pendant';
 +    final omiBattery = deviceProvider.batteryLevel;
 +
-+    final watchActive = wear.isConnected &&
++    final phoneRecording = captureProvider.recordingState == RecordingState.record ||
++        captureProvider.recordingState == RecordingState.initialising ||
++        captureProvider.isPhoneMicPaused;
++    final watchActive = !phoneRecording &&
++        wear.isConnected &&
 +        (wear.activeDevice == ActiveRecordingDevice.wear || !omiConnected);
-+    final omiActive = omiConnected && !watchActive;
++    final omiActive = !phoneRecording && omiConnected && !watchActive;
 +    final connectedCount = (wear.isConnected ? 1 : 0) + (omiConnected ? 1 : 0);
++
++    final String omiSubtitle;
++    if (omiConnected) {
++      final bat = omiBattery > 0 ? ' · $omiBattery%' : '';
++      if (wear.isSuppressingOmi) {
++        omiSubtitle = 'Standby (paused for Watch)$bat';
++      } else if (captureProvider.isPaused && captureProvider.recordingState == RecordingState.pause) {
++        omiSubtitle = 'Paused$bat';
++      } else if (omiActive) {
++        omiSubtitle = 'Listening$bat';
++      } else {
++        omiSubtitle = 'Connected$bat';
++      }
++    } else if (deviceProvider.pairedDevice != null) {
++      omiSubtitle = deviceProvider.isConnecting ? 'Connecting…' : 'Paired · Disconnected · tap to connect';
++    } else {
++      omiSubtitle = 'Not paired · tap to pair';
++    }
 +
 +    return SingleChildScrollView(
 +      child: Column(
@@ -986,10 +1209,10 @@ index 0000000000..d5e6e92698
 +            padding: const EdgeInsets.only(left: 4, right: 4, bottom: OmiSpacing.sm),
 +            child: Text(
 +              connectedCount == 2
-+                  ? 'Both devices connected · tap to switch active recorder'
++                  ? 'Both wearables connected · 1 active recorder'
 +                  : connectedCount == 1
-+                      ? '1 device connected · tap the other to connect or switch'
-+                      : 'Connect your Wear OS watch or Omi pendant',
++                      ? '1 wearable connected · tap another device to connect or switch'
++                      : 'All capture devices and live statuses',
 +              style: OmiType.caption.copyWith(color: OmiColors.textSecondary),
 +            ),
 +          ),
@@ -999,7 +1222,7 @@ index 0000000000..d5e6e92698
 +                icon: Icons.watch_rounded,
 +                title: wear.watchName,
 +                subtitle: wear.isConnected
-+                    ? _watchSubtitle(wear)
++                    ? _watchSubtitle(wear, active: watchActive)
 +                    : 'Not connected · open reMIND on watch, tap to refresh',
 +                isActive: watchActive,
 +                isRecording: wear.isRecording,
@@ -1015,11 +1238,9 @@ index 0000000000..d5e6e92698
 +              _DeviceRow(
 +                icon: Icons.bluetooth_audio_rounded,
 +                title: omiName,
-+                subtitle: omiConnected
-+                    ? (omiBattery > 0 ? 'Connected · $omiBattery%' : 'Connected')
-+                    : (deviceProvider.pairedDevice != null ? 'Paired · Disconnected · tap to connect' : 'Not paired · tap to pair'),
++                subtitle: omiSubtitle,
 +                isActive: omiActive,
-+                isRecording: false,
++                isRecording: omiActive && !captureProvider.isPaused,
 +                onTap: () {
 +                  OmiHaptics.selection();
 +                  if (omiConnected) {
@@ -1033,6 +1254,16 @@ index 0000000000..d5e6e92698
 +                    }
 +                  }
 +                },
++              ),
++              _DeviceRow(
++                icon: Icons.phone_android_rounded,
++                title: 'Phone Microphone',
++                subtitle: phoneRecording
++                    ? (captureProvider.isPhoneMicPaused ? 'Paused' : 'Recording')
++                    : 'Ready · standby',
++                isActive: phoneRecording,
++                isRecording: phoneRecording && !captureProvider.isPhoneMicPaused,
++                onTap: null,
 +              ),
 +            ],
 +          ),
@@ -1089,12 +1320,14 @@ index 0000000000..d5e6e92698
 +    );
 +  }
 +
-+  static String _watchSubtitle(WearDeviceProvider wear) {
++  static String _watchSubtitle(WearDeviceProvider wear, {required bool active}) {
 +    final parts = <String>[];
 +    if (wear.isRecording) {
 +      parts.add(wear.voiceDetected ? 'Recording · Voice' : (wear.vadEnabled ? 'Listening (VAD)' : 'Recording'));
++    } else if (active) {
++      parts.add('Connected · Ready');
 +    } else {
-+      parts.add('Connected');
++      parts.add('Connected · Standby');
 +    }
 +    if (wear.batteryPercent >= 0) {
 +      parts.add(wear.isCharging ? '${wear.batteryPercent}% charging' : '${wear.batteryPercent}%');
@@ -1159,12 +1392,34 @@ index 0000000000..d5e6e92698
 +    );
 +  }
 +}
+diff --git a/app/lib/widgets/capture_sources.dart b/app/lib/widgets/capture_sources.dart
+index 51c048394d..3aca98c545 100644
+--- a/app/lib/widgets/capture_sources.dart
++++ b/app/lib/widgets/capture_sources.dart
+@@ -22,6 +22,8 @@ abstract final class CaptureSources {
+         return Icons.phone_iphone;
+       case 'apple_watch':
+         return Icons.watch_outlined;
++      case 'wear_os':
++        return Icons.watch_rounded;
+       case 'openglass':
+       case 'rayban_meta':
+         return Icons.camera_alt_outlined;
+@@ -43,6 +45,8 @@ abstract final class CaptureSources {
+       // Product and brand names are not translated.
+       case 'apple_watch':
+         return 'Apple Watch';
++      case 'wear_os':
++        return 'Watch';
+       case 'limitless':
+         return 'Limitless';
+       case 'bee':
 diff --git a/app/test/unit/wear_device_provider_test.dart b/app/test/unit/wear_device_provider_test.dart
 new file mode 100644
-index 0000000000..2ea4a7b33f
+index 0000000000..4898272643
 --- /dev/null
 +++ b/app/test/unit/wear_device_provider_test.dart
-@@ -0,0 +1,46 @@
+@@ -0,0 +1,51 @@
 +import 'dart:convert';
 +
 +import 'package:flutter_test/flutter_test.dart';
@@ -1175,7 +1430,9 @@ index 0000000000..2ea4a7b33f
 +    final provider = WearDeviceProvider();
 +    expect(provider.activeDevice, ActiveRecordingDevice.omi);
 +    expect(provider.isRecording, isFalse);
++    expect(provider.isSuppressingOmi, isFalse);
 +
++    provider.setConnectedForTesting(true);
 +    provider.applyWatchStateJson(jsonEncode({
 +      'isRecording': true,
 +      'startedAtMs': 1700000000000,
@@ -1193,6 +1450,7 @@ index 0000000000..2ea4a7b33f
 +
 +    expect(provider.isRecording, isTrue);
 +    expect(provider.activeDevice, ActiveRecordingDevice.wear);
++    expect(provider.isSuppressingOmi, isTrue);
 +    expect(provider.watchName, 'Samsung SM-L705U');
 +    expect(provider.batteryPercent, 84);
 +    expect(provider.uploadOnlyOnCharger, isTrue);
@@ -1205,9 +1463,11 @@ index 0000000000..2ea4a7b33f
 +    }));
 +    expect(provider.isRecording, isFalse);
 +    expect(provider.activeDevice, ActiveRecordingDevice.wear);
++    expect(provider.isSuppressingOmi, isTrue);
 +
 +    // Stopping watch recording auto-falls back to Omi when Omi is connected.
 +    provider.handleWatchStopped(omiConnectedOverride: true);
 +    expect(provider.activeDevice, ActiveRecordingDevice.omi);
++    expect(provider.isSuppressingOmi, isFalse);
 +  });
 +}

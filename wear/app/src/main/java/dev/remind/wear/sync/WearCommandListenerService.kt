@@ -32,6 +32,7 @@ class WearCommandListenerService : WearableListenerService() {
             }
             path == WearSyncManager.PATH_CMD_PING -> {
                 WearSyncManager.launchBroadcastState(applicationContext)
+                WearSyncManager.launchDrain(applicationContext, force = false)
             }
             path == WearSyncManager.PATH_CMD_CONFIG -> {
                 try {

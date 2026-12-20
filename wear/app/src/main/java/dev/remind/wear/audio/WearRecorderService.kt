@@ -26,16 +26,10 @@ import dev.remind.wear.sync.WearChunkQueue
 import dev.remind.wear.sync.WearSyncManager
 import dev.remind.wear.ui.MainActivity
 import dev.remind.wear.ui.RemindWatchTile
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.launch
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 
 class WearRecorderService : Service() {
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val running = AtomicBoolean(false)
     private var recordThread: Thread? = null
     @Volatile
@@ -61,6 +55,7 @@ class WearRecorderService : Service() {
                     }
                     startCapture()
                 }
+                return START_STICKY
             }
             else -> {
                 if (!running.get()) {
@@ -73,7 +68,6 @@ class WearRecorderService : Service() {
 
     override fun onDestroy() {
         stopCapture()
-        serviceScope.cancel()
         super.onDestroy()
     }
 
@@ -282,6 +276,7 @@ class WearRecorderService : Service() {
 
                 if (++chunksSinceBatteryCheck >= BATTERY_CHECK_EVERY_CHUNKS) {
                     chunksSinceBatteryCheck = 0
+                    renewPartialWakeLock()
                     val (pct, charging) = WearStore.refreshBattery(this)
                     if (!charging && pct in 1..LOW_BATTERY_STOP_PERCENT) {
                         Log.i(TAG, "Stopping capture due to low watch battery ($pct%)")
@@ -318,10 +313,8 @@ class WearRecorderService : Service() {
                 )
             }
             RemindWatchTile.requestUpdate(this)
-            serviceScope.launch {
-                WearSyncManager.broadcastState(this@WearRecorderService)
-                WearSyncManager.drainIfAllowed(this@WearRecorderService)
-            }
+            WearSyncManager.launchBroadcastState(applicationContext)
+            WearSyncManager.launchDrain(applicationContext)
             stopSelf()
         }
     }
@@ -340,7 +333,19 @@ class WearRecorderService : Service() {
         val pm = getSystemService(PowerManager::class.java)
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "reMIND:WearRecorder").apply {
             setReferenceCounted(false)
-            acquire(60 * 60 * 1000L)
+            acquire(WAKELOCK_WINDOW_MS)
+        }
+    }
+
+    private fun renewPartialWakeLock() {
+        val lock = wakeLock
+        if (lock != null) {
+            try {
+                lock.acquire(WAKELOCK_WINDOW_MS)
+            } catch (_: Throwable) {
+            }
+        } else {
+            acquirePartialWakeLock()
         }
     }
 
@@ -364,6 +369,7 @@ class WearRecorderService : Service() {
         private const val CHUNK_BYTES = (SAMPLE_RATE * 2 * PiecesStateMachine.CHUNK_MS / 1000L).toInt()
         private const val BATTERY_CHECK_EVERY_CHUNKS = 150 // ~30s at 200ms/chunk
         private const val LOW_BATTERY_STOP_PERCENT = 10
+        private const val WAKELOCK_WINDOW_MS = 15 * 60 * 1000L
 
         const val ACTION_START = "dev.remind.wear.ACTION_START"
         const val ACTION_STOP = "dev.remind.wear.ACTION_STOP"

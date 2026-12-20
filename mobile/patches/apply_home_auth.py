@@ -221,6 +221,21 @@ new_pill_build = """          builder: (context, data, child) {
 assert old_pill_build in battery_text
 battery_text = battery_text.replace(old_pill_build, new_pill_build, 1)
 
+old_battery_state = """class _BatteryInfoWidgetState extends State<BatteryInfoWidget> {
+  @override
+  Widget build(BuildContext context) {"""
+new_battery_state = """class _BatteryInfoWidgetState extends State<BatteryInfoWidget> {
+  @override
+  void initState() {
+    super.initState();
+    registerDefaultOpenOmiDevice((ctx) => routeToPage(ctx, const ConnectedDevice()));
+  }
+
+  @override
+  Widget build(BuildContext context) {"""
+assert old_battery_state in battery_text
+battery_text = battery_text.replace(old_battery_state, new_battery_state, 1)
+
 old_omi_tap = """              final batteryPill = _DevicePill(
                 semanticsLabel: semantics,
                 onTap: () {
