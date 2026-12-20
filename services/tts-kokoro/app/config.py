@@ -30,6 +30,7 @@ class TtsConfig:
     external_url: str
     external_api_key: str
     external_model: str
+    external_voice: str
     external_timeout_seconds: float
     external_voice_mix_sep: str
     cache_dir: Path
@@ -88,6 +89,7 @@ class TtsConfig:
                 or os.getenv("KOKORO_MODEL")
                 or "kokoro"
             ).strip(),
+            external_voice=os.getenv("TTS_EXTERNAL_VOICE", "").strip(),
             external_timeout_seconds=float(os.getenv("TTS_EXTERNAL_TIMEOUT_SECONDS", "120")),
             external_voice_mix_sep=mix_sep,
             cache_dir=cache_dir,

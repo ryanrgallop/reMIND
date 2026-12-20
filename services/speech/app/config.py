@@ -39,6 +39,8 @@ class SpeechConfig:
     stt_external_url: str
     stt_external_api_key: str
     stt_external_timeout_seconds: float
+    stt_external_response_format: str
+    stt_external_send_keyterms: str
     stt_max_concurrency: int
     stt_live_first: bool
     stt_max_file_duration_seconds: float
@@ -70,6 +72,15 @@ class SpeechConfig:
         if role in {"all", "stt"} and stt_mode == "external" and not stt_external_url:
             raise ValueError("STT_EXTERNAL_URL is required when STT_MODE=external")
 
+        stt_external_send_keyterms = os.getenv("STT_EXTERNAL_SEND_KEYTERMS", "auto").strip().lower() or "auto"
+        if stt_external_send_keyterms not in {"auto", "true", "false"}:
+            raise ValueError(
+                f"STT_EXTERNAL_SEND_KEYTERMS must be auto|true|false, got {stt_external_send_keyterms!r}"
+            )
+        stt_external_response_format = (
+            os.getenv("STT_EXTERNAL_RESPONSE_FORMAT", "verbose_json").strip() or "verbose_json"
+        )
+
         default_concurrency = 1 if stt_mode == "local" else 2
         return cls(
             host=os.getenv("SPEECH_HOST", "0.0.0.0").strip() or "0.0.0.0",
@@ -84,6 +95,8 @@ class SpeechConfig:
             stt_external_url=stt_external_url,
             stt_external_api_key=os.getenv("STT_EXTERNAL_API_KEY", "").strip(),
             stt_external_timeout_seconds=_env_float("STT_EXTERNAL_TIMEOUT_SECONDS", 120.0),
+            stt_external_response_format=stt_external_response_format,
+            stt_external_send_keyterms=stt_external_send_keyterms,
             stt_max_concurrency=max(1, _env_int("SPEECH_MAX_CONCURRENCY", default_concurrency)),
             stt_live_first=_env_bool("SPEECH_LIVE_FIRST", True),
             stt_max_file_duration_seconds=_env_float("SPEECH_MAX_FILE_DURATION", 0.0),

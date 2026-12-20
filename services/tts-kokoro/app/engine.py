@@ -171,7 +171,11 @@ class ExternalSpeechEngine:
         kokoro_voice: str,
         speed: Optional[float] = None,
     ) -> AsyncIterator[bytes]:
-        voice_param = format_external_voice(kokoro_voice, self.cfg.external_voice_mix_sep)
+        voice_param = (
+            self.cfg.external_voice
+            if self.cfg.external_voice
+            else format_external_voice(kokoro_voice, self.cfg.external_voice_mix_sep)
+        )
         payload: dict[str, Any] = {
             "model": self.cfg.external_model,
             "input": text,

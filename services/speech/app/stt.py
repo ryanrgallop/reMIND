@@ -324,6 +324,17 @@ class SpeechTranscriber:
             "language": detected,
         }
 
+    def _should_send_external_keyterms(self) -> bool:
+        mode = self.config.stt_external_send_keyterms
+        if mode == "true":
+            return True
+        if mode == "false":
+            return False
+        from urllib.parse import urlparse
+
+        host = (urlparse(self._external_url).hostname or "").lower()
+        return host in {"localhost", "127.0.0.1", "::1", "host.docker.internal"} or "." not in host
+
     def _transcribe_external(
         self,
         audio_bytes: bytes,
@@ -336,27 +347,50 @@ class SpeechTranscriber:
         if self._client is None:
             raise RuntimeError("External STT client is not initialized")
 
-        form: Dict[str, str] = {"response_format": "verbose_json"}
+        response_format = self.config.stt_external_response_format or "verbose_json"
+        send_keyterms = bool(keyterms) and self._should_send_external_keyterms()
+        effective_prompt = prompt
+        if keyterms and not send_keyterms and not effective_prompt:
+            effective_prompt = ", ".join(keyterms)
+
+        form: Dict[str, str] = {"response_format": response_format}
         if self.config.stt_model:
             form["model"] = self.config.stt_model
         lang_code = normalize_language_code(language)
         if lang_code:
             form["language"] = lang_code
-        if keyterms:
+        if send_keyterms:
             form["keyterms"] = json.dumps(list(keyterms))
-        if prompt:
-            form["prompt"] = prompt
+        if effective_prompt:
+            form["prompt"] = effective_prompt
 
         headers: Dict[str, str] = {}
         if self.config.stt_external_api_key:
             headers["Authorization"] = f"Bearer {self.config.stt_external_api_key}"
 
-        resp = self._client.post(
-            self._external_url,
-            files={"file": (filename or "audio.wav", audio_bytes, "audio/wav")},
-            data=form,
-            headers=headers,
-        )
+        def _post(form_data: Dict[str, str]) -> httpx.Response:
+            return self._client.post(
+                self._external_url,
+                files={"file": (filename or "audio.wav", audio_bytes, "audio/wav")},
+                data=form_data,
+                headers=headers,
+            )
+
+        resp = _post(form)
+        if resp.status_code in {400, 422}:
+            retried = False
+            retry_form = dict(form)
+            if "keyterms" in retry_form:
+                retry_form.pop("keyterms", None)
+                if keyterms and "prompt" not in retry_form:
+                    retry_form["prompt"] = ", ".join(keyterms)
+                retried = True
+            if retry_form.get("response_format") == "verbose_json" and "response_format" in resp.text.lower():
+                retry_form["response_format"] = "json"
+                retried = True
+            if retried:
+                resp = _post(retry_form)
+
         resp.raise_for_status()
         payload = resp.json()
         duration = get_audio_duration_seconds(audio_bytes)

@@ -70,7 +70,7 @@ For service-by-service contracts, data flows, storage layout, and patch details,
 ## Prerequisites
 
 - Docker Engine 24+ and Docker Compose v2 (`docker compose`)
-- At least 16 GB RAM recommended when running bundled local STT (`whisper-large-v3-turbo`), embeddings, and LLM inference; 8 GB+ for Docker alone when using remote APIs or Apple Silicon host-bridge servers
+- **4 GB RAM (no GPU required)** when offloading LLM/STT to hosted APIs (see [docs/BYO_APIS.md](docs/BYO_APIS.md)); **16 GB+ RAM** recommended when running bundled local STT, embeddings, and LLM inference on the same host
 - Python 3 (stdlib only) to run `scripts/verify-stack.py`
 - On Colima/Lima with bridged host builds, Compose already sets `network: host` on build steps; pass `--network=host` if invoking manual `docker build` commands
 
@@ -84,9 +84,9 @@ cd reMIND
 ./scripts/init-env.sh
 ```
 
-`scripts/init-env.sh` writes `.env` (`0600`) with random secrets (`OMI_ENCRYPTION_SECRET`, `OMI_AUTH_JWT_SECRET`, `POSTGRES_PASSWORD`, `TYPESENSE_API_KEY`) and configures a provider preset (`--provider ollama` by default, or `vllm`, `openrouter`, `mlx`). `omi-backend` fails closed on startup if placeholder (`change-me-*`) or short secrets remain.
+`scripts/init-env.sh` writes `.env` (`0600`) with random secrets (`OMI_ENCRYPTION_SECRET`, `OMI_AUTH_JWT_SECRET`, `POSTGRES_PASSWORD`, `TYPESENSE_API_KEY`) and configures a provider preset (`--provider ollama` by default, or `vllm`, `openrouter`, `openai`, `cloud`, `mlx`). You can also mix and match local vs. hosted APIs independently per layer with `--llm`, `--embed`, `--stt`, `--tts`, and `--low-ram`. `omi-backend` fails closed on startup if placeholder (`change-me-*`) or short secrets remain.
 
-If you chose `--provider openrouter`, set `LLM_API_KEY` in `.env` before starting. See [BYO Provider `.env` Examples](#byo-provider-env-examples) to customize chat or embedding endpoints.
+For hosted-API and low-RAM VPS setups (no GPU required), see [docs/BYO_APIS.md](docs/BYO_APIS.md). For manual overrides, see [BYO Provider `.env` Examples](#byo-provider-env-examples).
 
 2. **Validate Compose configuration and start the stack:**
 
@@ -165,7 +165,7 @@ See [mobile/README.md](mobile/README.md) for custom release keystores, GitHub Se
 
 ## BYO Provider `.env` Examples
 
-`llm-shim` exposes a single OpenAI-compatible surface to Omi while allowing separate chat (`LLM_*`) and embedding (`EMBED_*`) upstreams. Do not change `EMBED_DIMS` on an existing Qdrant volume without recreating `qdrant_data` or switching `PINECONE_INDEX_NAME`.
+Every AI layer (chat LLM, embeddings, STT, TTS) can be run locally or pointed at a hosted OpenAI-compatible API independently. See [docs/BYO_APIS.md](docs/BYO_APIS.md) for full hosted-API and mix-and-match recipes (OpenAI, OpenRouter, Groq, low-RAM VPS). Do not change `EMBED_DIMS` on an existing Qdrant volume without recreating `qdrant_data` or switching `PINECONE_INDEX_NAME`.
 
 ### Ollama (Local or LAN)
 
