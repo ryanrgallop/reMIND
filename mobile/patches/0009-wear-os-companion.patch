@@ -1,0 +1,1125 @@
+diff --git a/app/android/app/build.gradle b/app/android/app/build.gradle
+index 41b6f570..8b506628 100644
+--- a/app/android/app/build.gradle
++++ b/app/android/app/build.gradle
+@@ -180,6 +180,7 @@ flutter {
+ 
+ dependencies {
+     implementation 'androidx.work:work-runtime-ktx:2.10.0'
++    implementation 'com.google.android.gms:play-services-wearable:18.2.0'
+     testImplementation 'org.robolectric:robolectric:4.16.1'
+     testImplementation 'junit:junit:4.13.2'
+     testImplementation 'org.json:json:20231013'
+diff --git a/app/android/app/src/main/AndroidManifest.xml b/app/android/app/src/main/AndroidManifest.xml
+index be77cba6..d41acca1 100644
+--- a/app/android/app/src/main/AndroidManifest.xml
++++ b/app/android/app/src/main/AndroidManifest.xml
+@@ -236,6 +236,16 @@
+             android:stopWithTask="false"
+             android:exported="false" />
+ 
++        <service
++            android:name="com.friend.ios.wear.WearAudioSyncService"
++            android:exported="true">
++            <intent-filter>
++                <action android:name="com.google.android.gms.wearable.MESSAGE_RECEIVED" />
++                <action android:name="com.google.android.gms.wearable.CHANNEL_OPENED" />
++                <data android:scheme="wear" android:host="*" android:pathPrefix="/remind" />
++            </intent-filter>
++        </service>
++
+         <meta-data
+             android:name="com.friend.ios.omi_api_base_url"
+             android:value="${omiApiBaseUrl}" />
+diff --git a/app/android/app/src/main/kotlin/com/example/my_project/MainActivity.kt b/app/android/app/src/main/kotlin/com/example/my_project/MainActivity.kt
+index 79475dcb..6c3b4303 100644
+--- a/app/android/app/src/main/kotlin/com/example/my_project/MainActivity.kt
++++ b/app/android/app/src/main/kotlin/com/example/my_project/MainActivity.kt
+@@ -58,6 +58,9 @@ class MainActivity: FlutterActivity() {
+         // Read-only device calendars (CalendarContract) for meeting context
+         deviceCalendarPlugin = DeviceCalendarPlugin.register(flutterEngine, this)
+ 
++        // Wear OS companion bridge (reMIND Wear)
++        com.friend.ios.wear.WearCompanionPlugin.register(flutterEngine, this)
++
+         // Register Native BLE Pigeon APIs
+         OmiBleManager.initialize(application)
+         getSharedPreferences("FlutterSharedPreferences", MODE_PRIVATE)
+diff --git a/app/android/app/src/main/kotlin/com/friend/ios/wear/WearAudioSyncService.kt b/app/android/app/src/main/kotlin/com/friend/ios/wear/WearAudioSyncService.kt
+new file mode 100644
+index 00000000..d3cedf63
+--- /dev/null
++++ b/app/android/app/src/main/kotlin/com/friend/ios/wear/WearAudioSyncService.kt
+@@ -0,0 +1,81 @@
++package com.friend.ios.wear
++
++import android.util.Log
++import com.google.android.gms.wearable.ChannelClient
++import com.google.android.gms.wearable.MessageEvent
++import com.google.android.gms.wearable.Wearable
++import com.google.android.gms.wearable.WearableListenerService
++import java.io.File
++import java.io.FileOutputStream
++import java.util.concurrent.Executors
++
++class WearAudioSyncService : WearableListenerService() {
++    private val ioExecutor = Executors.newSingleThreadExecutor()
++
++    override fun onDestroy() {
++        ioExecutor.shutdownNow()
++        super.onDestroy()
++    }
++
++    override fun onMessageReceived(event: MessageEvent) {
++        if (event.path == WearBridgeStore.PATH_STATE) {
++            val json = String(event.data, Charsets.UTF_8)
++            WearBridgeStore.saveWatchState(applicationContext, event.sourceNodeId, json)
++        }
++    }
++
++    override fun onChannelOpened(channel: ChannelClient.Channel) {
++        val path = channel.path
++        if (!path.startsWith(WearBridgeStore.PATH_AUDIO_CHUNK_PREFIX)) {
++            return
++        }
++        val filename = path.removePrefix(WearBridgeStore.PATH_AUDIO_CHUNK_PREFIX)
++        if (!WearBridgeStore.isValidChunkName(filename)) {
++            Log.w(TAG, "Ignoring invalid watch chunk filename: $filename")
++            Wearable.getChannelClient(applicationContext).close(channel)
++            return
++        }
++
++        val nodeId = channel.nodeId
++        val channelClient = Wearable.getChannelClient(applicationContext)
++        channelClient.getInputStream(channel)
++            .addOnSuccessListener(ioExecutor) { inputStream ->
++                val dir = WearBridgeStore.inboxDir(applicationContext)
++                val partFile = File(dir, "$filename.part")
++                val targetFile = File(dir, filename)
++                try {
++                    inputStream.use { input ->
++                        FileOutputStream(partFile).use { output ->
++                            val buf = ByteArray(16 * 1024)
++                            while (true) {
++                                val read = input.read(buf)
++                                if (read <= 0) break
++                                output.write(buf, 0, read)
++                            }
++                            output.flush()
++                        }
++                    }
++                    if (targetFile.exists()) targetFile.delete()
++                    if (partFile.length() > 0L && partFile.renameTo(targetFile)) {
++                        Log.i(TAG, "Received watch chunk ${targetFile.name} (${targetFile.length()} bytes)")
++                        WearBridgeStore.uploadFileAndAck(applicationContext, nodeId, targetFile)
++                    } else {
++                        partFile.delete()
++                    }
++                } catch (t: Throwable) {
++                    Log.e(TAG, "Failed receiving watch chunk $filename: ${t.message}", t)
++                    partFile.delete()
++                } finally {
++                    channelClient.close(channel)
++                }
++            }
++            .addOnFailureListener { e ->
++                Log.e(TAG, "getInputStream failed for $filename: ${e.message}")
++                channelClient.close(channel)
++            }
++    }
++
++    companion object {
++        private const val TAG = "RemindWearListener"
++    }
++}
+diff --git a/app/android/app/src/main/kotlin/com/friend/ios/wear/WearBridgeStore.kt b/app/android/app/src/main/kotlin/com/friend/ios/wear/WearBridgeStore.kt
+new file mode 100644
+index 00000000..5471d35e
+--- /dev/null
++++ b/app/android/app/src/main/kotlin/com/friend/ios/wear/WearBridgeStore.kt
+@@ -0,0 +1,245 @@
++package com.friend.ios.wear
++
++import android.content.Context
++import android.util.Log
++import com.google.android.gms.wearable.Wearable
++import okhttp3.MediaType.Companion.toMediaType
++import okhttp3.MultipartBody
++import okhttp3.OkHttpClient
++import okhttp3.Request
++import okhttp3.RequestBody.Companion.asRequestBody
++import okhttp3.RequestBody.Companion.toRequestBody
++import org.json.JSONObject
++import java.io.File
++import java.util.concurrent.TimeUnit
++import java.util.concurrent.atomic.AtomicReference
++
++object WearBridgeStore {
++    private const val TAG = "RemindWearBridge"
++    private const val PREFS = "remind_wear_bridge_prefs"
++    private const val KEY_STATE_JSON = "last_watch_state_json"
++    private const val KEY_NODE_ID = "last_watch_node_id"
++    private const val KEY_NODE_NAME = "last_watch_node_name"
++    private const val KEY_BASE_URL = "auth_base_url"
++    private const val KEY_ACCESS_TOKEN = "auth_access_token"
++    private const val KEY_REFRESH_TOKEN = "auth_refresh_token"
++
++    const val PATH_STATE = "/remind/state"
++    const val PATH_AUDIO_CHUNK_PREFIX = "/remind/audio-chunk/"
++    const val PATH_AUDIO_ACK_PREFIX = "/remind/audio-ack/"
++    const val PATH_AUDIO_REJECT_PREFIX = "/remind/audio-reject/"
++    const val PATH_CMD_START = "/remind/cmd/start"
++    const val PATH_CMD_STOP = "/remind/cmd/stop"
++    const val PATH_CMD_SYNC = "/remind/cmd/sync"
++    const val PATH_CMD_CONFIG = "/remind/cmd/config"
++    const val PATH_CMD_PING = "/remind/cmd/ping"
++
++    private val BIN_PATTERN = Regex("""^audio_wear_[a-z0-9_]+_\d+\.bin$""")
++    private val OCTET_STREAM = "application/octet-stream".toMediaType()
++    private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
++
++    private val httpClient: OkHttpClient by lazy {
++        OkHttpClient.Builder()
++            .connectTimeout(15, TimeUnit.SECONDS)
++            .readTimeout(60, TimeUnit.SECONDS)
++            .writeTimeout(60, TimeUnit.SECONDS)
++            .build()
++    }
++
++    private val eventListener = AtomicReference<((Map<String, Any?>) -> Unit)?>(null)
++
++    fun setEventListener(listener: ((Map<String, Any?>) -> Unit)?) {
++        eventListener.set(listener)
++    }
++
++    fun emitEvent(event: Map<String, Any?>) {
++        eventListener.get()?.invoke(event)
++    }
++
++    fun inboxDir(context: Context): File = File(context.filesDir, "wear_inbox").apply { mkdirs() }
++
++    fun isValidChunkName(name: String): Boolean = BIN_PATTERN.matches(name)
++
++    fun saveWatchState(context: Context, nodeId: String, stateJson: String) {
++        val deviceName = try {
++            JSONObject(stateJson).optString("deviceName", "")
++        } catch (_: Throwable) {
++            ""
++        }
++        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
++            .edit()
++            .putString(KEY_NODE_ID, nodeId)
++            .putString(KEY_STATE_JSON, stateJson)
++            .apply {
++                if (deviceName.isNotEmpty()) putString(KEY_NODE_NAME, deviceName)
++            }
++            .apply()
++        emitEvent(
++            mapOf(
++                "type" to "state",
++                "nodeId" to nodeId,
++                "stateJson" to stateJson,
++                "pendingInboxCount" to pendingInboxFiles(context).size,
++            ),
++        )
++    }
++
++    fun lastStateJson(context: Context): String? =
++        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_STATE_JSON, null)
++
++    fun lastNodeId(context: Context): String? =
++        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_NODE_ID, null)
++
++    fun lastNodeName(context: Context): String? =
++        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_NODE_NAME, null)
++
++    fun saveAuthContext(context: Context, baseUrl: String, accessToken: String, refreshToken: String) {
++        val normalized = baseUrl.trim().let { if (it.isEmpty() || it.endsWith("/")) it else "$it/" }
++        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
++            .edit()
++            .putString(KEY_BASE_URL, normalized)
++            .putString(KEY_ACCESS_TOKEN, accessToken.trim())
++            .putString(KEY_REFRESH_TOKEN, refreshToken.trim())
++            .apply()
++    }
++
++    fun clearAuthContext(context: Context) {
++        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
++            .edit()
++            .remove(KEY_ACCESS_TOKEN)
++            .remove(KEY_REFRESH_TOKEN)
++            .apply()
++    }
++
++    fun pendingInboxFiles(context: Context): List<File> =
++        inboxDir(context).listFiles().orEmpty()
++            .filter { it.isFile && isValidChunkName(it.name) && it.length() > 0L }
++            .sortedBy { it.name }
++
++    enum class UploadOutcome { ACCEPTED, REJECTED, RETRY_LATER }
++
++    fun uploadFileAndAck(context: Context, nodeId: String?, file: File): UploadOutcome {
++        val outcome = uploadToServer(context, file)
++        when (outcome) {
++            UploadOutcome.ACCEPTED -> {
++                file.delete()
++                if (!nodeId.isNullOrEmpty()) {
++                    sendAck(context, nodeId, file.name, accepted = true)
++                }
++                emitEvent(
++                    mapOf(
++                        "type" to "chunkUploaded",
++                        "filename" to file.name,
++                        "pendingInboxCount" to pendingInboxFiles(context).size,
++                    ),
++                )
++            }
++            UploadOutcome.REJECTED -> {
++                file.delete()
++                if (!nodeId.isNullOrEmpty()) {
++                    sendAck(context, nodeId, file.name, accepted = false)
++                }
++            }
++            UploadOutcome.RETRY_LATER -> {
++                Log.w(TAG, "Deferred upload for ${file.name}; keeping in phone inbox")
++            }
++        }
++        return outcome
++    }
++
++    fun drainInbox(context: Context, nodeId: String? = null): Int {
++        var uploaded = 0
++        for (file in pendingInboxFiles(context)) {
++            val outcome = uploadFileAndAck(context, nodeId ?: lastNodeId(context), file)
++            if (outcome == UploadOutcome.ACCEPTED) {
++                uploaded++
++            } else if (outcome == UploadOutcome.RETRY_LATER) {
++                break
++            }
++        }
++        return uploaded
++    }
++
++    private fun uploadToServer(context: Context, file: File): UploadOutcome {
++        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
++        val baseUrl = prefs.getString(KEY_BASE_URL, "").orEmpty().trim()
++        var token = prefs.getString(KEY_ACCESS_TOKEN, "").orEmpty().trim()
++        val refresh = prefs.getString(KEY_REFRESH_TOKEN, "").orEmpty().trim()
++        if (baseUrl.isEmpty() || (token.isEmpty() && refresh.isEmpty())) {
++            Log.w(TAG, "No auth context synced yet; deferring ${file.name}")
++            return UploadOutcome.RETRY_LATER
++        }
++
++        if (token.isEmpty() && refresh.isNotEmpty()) {
++            token = refreshAccessToken(context, baseUrl, refresh) ?: return UploadOutcome.RETRY_LATER
++        }
++
++        var code = postChunk(baseUrl, token, file)
++        if (code == 401 && refresh.isNotEmpty()) {
++            val refreshed = refreshAccessToken(context, baseUrl, refresh)
++            if (refreshed != null) {
++                code = postChunk(baseUrl, refreshed, file)
++            }
++        }
++
++        return when (code) {
++            in 200..299 -> UploadOutcome.ACCEPTED
++            400, 413, 415, 422 -> UploadOutcome.REJECTED
++            else -> UploadOutcome.RETRY_LATER
++        }
++    }
++
++    private fun postChunk(baseUrl: String, token: String, file: File): Int {
++        val body = MultipartBody.Builder()
++            .setType(MultipartBody.FORM)
++            .addFormDataPart("files", file.name, file.asRequestBody(OCTET_STREAM))
++            .build()
++        val req = Request.Builder()
++            .url("${baseUrl}v2/sync-local-files")
++            .header("Authorization", "Bearer $token")
++            .header("X-App-Platform", "android")
++            .header("X-Omi-Device-Model", "WearOS")
++            .post(body)
++            .build()
++        return try {
++            httpClient.newCall(req).execute().use { resp ->
++                Log.i(TAG, "POST v2/sync-local-files ${file.name} -> HTTP ${resp.code}")
++                resp.code
++            }
++        } catch (t: Throwable) {
++            Log.w(TAG, "Upload exception for ${file.name}: ${t.message}")
++            -1
++        }
++    }
++
++    private fun refreshAccessToken(context: Context, baseUrl: String, refreshToken: String): String? {
++        val payload = JSONObject().put("refresh_token", refreshToken).toString()
++        val req = Request.Builder()
++            .url("${baseUrl}v1/auth/refresh")
++            .post(payload.toRequestBody(JSON_MEDIA))
++            .build()
++        return try {
++            httpClient.newCall(req).execute().use { resp ->
++                if (!resp.isSuccessful) return null
++                val json = JSONObject(resp.body?.string().orEmpty())
++                val newAccess = json.optString("access_token", "")
++                val newRefresh = json.optString("refresh_token", refreshToken)
++                if (newAccess.isEmpty()) return null
++                saveAuthContext(context, baseUrl, newAccess, newRefresh)
++                newAccess
++            }
++        } catch (t: Throwable) {
++            Log.w(TAG, "Token refresh failed: ${t.message}")
++            null
++        }
++    }
++
++    private fun sendAck(context: Context, nodeId: String, filename: String, accepted: Boolean) {
++        val path = (if (accepted) PATH_AUDIO_ACK_PREFIX else PATH_AUDIO_REJECT_PREFIX) + filename
++        Wearable.getMessageClient(context)
++            .sendMessage(nodeId, path, ByteArray(0))
++            .addOnFailureListener { e ->
++                Log.w(TAG, "Failed sending $path to $nodeId: ${e.message}")
++            }
++    }
++}
+diff --git a/app/android/app/src/main/kotlin/com/friend/ios/wear/WearCompanionPlugin.kt b/app/android/app/src/main/kotlin/com/friend/ios/wear/WearCompanionPlugin.kt
+new file mode 100644
+index 00000000..4fd8b84e
+--- /dev/null
++++ b/app/android/app/src/main/kotlin/com/friend/ios/wear/WearCompanionPlugin.kt
+@@ -0,0 +1,138 @@
++package com.friend.ios.wear
++
++import android.content.Context
++import android.os.Handler
++import android.os.Looper
++import android.util.Log
++import com.google.android.gms.wearable.Wearable
++import io.flutter.embedding.engine.FlutterEngine
++import io.flutter.plugin.common.EventChannel
++import io.flutter.plugin.common.MethodCall
++import io.flutter.plugin.common.MethodChannel
++import org.json.JSONObject
++import java.util.concurrent.Executors
++
++class WearCompanionPlugin private constructor(
++    private val context: Context,
++) : MethodChannel.MethodCallHandler, EventChannel.StreamHandler {
++
++    private val mainHandler = Handler(Looper.getMainLooper())
++    private val ioExecutor = Executors.newSingleThreadExecutor()
++    @Volatile
++    private var eventSink: EventChannel.EventSink? = null
++
++    override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
++        eventSink = events
++        WearBridgeStore.setEventListener { payload ->
++            mainHandler.post { eventSink?.success(payload) }
++        }
++    }
++
++    override fun onCancel(arguments: Any?) {
++        eventSink = null
++        WearBridgeStore.setEventListener(null)
++    }
++
++    override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
++        when (call.method) {
++            "getStatus" -> getStatus(result)
++            "startWatchRecording" -> sendCommandToWatch(WearBridgeStore.PATH_CMD_START, ByteArray(0), result)
++            "stopWatchRecording" -> sendCommandToWatch(WearBridgeStore.PATH_CMD_STOP, ByteArray(0), result)
++            "syncWatchNow" -> {
++                sendCommandToWatch(WearBridgeStore.PATH_CMD_SYNC, ByteArray(0), result)
++                ioExecutor.execute { WearBridgeStore.drainInbox(context) }
++            }
++            "setWatchConfig" -> {
++                val json = JSONObject()
++                call.argument<Boolean>("uploadOnlyOnCharger")?.let { json.put("uploadOnlyOnCharger", it) }
++                call.argument<Boolean>("vadEnabled")?.let { json.put("vadEnabled", it) }
++                sendCommandToWatch(
++                    WearBridgeStore.PATH_CMD_CONFIG,
++                    json.toString().toByteArray(Charsets.UTF_8),
++                    result,
++                )
++            }
++            "syncAuthContext" -> {
++                val baseUrl = call.argument<String>("baseUrl").orEmpty()
++                val accessToken = call.argument<String>("accessToken").orEmpty()
++                val refreshToken = call.argument<String>("refreshToken").orEmpty()
++                WearBridgeStore.saveAuthContext(context, baseUrl, accessToken, refreshToken)
++                ioExecutor.execute { WearBridgeStore.drainInbox(context) }
++                result.success(true)
++            }
++            "clearAuthContext" -> {
++                WearBridgeStore.clearAuthContext(context)
++                result.success(true)
++            }
++            else -> result.notImplemented()
++        }
++    }
++
++    private fun getStatus(result: MethodChannel.Result) {
++        Wearable.getNodeClient(context).connectedNodes
++            .addOnSuccessListener { nodes ->
++                val watch = nodes.firstOrNull { it.isNearby } ?: nodes.firstOrNull()
++                if (watch != null) {
++                    Wearable.getMessageClient(context)
++                        .sendMessage(watch.id, WearBridgeStore.PATH_CMD_PING, ByteArray(0))
++                }
++                result.success(
++                    mapOf(
++                        "connected" to (watch != null),
++                        "nodeId" to (watch?.id ?: WearBridgeStore.lastNodeId(context).orEmpty()),
++                        "nodeName" to (watch?.displayName ?: WearBridgeStore.lastNodeName(context).orEmpty()),
++                        "stateJson" to WearBridgeStore.lastStateJson(context),
++                        "pendingInboxCount" to WearBridgeStore.pendingInboxFiles(context).size,
++                    ),
++                )
++            }
++            .addOnFailureListener { e ->
++                Log.w(TAG, "Wear node lookup unavailable: ${e.message}")
++                result.success(
++                    mapOf(
++                        "connected" to false,
++                        "nodeId" to "",
++                        "nodeName" to "",
++                        "stateJson" to WearBridgeStore.lastStateJson(context),
++                        "pendingInboxCount" to WearBridgeStore.pendingInboxFiles(context).size,
++                    ),
++                )
++            }
++    }
++
++    private fun sendCommandToWatch(path: String, payload: ByteArray, result: MethodChannel.Result) {
++        Wearable.getNodeClient(context).connectedNodes
++            .addOnSuccessListener { nodes ->
++                val watch = nodes.firstOrNull { it.isNearby } ?: nodes.firstOrNull()
++                if (watch == null) {
++                    result.success(false)
++                    return@addOnSuccessListener
++                }
++                Wearable.getMessageClient(context)
++                    .sendMessage(watch.id, path, payload)
++                    .addOnSuccessListener { result.success(true) }
++                    .addOnFailureListener { e ->
++                        Log.w(TAG, "Failed sending $path to watch: ${e.message}")
++                        result.success(false)
++                    }
++            }
++            .addOnFailureListener { e ->
++                Log.w(TAG, "Node lookup failed for $path: ${e.message}")
++                result.success(false)
++            }
++    }
++
++    companion object {
++        private const val TAG = "RemindWearPlugin"
++        private const val METHOD_CHANNEL = "com.omi/wear_companion"
++        private const val EVENT_CHANNEL = "com.omi/wear_companion/events"
++
++        fun register(flutterEngine: FlutterEngine, context: Context): WearCompanionPlugin {
++            val plugin = WearCompanionPlugin(context.applicationContext)
++            val messenger = flutterEngine.dartExecutor.binaryMessenger
++            MethodChannel(messenger, METHOD_CHANNEL).setMethodCallHandler(plugin)
++            EventChannel(messenger, EVENT_CHANNEL).setStreamHandler(plugin)
++            return plugin
++        }
++    }
++}
+diff --git a/app/lib/main.dart b/app/lib/main.dart
+index 204b2063..980b9a2c 100644
+--- a/app/lib/main.dart
++++ b/app/lib/main.dart
+@@ -102,6 +102,7 @@ import 'package:omi/providers/task_integration_provider.dart';
+ import 'package:omi/providers/usage_provider.dart';
+ import 'package:omi/providers/user_provider.dart';
+ import 'package:omi/providers/voice_recorder_provider.dart';
++import 'package:omi/providers/wear_device_provider.dart';
+ import 'package:omi/providers/phone_call_provider.dart';
+ import 'package:omi/services/auth_service.dart';
+ import 'package:omi/ui/omi_theme.dart';
+@@ -787,6 +788,11 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
+         ChangeNotifierProvider(create: (context) => AppearanceProvider()),
+         ChangeNotifierProvider(create: (context) => AnnouncementProvider()),
+         ChangeNotifierProvider(lazy: true, create: (context) => PhoneCallProvider()),
++        ChangeNotifierProxyProvider2<CaptureProvider, ConversationProvider, WearDeviceProvider>(
++          create: (context) => WearDeviceProvider(),
++          update: (context, capture, conversations, previous) =>
++              (previous ?? WearDeviceProvider())..bindProviders(capture, conversations),
++        ),
+       ],
+       builder: (context, child) {
+         final mode = context.watch<AppearanceProvider>().mode;
+diff --git a/app/lib/providers/wear_device_provider.dart b/app/lib/providers/wear_device_provider.dart
+new file mode 100644
+index 00000000..30d5804f
+--- /dev/null
++++ b/app/lib/providers/wear_device_provider.dart
+@@ -0,0 +1,309 @@
++import 'dart:async';
++import 'dart:convert';
++import 'dart:io';
++
++import 'package:flutter/foundation.dart';
++import 'package:flutter/services.dart';
++
++import 'package:omi/backend/preferences.dart';
++import 'package:omi/env/env.dart';
++import 'package:omi/providers/capture_provider.dart';
++import 'package:omi/providers/conversation_provider.dart';
++import 'package:omi/utils/logger.dart';
++
++enum ActiveRecordingDevice { omi, wear, phone }
++
++class WearDeviceProvider extends ChangeNotifier {
++  static const _methodChannel = MethodChannel('com.omi/wear_companion');
++  static const _eventChannel = EventChannel('com.omi/wear_companion/events');
++
++  StreamSubscription<dynamic>? _eventSub;
++  CaptureProvider? _captureProvider;
++  ConversationProvider? _conversationProvider;
++
++  bool _initialized = false;
++  bool _isConnected = false;
++  String _nodeId = '';
++  String _watchName = '';
++  int _batteryPercent = -1;
++  bool _isCharging = false;
++  bool _isRecording = false;
++  int _startedAtMs = 0;
++  bool _voiceDetected = false;
++  bool _pieceActive = false;
++  bool _uploadOnlyOnCharger = false;
++  bool _vadEnabled = true;
++  int _queuedChunks = 0;
++  int _queuedBytes = 0;
++  int _pendingInboxCount = 0;
++  bool _isSyncing = false;
++  int _lastSyncAtMs = 0;
++  ActiveRecordingDevice _activeDevice = ActiveRecordingDevice.omi;
++  bool _pausedOmiForWear = false;
++
++  bool get isSupported => !kIsWeb && Platform.isAndroid;
++  bool get isConnected => _isConnected;
++  String get nodeId => _nodeId;
++  String get watchName => _watchName.isEmpty ? 'Wear OS Watch' : _watchName;
++  int get batteryPercent => _batteryPercent;
++  bool get isCharging => _isCharging;
++  bool get isRecording => _isRecording;
++  int get startedAtMs => _startedAtMs;
++  bool get voiceDetected => _voiceDetected;
++  bool get pieceActive => _pieceActive;
++  bool get uploadOnlyOnCharger => _uploadOnlyOnCharger;
++  bool get vadEnabled => _vadEnabled;
++  int get queuedChunks => _queuedChunks + _pendingInboxCount;
++  int get queuedBytes => _queuedBytes;
++  bool get isSyncing => _isSyncing;
++  int get lastSyncAtMs => _lastSyncAtMs;
++  ActiveRecordingDevice get activeDevice => _activeDevice;
++
++  void bindProviders(CaptureProvider capture, ConversationProvider conversations) {
++    _captureProvider = capture;
++    _conversationProvider = conversations;
++    if (!_initialized && isSupported) {
++      _initialized = true;
++      _listenEvents();
++      unawaited(syncAuthContext());
++      unawaited(refreshStatus());
++    }
++  }
++
++  void _listenEvents() {
++    _eventSub?.cancel();
++    _eventSub = _eventChannel.receiveBroadcastStream().listen(
++      (dynamic raw) {
++        if (raw is! Map) return;
++        final type = raw['type'] as String?;
++        if (type == 'state') {
++          final nodeId = raw['nodeId'] as String? ?? '';
++          final stateJson = raw['stateJson'] as String?;
++          final inboxCount = (raw['pendingInboxCount'] as num?)?.toInt() ?? _pendingInboxCount;
++          if (nodeId.isNotEmpty) {
++            _isConnected = true;
++            _nodeId = nodeId;
++          }
++          _pendingInboxCount = inboxCount;
++          if (stateJson != null && stateJson.isNotEmpty) {
++            applyWatchStateJson(stateJson);
++          } else {
++            notifyListeners();
++          }
++        } else if (type == 'chunkUploaded') {
++          _pendingInboxCount = (raw['pendingInboxCount'] as num?)?.toInt() ?? 0;
++          _lastSyncAtMs = DateTime.now().millisecondsSinceEpoch;
++          notifyListeners();
++          unawaited(_conversationProvider?.fetchConversations());
++        }
++      },
++      onError: (Object err) {
++        Logger.debug('[WearDeviceProvider] event stream error: $err');
++      },
++    );
++  }
++
++  Future<void> syncAuthContext() async {
++    if (!isSupported) return;
++    try {
++      final prefs = SharedPreferencesUtil();
++      final baseUrl = Env.apiBaseUrl ?? '';
++      final accessToken = prefs.authToken;
++      final refreshToken = await SharedPreferencesUtil.getSelfhostRefreshToken();
++      if (baseUrl.isEmpty || (accessToken.isEmpty && refreshToken.isEmpty)) {
++        await _methodChannel.invokeMethod<bool>('clearAuthContext');
++        return;
++      }
++      await _methodChannel.invokeMethod<bool>('syncAuthContext', {
++        'baseUrl': baseUrl,
++        'accessToken': accessToken,
++        'refreshToken': refreshToken,
++      });
++    } catch (e) {
++      Logger.debug('[WearDeviceProvider] syncAuthContext error: $e');
++    }
++  }
++
++  Future<void> refreshStatus() async {
++    if (!isSupported) return;
++    try {
++      final raw = await _methodChannel.invokeMapMethod<String, dynamic>('getStatus');
++      if (raw == null) return;
++      _isConnected = raw['connected'] == true;
++      _nodeId = raw['nodeId'] as String? ?? _nodeId;
++      final nodeName = raw['nodeName'] as String? ?? '';
++      if (nodeName.isNotEmpty && _watchName.isEmpty) {
++        _watchName = nodeName;
++      }
++      _pendingInboxCount = (raw['pendingInboxCount'] as num?)?.toInt() ?? _pendingInboxCount;
++      final stateJson = raw['stateJson'] as String?;
++      if (stateJson != null && stateJson.isNotEmpty) {
++        applyWatchStateJson(stateJson, notify: false);
++      }
++      notifyListeners();
++    } catch (e) {
++      Logger.debug('[WearDeviceProvider] refreshStatus error: $e');
++    }
++  }
++
++  @visibleForTesting
++  void applyWatchStateJson(String stateJson, {bool notify = true}) {
++    try {
++      final map = jsonDecode(stateJson) as Map<String, dynamic>;
++      final wasRecording = _isRecording;
++      _isRecording = map['isRecording'] == true;
++      _startedAtMs = (map['startedAtMs'] as num?)?.toInt() ?? 0;
++      _voiceDetected = map['voiceDetected'] == true;
++      _pieceActive = map['pieceActive'] == true;
++      _vadEnabled = map['vadEnabled'] as bool? ?? _vadEnabled;
++      _uploadOnlyOnCharger = map['uploadOnlyOnCharger'] as bool? ?? _uploadOnlyOnCharger;
++      _batteryPercent = (map['batteryPercent'] as num?)?.toInt() ?? _batteryPercent;
++      _isCharging = map['isCharging'] == true;
++      _queuedChunks = (map['queuedChunks'] as num?)?.toInt() ?? _queuedChunks;
++      _queuedBytes = (map['queuedBytes'] as num?)?.toInt() ?? _queuedBytes;
++      _isSyncing = map['isSyncing'] == true;
++      _lastSyncAtMs = (map['lastSyncAtMs'] as num?)?.toInt() ?? _lastSyncAtMs;
++      final deviceName = map['deviceName'] as String?;
++      if (deviceName != null && deviceName.isNotEmpty) {
++        _watchName = deviceName;
++      }
++
++      if (_isRecording && !wasRecording) {
++        _activateWatchAndPauseOmi();
++      }
++      if (notify) notifyListeners();
++    } catch (e) {
++      Logger.debug('[WearDeviceProvider] invalid watch state json: $e');
++    }
++  }
++
++  void _activateWatchAndPauseOmi() {
++    _activeDevice = ActiveRecordingDevice.wear;
++    final capture = _captureProvider;
++    if (capture != null && !capture.isPaused && capture.havingRecordingDevice) {
++      _pausedOmiForWear = true;
++      unawaited(capture.pauseCapture().catchError((Object e) {
++        Logger.debug('[WearDeviceProvider] pauseCapture for wear error: $e');
++      }));
++    }
++  }
++
++  Future<void> selectActiveDevice(ActiveRecordingDevice target) async {
++    if (_activeDevice == target) return;
++    final previous = _activeDevice;
++    _activeDevice = target;
++    notifyListeners();
++
++    if (target == ActiveRecordingDevice.wear) {
++      final capture = _captureProvider;
++      if (capture != null && !capture.isPaused && capture.havingRecordingDevice) {
++        _pausedOmiForWear = true;
++        try {
++          await capture.pauseCapture();
++        } catch (e) {
++          Logger.debug('[WearDeviceProvider] pauseCapture failed: $e');
++        }
++      }
++    } else if (target == ActiveRecordingDevice.omi) {
++      if (_isRecording) {
++        await stopWatchRecording();
++      }
++      final capture = _captureProvider;
++      if (previous == ActiveRecordingDevice.wear && _pausedOmiForWear && capture != null && capture.isPaused) {
++        _pausedOmiForWear = false;
++        try {
++          await capture.resumeCapture();
++        } catch (e) {
++          Logger.debug('[WearDeviceProvider] resumeCapture failed: $e');
++        }
++      }
++    } else if (target == ActiveRecordingDevice.phone) {
++      if (_isRecording) {
++        await stopWatchRecording();
++      }
++    }
++  }
++
++  Future<bool> toggleWatchRecording() async {
++    if (_isRecording) {
++      return stopWatchRecording();
++    }
++    return startWatchRecording();
++  }
++
++  Future<bool> startWatchRecording() async {
++    if (!isSupported) return false;
++    await syncAuthContext();
++    await selectActiveDevice(ActiveRecordingDevice.wear);
++    try {
++      final ok = await _methodChannel.invokeMethod<bool>('startWatchRecording') ?? false;
++      if (ok) {
++        _isRecording = true;
++        _startedAtMs = DateTime.now().millisecondsSinceEpoch;
++        notifyListeners();
++      }
++      return ok;
++    } catch (e) {
++      Logger.debug('[WearDeviceProvider] startWatchRecording error: $e');
++      return false;
++    }
++  }
++
++  Future<bool> stopWatchRecording() async {
++    if (!isSupported) return false;
++    try {
++      final ok = await _methodChannel.invokeMethod<bool>('stopWatchRecording') ?? false;
++      if (ok) {
++        _isRecording = false;
++        _startedAtMs = 0;
++        notifyListeners();
++      }
++      return ok;
++    } catch (e) {
++      Logger.debug('[WearDeviceProvider] stopWatchRecording error: $e');
++      return false;
++    }
++  }
++
++  Future<void> setUploadOnlyOnCharger(bool enabled) async {
++    _uploadOnlyOnCharger = enabled;
++    notifyListeners();
++    if (!isSupported) return;
++    try {
++      await _methodChannel.invokeMethod<bool>('setWatchConfig', {
++        'uploadOnlyOnCharger': enabled,
++      });
++    } catch (e) {
++      Logger.debug('[WearDeviceProvider] setUploadOnlyOnCharger error: $e');
++    }
++  }
++
++  Future<void> setVadEnabled(bool enabled) async {
++    _vadEnabled = enabled;
++    notifyListeners();
++    if (!isSupported) return;
++    try {
++      await _methodChannel.invokeMethod<bool>('setWatchConfig', {
++        'vadEnabled': enabled,
++      });
++    } catch (e) {
++      Logger.debug('[WearDeviceProvider] setVadEnabled error: $e');
++    }
++  }
++
++  Future<void> syncWatchNow() async {
++    if (!isSupported) return;
++    await syncAuthContext();
++    try {
++      await _methodChannel.invokeMethod<bool>('syncWatchNow');
++    } catch (e) {
++      Logger.debug('[WearDeviceProvider] syncWatchNow error: $e');
++    }
++  }
++
++  @override
++  void dispose() {
++    _eventSub?.cancel();
++    super.dispose();
++  }
++}
+diff --git a/app/lib/ui/selfhost/wear_device_sheet.dart b/app/lib/ui/selfhost/wear_device_sheet.dart
+new file mode 100644
+index 00000000..0a888096
+--- /dev/null
++++ b/app/lib/ui/selfhost/wear_device_sheet.dart
+@@ -0,0 +1,211 @@
++import 'dart:async';
++
++import 'package:flutter/material.dart';
++import 'package:provider/provider.dart';
++
++import 'package:omi/pages/capture/connect.dart';
++import 'package:omi/providers/device_provider.dart';
++import 'package:omi/providers/wear_device_provider.dart';
++import 'package:omi/ui/ui.dart';
++import 'package:omi/utils/other/temp.dart';
++
++Future<void> showRecordingDevicesSheet(
++  BuildContext context, {
++  required VoidCallback onOpenOmiDevice,
++}) async {
++  unawaited(context.read<WearDeviceProvider>().refreshStatus());
++  await showOmiSheet<void>(
++    context: context,
++    title: 'Recording Devices',
++    builder: (sheetContext) => _RecordingDevicesSheetBody(onOpenOmiDevice: onOpenOmiDevice),
++  );
++}
++
++class _RecordingDevicesSheetBody extends StatelessWidget {
++  const _RecordingDevicesSheetBody({required this.onOpenOmiDevice});
++
++  final VoidCallback onOpenOmiDevice;
++
++  @override
++  Widget build(BuildContext context) {
++    final deviceProvider = context.watch<DeviceProvider>();
++    final wear = context.watch<WearDeviceProvider>();
++
++    final omiConnected = deviceProvider.connectedDevice != null;
++    final omiName = deviceProvider.connectedDevice?.name ??
++        deviceProvider.pairedDevice?.name ??
++        'Omi Pendant';
++    final omiBattery = deviceProvider.batteryLevel;
++
++    final watchActive = wear.activeDevice == ActiveRecordingDevice.wear;
++    final omiActive = wear.activeDevice == ActiveRecordingDevice.omi;
++
++    return SingleChildScrollView(
++      child: Column(
++        mainAxisSize: MainAxisSize.min,
++        crossAxisAlignment: CrossAxisAlignment.stretch,
++        children: [
++          OmiSettingsGroup(
++            children: [
++              _DeviceRow(
++                icon: Icons.watch_rounded,
++                title: wear.watchName,
++                subtitle: wear.isConnected
++                    ? _watchSubtitle(wear)
++                    : 'Not connected · open reMIND on watch',
++                isActive: watchActive && wear.isConnected,
++                isRecording: wear.isRecording,
++                onTap: wear.isConnected
++                    ? () {
++                        OmiHaptics.selection();
++                        unawaited(wear.selectActiveDevice(ActiveRecordingDevice.wear));
++                      }
++                    : null,
++              ),
++              _DeviceRow(
++                icon: Icons.bluetooth_audio_rounded,
++                title: omiName,
++                subtitle: omiConnected
++                    ? (omiBattery > 0 ? 'Connected · $omiBattery%' : 'Connected')
++                    : (deviceProvider.pairedDevice != null ? 'Paired · Disconnected' : 'Not paired'),
++                isActive: omiActive && omiConnected,
++                isRecording: false,
++                onTap: () {
++                  OmiHaptics.selection();
++                  if (omiConnected) {
++                    unawaited(wear.selectActiveDevice(ActiveRecordingDevice.omi));
++                  } else {
++                    Navigator.pop(context);
++                    if (deviceProvider.pairedDevice != null) {
++                      onOpenOmiDevice();
++                    } else {
++                      routeToPage(context, const ConnectDevicePage());
++                    }
++                  }
++                },
++              ),
++            ],
++          ),
++          if (wear.isConnected) ...[
++            const SizedBox(height: OmiSpacing.md),
++            OmiButton(
++              label: wear.isRecording ? 'Stop Watch Recording' : 'Start Watch Recording',
++              icon: wear.isRecording ? Icons.stop_rounded : Icons.fiber_manual_record_rounded,
++              expand: true,
++              onPressed: () {
++                OmiHaptics.medium();
++                unawaited(wear.toggleWatchRecording());
++              },
++            ),
++            const SizedBox(height: OmiSpacing.md),
++            OmiSettingsGroup(
++              children: [
++                OmiSettingsRow.toggle(
++                  leading: const Icon(Icons.battery_charging_full_rounded),
++                  title: 'Upload only when charging',
++                  subtitle: 'Hold watch recordings on flash until placed on the charging puck',
++                  value: wear.uploadOnlyOnCharger,
++                  onChanged: (v) => unawaited(wear.setUploadOnlyOnCharger(v)),
++                ),
++                OmiSettingsRow.toggle(
++                  leading: const Icon(Icons.graphic_eq_rounded),
++                  title: 'Silero VAD battery saver',
++                  subtitle: 'Encode and sync only when speech is detected on the watch',
++                  value: wear.vadEnabled,
++                  onChanged: (v) => unawaited(wear.setVadEnabled(v)),
++                ),
++                OmiSettingsRow(
++                  leading: const Icon(Icons.sync_rounded),
++                  title: wear.queuedChunks > 0 ? 'Sync watch buffer (${wear.queuedChunks})' : 'Watch buffer synced',
++                  subtitle: wear.isSyncing ? 'Transferring over Bluetooth...' : 'Tap to drain queued chunks now',
++                  onTap: wear.isSyncing ? null : () => unawaited(wear.syncWatchNow()),
++                ),
++              ],
++            ),
++          ],
++          if (omiConnected || deviceProvider.pairedDevice != null) ...[
++            const SizedBox(height: OmiSpacing.sm),
++            OmiButton.tertiary(
++              label: 'Omi Pendant Settings',
++              onPressed: () {
++                Navigator.pop(context);
++                onOpenOmiDevice();
++              },
++            ),
++          ],
++          const SizedBox(height: OmiSpacing.sm),
++        ],
++      ),
++    );
++  }
++
++  static String _watchSubtitle(WearDeviceProvider wear) {
++    final parts = <String>[];
++    if (wear.isRecording) {
++      parts.add(wear.voiceDetected ? 'Recording · Voice' : (wear.vadEnabled ? 'Listening (VAD)' : 'Recording'));
++    } else {
++      parts.add('Connected');
++    }
++    if (wear.batteryPercent >= 0) {
++      parts.add(wear.isCharging ? '${wear.batteryPercent}% charging' : '${wear.batteryPercent}%');
++    }
++    if (wear.queuedChunks > 0) {
++      parts.add('${wear.queuedChunks} queued');
++    }
++    return parts.join(' · ');
++  }
++}
++
++class _DeviceRow extends StatelessWidget {
++  const _DeviceRow({
++    required this.icon,
++    required this.title,
++    required this.subtitle,
++    required this.isActive,
++    required this.isRecording,
++    required this.onTap,
++  });
++
++  final IconData icon;
++  final String title;
++  final String subtitle;
++  final bool isActive;
++  final bool isRecording;
++  final VoidCallback? onTap;
++
++  @override
++  Widget build(BuildContext context) {
++    return OmiSettingsRow(
++      leading: Icon(
++        icon,
++        color: isRecording
++            ? OmiColors.hermes
++            : (isActive ? OmiColors.cyber : OmiColors.textSecondary),
++      ),
++      title: title,
++      subtitle: subtitle,
++      trailing: isActive
++          ? Container(
++              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
++              decoration: BoxDecoration(
++                color: (isRecording ? OmiColors.hermes : OmiColors.cyber).withValues(alpha: 0.18),
++                borderRadius: OmiRadius.pillAll,
++                border: Border.all(
++                  color: isRecording ? OmiColors.hermes : OmiColors.cyber,
++                  width: 1,
++                ),
++              ),
++              child: Text(
++                isRecording ? 'REC' : 'ACTIVE',
++                style: OmiType.caption.copyWith(
++                  fontSize: 10,
++                  fontWeight: FontWeight.bold,
++                  color: isRecording ? OmiColors.hermes : OmiColors.cyber,
++                ),
++              ),
++            )
++          : null,
++      onTap: onTap,
++    );
++  }
++}
+diff --git a/app/test/unit/wear_device_provider_test.dart b/app/test/unit/wear_device_provider_test.dart
+new file mode 100644
+index 00000000..09038516
+--- /dev/null
++++ b/app/test/unit/wear_device_provider_test.dart
+@@ -0,0 +1,34 @@
++import 'dart:convert';
++
++import 'package:flutter_test/flutter_test.dart';
++import 'package:omi/providers/wear_device_provider.dart';
++
++void main() {
++  test('WearDeviceProvider parses watch state JSON and auto-selects watch when recording starts', () {
++    final provider = WearDeviceProvider();
++    expect(provider.activeDevice, ActiveRecordingDevice.omi);
++    expect(provider.isRecording, isFalse);
++
++    provider.applyWatchStateJson(jsonEncode({
++      'isRecording': true,
++      'startedAtMs': 1700000000000,
++      'voiceDetected': true,
++      'pieceActive': true,
++      'vadEnabled': true,
++      'uploadOnlyOnCharger': true,
++      'batteryPercent': 84,
++      'isCharging': false,
++      'queuedChunks': 2,
++      'queuedBytes': 320000,
++      'isSyncing': false,
++      'deviceName': 'Samsung SM-L705U',
++    }));
++
++    expect(provider.isRecording, isTrue);
++    expect(provider.activeDevice, ActiveRecordingDevice.wear);
++    expect(provider.watchName, 'Samsung SM-L705U');
++    expect(provider.batteryPercent, 84);
++    expect(provider.uploadOnlyOnCharger, isTrue);
++    expect(provider.queuedChunks, 2);
++  });
++}

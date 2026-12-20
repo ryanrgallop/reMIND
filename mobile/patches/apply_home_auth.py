@@ -114,7 +114,7 @@ home_text = home_text.replace(old_appbar, new_appbar, 1)
 assert "import 'package:omi/services/integrations/device_calendar_service.dart';" not in home_text
 home_text = home_text.replace(
     "import 'package:omi/services/integrations/apple_reminders_sync_service.dart';",
-    "import 'package:omi/services/integrations/apple_reminders_sync_service.dart';\nimport 'package:omi/services/integrations/device_calendar_service.dart';",
+    "import 'package:omi/providers/wear_device_provider.dart';\nimport 'package:omi/services/integrations/apple_reminders_sync_service.dart';\nimport 'package:omi/services/integrations/device_calendar_service.dart';",
     1,
 )
 old_init_sync = """      if (mounted) {
@@ -122,6 +122,8 @@ old_init_sync = """      if (mounted) {
       }"""
 new_init_sync = """      if (mounted) {
         context.read<DeviceProvider>().initiateConnection('HomePageWrapper', boundDeviceOnly: true);
+        unawaited(context.read<WearDeviceProvider>().syncAuthContext());
+        unawaited(context.read<WearDeviceProvider>().refreshStatus());
       }
       unawaited(DeviceCalendarService().syncIfDue());"""
 assert old_init_sync in home_text
@@ -143,6 +145,10 @@ new_resume_sync = """        if (taskProvider.selectedApp == TaskIntegrationApp.
           });
         }
       }
+      if (mounted) {
+        unawaited(context.read<WearDeviceProvider>().syncAuthContext());
+        unawaited(context.read<WearDeviceProvider>().refreshStatus());
+      }
       unawaited(DeviceCalendarService().syncIfDue());"""
 assert old_resume_sync in home_text
 home_text = home_text.replace(old_resume_sync, new_resume_sync, 1)
@@ -153,9 +159,149 @@ battery_text = battery_widget.read_text(encoding="utf-8")
 assert "import 'package:omi/ui/selfhost/remind_brand.dart';" not in battery_text
 battery_text = battery_text.replace(
     "import 'package:omi/backend/preferences.dart';",
-    "import 'package:omi/backend/preferences.dart';\nimport 'package:omi/env/env.dart';\nimport 'package:omi/ui/selfhost/remind_brand.dart';",
+    "import 'package:omi/backend/preferences.dart';\nimport 'package:omi/env/env.dart';\nimport 'package:omi/providers/wear_device_provider.dart';\nimport 'package:omi/ui/selfhost/remind_brand.dart';\nimport 'package:omi/ui/selfhost/wear_device_sheet.dart';",
     1,
 )
+
+old_pill_build = """          builder: (context, data, child) {
+            final (batteryLevel, connectedDevice, pairedDevice, isConnecting, isCharging) = data;
+            final l10n = context.l10n;
+            if (connectedDevice != null) {"""
+new_pill_build = """          builder: (context, data, child) {
+            final (batteryLevel, connectedDevice, pairedDevice, isConnecting, isCharging) = data;
+            final wear = context.watch<WearDeviceProvider>();
+            final l10n = context.l10n;
+            final showWatchActivePill = Env.selfhosted &&
+                wear.isConnected &&
+                (wear.isRecording ||
+                    wear.activeDevice == ActiveRecordingDevice.wear ||
+                    connectedDevice == null);
+            if (showWatchActivePill) {
+              final hasBat = wear.batteryPercent >= 0;
+              final watchLabel = wear.isRecording
+                  ? (hasBat ? 'REC · ${wear.batteryPercent}%' : 'Watch REC')
+                  : (hasBat ? 'Watch · ${wear.batteryPercent}%' : 'Watch');
+              return _DevicePill(
+                semanticsLabel: '${wear.watchName}, $watchLabel',
+                onTap: () {
+                  OmiHaptics.selection();
+                  showRecordingDevicesSheet(context, onOpenOmiDevice: () => routeToPage(context, const ConnectedDevice()));
+                },
+                children: [
+                  Icon(
+                    Icons.watch_rounded,
+                    size: 16,
+                    color: wear.isRecording ? OmiColors.hermes : OmiColors.cyber,
+                  ),
+                  const SizedBox(width: 6.0),
+                  if (wear.isRecording) ...[
+                    Container(
+                      width: 7,
+                      height: 7,
+                      decoration: BoxDecoration(color: OmiColors.hermes, shape: BoxShape.circle),
+                    ),
+                    const SizedBox(width: 4.0),
+                  ],
+                  Text(
+                    watchLabel,
+                    style: OmiType.caption.copyWith(
+                      fontSize: 12,
+                      fontWeight: FontWeight.bold,
+                      color: wear.isRecording ? OmiColors.hermes : OmiColors.textPrimary,
+                    ),
+                  ),
+                  if (connectedDevice != null) ...[
+                    const SizedBox(width: 6.0),
+                    Icon(Icons.bluetooth_audio_rounded, size: 13, color: OmiColors.textSecondary),
+                  ],
+                ],
+              );
+            }
+            if (connectedDevice != null) {"""
+assert old_pill_build in battery_text
+battery_text = battery_text.replace(old_pill_build, new_pill_build, 1)
+
+old_omi_tap = """              final batteryPill = _DevicePill(
+                semanticsLabel: semantics,
+                onTap: () {
+                  OmiHaptics.selection();
+                  routeToPage(context, const ConnectedDevice());
+                  PlatformManager.instance.analytics.batteryIndicatorClicked();
+                },"""
+new_omi_tap = """              final batteryPill = _DevicePill(
+                semanticsLabel: semantics,
+                onTap: () {
+                  OmiHaptics.selection();
+                  if (Env.selfhosted && wear.isConnected) {
+                    showRecordingDevicesSheet(context, onOpenOmiDevice: () => routeToPage(context, const ConnectedDevice()));
+                  } else {
+                    routeToPage(context, const ConnectedDevice());
+                  }
+                  PlatformManager.instance.analytics.batteryIndicatorClicked();
+                },"""
+assert old_omi_tap in battery_text
+battery_text = battery_text.replace(old_omi_tap, new_omi_tap, 1)
+
+old_omi_bat_end = """                      '$batteryLevel%',
+                      style: OmiType.caption.copyWith(
+                        fontSize: 12,
+                        fontWeight: FontWeight.bold,
+                        color: low ? OmiColors.danger : OmiColors.textPrimary,
+                      ),
+                    ),
+                  ],
+                ],"""
+new_omi_bat_end = """                      '$batteryLevel%',
+                      style: OmiType.caption.copyWith(
+                        fontSize: 12,
+                        fontWeight: FontWeight.bold,
+                        color: low ? OmiColors.danger : OmiColors.textPrimary,
+                      ),
+                    ),
+                  ],
+                  if (Env.selfhosted && wear.isConnected) ...[
+                    const SizedBox(width: 6.0),
+                    Icon(Icons.watch_rounded, size: 13, color: OmiColors.cyber),
+                  ],
+                ],"""
+assert old_omi_bat_end in battery_text
+battery_text = battery_text.replace(old_omi_bat_end, new_omi_bat_end, 1)
+
+old_btn_state = """        final isRecording = captureProvider.recordingState == RecordingState.record || captureProvider.isPhoneMicPaused;
+        final isInitialising = captureProvider.recordingState == RecordingState.initialising;
+        // The options sheet only adds a phone call; with calls hidden there is nothing else to offer.
+        final canShowOptions = PhoneCallsFeature.visible && !isRecording && !isInitialising;"""
+new_btn_state = """        final wear = context.watch<WearDeviceProvider>();
+        final watchOwnsButton = Env.selfhosted &&
+            wear.isConnected &&
+            (wear.isRecording || wear.activeDevice == ActiveRecordingDevice.wear);
+        final isRecording = watchOwnsButton
+            ? wear.isRecording
+            : (captureProvider.recordingState == RecordingState.record || captureProvider.isPhoneMicPaused);
+        final isInitialising = !watchOwnsButton && captureProvider.recordingState == RecordingState.initialising;
+        // The options sheet only adds a phone call; with calls hidden there is nothing else to offer.
+        final canShowOptions = !watchOwnsButton && PhoneCallsFeature.visible && !isRecording && !isInitialising;"""
+assert old_btn_state in battery_text
+battery_text = battery_text.replace(old_btn_state, new_btn_state, 1)
+
+old_btn_tap = """          onTap: isInitialising ? null : () => _startRecording(context),
+          onLongPress: canShowOptions ? () => _showRecordOptions(context) : null,
+          onLongPressHint: canShowOptions ? l10n.moreOptions : null,
+          excludeSemantics: true,
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: () => _startRecording(context),"""
+new_btn_tap = """          onTap: isInitialising
+              ? null
+              : () => watchOwnsButton ? wear.toggleWatchRecording() : _startRecording(context),
+          onLongPress: canShowOptions ? () => _showRecordOptions(context) : null,
+          onLongPressHint: canShowOptions ? l10n.moreOptions : null,
+          excludeSemantics: true,
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: () => watchOwnsButton ? wear.toggleWatchRecording() : _startRecording(context),"""
+assert old_btn_tap in battery_text
+battery_text = battery_text.replace(old_btn_tap, new_btn_tap, 1)
 old_logo = """                  // The asset is white; tint it so it shows on the light pill too.
                   Image.asset(Assets.images.logoTransparent.path, width: 16, height: 16, color: OmiColors.textPrimary),"""
 new_logo = """                  if (Env.selfhosted)
