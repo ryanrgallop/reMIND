@@ -113,11 +113,17 @@ class MainActivity : ComponentActivity() {
                     },
                     onToggleChargingOnly = { enabled ->
                         WearStore.setUploadOnlyOnCharger(this@MainActivity, enabled)
+                        WearSyncManager.launchSyncConfig(applicationContext)
                         WearSyncManager.launchBroadcastState(applicationContext)
-                        if (!enabled) WearSyncManager.launchDrain(applicationContext)
+                        if (enabled) {
+                            WearSyncManager.schedulePendingDrainWork(applicationContext)
+                        } else {
+                            WearSyncManager.launchDrain(applicationContext)
+                        }
                     },
                     onToggleVad = { enabled ->
                         WearStore.setVadEnabled(this@MainActivity, enabled)
+                        WearSyncManager.launchSyncConfig(applicationContext)
                         WearSyncManager.launchBroadcastState(applicationContext)
                     },
                     onSyncNow = {
@@ -126,6 +132,14 @@ class MainActivity : ComponentActivity() {
                 )
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        WearStore.refreshBattery(this)
+        WearChunkQueue.refreshState(this)
+        WearSyncManager.launchBroadcastState(applicationContext)
+        WearSyncManager.launchDrain(applicationContext)
     }
 
     override fun onNewIntent(intent: Intent) {

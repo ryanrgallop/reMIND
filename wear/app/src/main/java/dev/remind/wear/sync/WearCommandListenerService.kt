@@ -1,15 +1,47 @@
 package dev.remind.wear.sync
 
-import android.content.Intent
 import android.util.Log
+import com.google.android.gms.wearable.DataEvent
+import com.google.android.gms.wearable.DataEventBuffer
+import com.google.android.gms.wearable.DataMapItem
 import com.google.android.gms.wearable.MessageEvent
 import com.google.android.gms.wearable.WearableListenerService
 import dev.remind.wear.WearStore
 import dev.remind.wear.audio.WearRecorderService
-import dev.remind.wear.ui.MainActivity
 import org.json.JSONObject
 
 class WearCommandListenerService : WearableListenerService() {
+    override fun onDataChanged(dataEvents: DataEventBuffer) {
+        try {
+            for (event in dataEvents) {
+                if (event.type != DataEvent.TYPE_CHANGED) continue
+                val path = event.dataItem.uri.path ?: continue
+                if (path == WearSyncManager.PATH_CONFIG_DATA) {
+                    val dataMap = DataMapItem.fromDataItem(event.dataItem).dataMap
+                    val uploadOnly = if (dataMap.containsKey("uploadOnlyOnCharger")) {
+                        dataMap.getBoolean("uploadOnlyOnCharger")
+                    } else {
+                        null
+                    }
+                    val vadEnabled = if (dataMap.containsKey("vadEnabled")) {
+                        dataMap.getBoolean("vadEnabled")
+                    } else {
+                        null
+                    }
+                    val updatedAt = dataMap.getLong("updatedAtMs", System.currentTimeMillis())
+                    if (WearStore.applyConfig(this, uploadOnly, vadEnabled, updatedAt)) {
+                        Log.i(TAG, "Applied DataLayer config: uploadOnlyOnCharger=$uploadOnly vad=$vadEnabled")
+                        WearSyncManager.launchBroadcastState(applicationContext)
+                        WearSyncManager.launchDrain(applicationContext)
+                        WearSyncManager.schedulePendingDrainWork(applicationContext)
+                    }
+                }
+            }
+        } finally {
+            dataEvents.release()
+        }
+    }
+
     override fun onMessageReceived(event: MessageEvent) {
         val path = event.path
         Log.i(TAG, "Received message path=$path")
@@ -17,11 +49,16 @@ class WearCommandListenerService : WearableListenerService() {
             path == WearSyncManager.PATH_CMD_START -> {
                 try {
                     WearRecorderService.start(this)
-                } catch (_: Throwable) {
-                    val launch = Intent(this, MainActivity::class.java)
-                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                        .putExtra(MainActivity.EXTRA_AUTO_START, true)
-                    startActivity(launch)
+                } catch (t: Throwable) {
+                    Log.w(TAG, "Background mic FGS blocked (${t.javaClass.simpleName}): ${t.message}")
+                    WearStore.update {
+                        it.copy(
+                            isRecording = false,
+                            lastError = "Tap watch notification to start mic (Wear OS blocks background mic start)",
+                        )
+                    }
+                    WearRecorderService.postStartPromptNotification(applicationContext)
+                    WearSyncManager.launchBroadcastState(applicationContext)
                 }
             }
             path == WearSyncManager.PATH_CMD_STOP -> {
@@ -37,14 +74,13 @@ class WearCommandListenerService : WearableListenerService() {
             path == WearSyncManager.PATH_CMD_CONFIG -> {
                 try {
                     val json = JSONObject(String(event.data, Charsets.UTF_8))
-                    if (json.has("uploadOnlyOnCharger")) {
-                        WearStore.setUploadOnlyOnCharger(this, json.getBoolean("uploadOnlyOnCharger"))
-                    }
-                    if (json.has("vadEnabled")) {
-                        WearStore.setVadEnabled(this, json.getBoolean("vadEnabled"))
-                    }
+                    val uploadOnly = if (json.has("uploadOnlyOnCharger")) json.getBoolean("uploadOnlyOnCharger") else null
+                    val vadEnabled = if (json.has("vadEnabled")) json.getBoolean("vadEnabled") else null
+                    val updatedAt = json.optLong("updatedAtMs", System.currentTimeMillis())
+                    WearStore.applyConfig(this, uploadOnly, vadEnabled, updatedAt)
                     WearSyncManager.launchBroadcastState(applicationContext)
                     WearSyncManager.launchDrain(applicationContext)
+                    WearSyncManager.schedulePendingDrainWork(applicationContext)
                 } catch (t: Throwable) {
                     Log.w(TAG, "Invalid config payload: ${t.message}")
                 }

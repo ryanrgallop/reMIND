@@ -74,4 +74,22 @@ class WearEngineTests {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun orphanedPartFilesRecoverIntoPendingQueueAndEmptyPartsDelete() {
+        val dir = Files.createTempDirectory("remind-wear-parts").toFile()
+        try {
+            File(dir, "audio_wear_opus_fs320_1700000500.part").writeBytes(ByteArray(64))
+            File(dir, "audio_wear_opus_fs320_1700000600.part").writeBytes(ByteArray(0))
+            val recovered = WearChunkQueue.recoverOrphanedParts(dir)
+            assertEquals(1, recovered)
+            assertEquals(
+                listOf("audio_wear_opus_fs320_1700000500.bin"),
+                WearChunkQueue.waiting(dir).map { it.name },
+            )
+            assertEquals(1, dir.listFiles().orEmpty().size)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

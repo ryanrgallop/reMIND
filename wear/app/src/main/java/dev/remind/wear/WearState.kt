@@ -41,6 +41,7 @@ data class WearUiState(
         .put("queuedBytes", queuedBytes)
         .put("isSyncing", isSyncing)
         .put("lastSyncAtMs", lastSyncAtMs)
+        .put("lastError", lastError ?: "")
         .put("deviceName", deviceName)
         .toString()
 }
@@ -50,6 +51,8 @@ object WearStore {
     private const val KEY_UPLOAD_ONLY_CHARGING = "upload_only_on_charger"
     private const val KEY_VAD_ENABLED = "vad_enabled"
     private const val KEY_LAST_SYNC_MS = "last_sync_ms"
+    private const val KEY_SHOULD_RECORD = "should_be_recording"
+    private const val KEY_CONFIG_UPDATED_AT = "config_updated_at_ms"
 
     private val _state = MutableStateFlow(WearUiState())
     val state: StateFlow<WearUiState> = _state.asStateFlow()
@@ -75,20 +78,51 @@ object WearStore {
         }
     }
 
-    fun setUploadOnlyOnCharger(context: Context, enabled: Boolean) {
+    fun shouldBeRecording(context: Context): Boolean =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_SHOULD_RECORD, false)
+
+    fun setShouldBeRecording(context: Context, value: Boolean) {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
-            .putBoolean(KEY_UPLOAD_ONLY_CHARGING, enabled)
+            .putBoolean(KEY_SHOULD_RECORD, value)
             .apply()
-        _state.update { it.copy(uploadOnlyOnCharger = enabled) }
+    }
+
+    fun configUpdatedAtMs(context: Context): Long =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getLong(KEY_CONFIG_UPDATED_AT, 0L)
+
+    fun applyConfig(
+        context: Context,
+        uploadOnlyOnCharger: Boolean? = null,
+        vadEnabled: Boolean? = null,
+        updatedAtMs: Long = System.currentTimeMillis(),
+    ): Boolean {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val currentTs = prefs.getLong(KEY_CONFIG_UPDATED_AT, 0L)
+        if (updatedAtMs < currentTs) {
+            return false
+        }
+        val editor = prefs.edit().putLong(KEY_CONFIG_UPDATED_AT, updatedAtMs)
+        uploadOnlyOnCharger?.let { editor.putBoolean(KEY_UPLOAD_ONLY_CHARGING, it) }
+        vadEnabled?.let { editor.putBoolean(KEY_VAD_ENABLED, it) }
+        editor.apply()
+        _state.update {
+            it.copy(
+                uploadOnlyOnCharger = uploadOnlyOnCharger ?: it.uploadOnlyOnCharger,
+                vadEnabled = vadEnabled ?: it.vadEnabled,
+            )
+        }
+        return true
+    }
+
+    fun setUploadOnlyOnCharger(context: Context, enabled: Boolean) {
+        applyConfig(context, uploadOnlyOnCharger = enabled)
     }
 
     fun setVadEnabled(context: Context, enabled: Boolean) {
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putBoolean(KEY_VAD_ENABLED, enabled)
-            .apply()
-        _state.update { it.copy(vadEnabled = enabled) }
+        applyConfig(context, vadEnabled = enabled)
     }
 
     fun markSynced(context: Context, atMs: Long = System.currentTimeMillis()) {

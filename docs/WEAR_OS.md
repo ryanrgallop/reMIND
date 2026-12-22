@@ -18,7 +18,8 @@ Watch Mic (16 kHz mono)
 ### Battery-First Recording Design
 - **Silero VAD v5 gate (enabled by default):** Silence is held only in a 1-second rolling RAM lead-in buffer so the first syllable is not clipped, while quiet periods encode zero bytes and keep radios asleep. Toggleable to continuous capture from either Watch or Phone.
 - **Rolling partial WakeLock & `START_STICKY`:** `WearRecorderService` renews its partial WakeLock on a 15-minute rolling window every 30 seconds so multi-hour sessions stay alive cleanly while recording.
-- **Upload only when charging (optional toggle):** Synced two-way between Watch and Phone. When enabled, chunks accumulate safely on watch flash and drain asynchronously when placed on the charging puck (`ACTION_POWER_CONNECTED`).
+- **Upload only when charging (optional toggle):** Synced two-way between Watch and Phone via Wear OS `DataClient` (`/remind/config`) so toggles made out of Bluetooth range still reconcile automatically on reconnect. When enabled, chunks accumulate safely on watch flash and drain automatically via Android `WorkManager` (`requiresCharging = true`) with a drain-time partial WakeLock when placed on the charging puck.
+- **Resilient capture & `.part` recovery:** `WearRecorderService` recovers from transient `AudioRecord` interruptions (such as calls or assistant triggers), isolates per-piece encoder errors, persists intended recording state across `START_STICKY` restarts, and recovers non-empty `.part` buffers on startup if the watch reboots unexpectedly.
 - **Low-battery guard:** Capture pauses cleanly at 10% watch battery when off-charger.
 - **Zero persistent BLE audio socket and zero Wi-Fi locks:** Transfers use short Play Services Bluetooth bursts (`ChannelClient`), letting Wear OS keep Wi-Fi off.
 
@@ -60,7 +61,7 @@ adb install -r dist/remind-wear-release.apk
 ## Troubleshooting
 
 - **Phone shows "Not connected" even though the watch is paired:** Verify both APKs have identical `applicationId` and signing certificate SHA-256 digests (`apksigner verify --print-certs`), and confirm the watch and phone are connected in the Galaxy Wearable / Wear OS companion app.
-- **Chunks stay queued on the watch:** Check whether **Upload only when charging** is enabled (chunks drain automatically when placed on the puck, or immediately on tapping **Sync now**). If the phone app was idle for more than an hour, opening **reMIND** refreshes the rotating auth token and automatically triggers backlog drain.
+- **Starting from the phone on Wear OS 5/6 (Android 14–16):** Android blocks background apps from opening a microphone foreground service directly. When you tap **Start Watch Recording** on your phone while the watch screen is off, the watch pops a high-priority **Tap to start reMIND** notification (and keeps your Omi pendant running until the watch confirms recording started). Tapping the notification, opening the watch app, using the `reMIND` Tile, or pressing a mapped Quick Button opens the mic immediately.
 - **Wireless ADB disconnects:** Wear OS disables Wireless Debugging automatically when the watch leaves Wi-Fi. Re-enable **Developer options -> Wireless debugging** on the watch when sideloading updates.
 
 ## Attribution

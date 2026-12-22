@@ -11,10 +11,10 @@ index 41b6f570a4..8b50662879 100644
      testImplementation 'junit:junit:4.13.2'
      testImplementation 'org.json:json:20231013'
 diff --git a/app/android/app/src/main/AndroidManifest.xml b/app/android/app/src/main/AndroidManifest.xml
-index be77cba608..b855725cdd 100644
+index be77cba608..b4f48961ec 100644
 --- a/app/android/app/src/main/AndroidManifest.xml
 +++ b/app/android/app/src/main/AndroidManifest.xml
-@@ -236,6 +236,19 @@
+@@ -236,6 +236,20 @@
              android:stopWithTask="false"
              android:exported="false" />
  
@@ -23,6 +23,7 @@ index be77cba608..b855725cdd 100644
 +            android:exported="true">
 +            <intent-filter>
 +                <action android:name="com.google.android.gms.wearable.MESSAGE_RECEIVED" />
++                <action android:name="com.google.android.gms.wearable.DATA_CHANGED" />
 +                <data android:scheme="wear" android:host="*" android:pathPrefix="/remind" />
 +            </intent-filter>
 +            <intent-filter>
@@ -50,14 +51,17 @@ index 79475dcb69..6c3b430317 100644
          getSharedPreferences("FlutterSharedPreferences", MODE_PRIVATE)
 diff --git a/app/android/app/src/main/kotlin/com/friend/ios/wear/WearAudioSyncService.kt b/app/android/app/src/main/kotlin/com/friend/ios/wear/WearAudioSyncService.kt
 new file mode 100644
-index 0000000000..ace4c6052d
+index 0000000000..5c34cce97f
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/com/friend/ios/wear/WearAudioSyncService.kt
-@@ -0,0 +1,74 @@
+@@ -0,0 +1,99 @@
 +package com.friend.ios.wear
 +
 +import android.util.Log
 +import com.google.android.gms.wearable.ChannelClient
++import com.google.android.gms.wearable.DataEvent
++import com.google.android.gms.wearable.DataEventBuffer
++import com.google.android.gms.wearable.DataMapItem
 +import com.google.android.gms.wearable.MessageEvent
 +import com.google.android.gms.wearable.Wearable
 +import com.google.android.gms.wearable.WearableListenerService
@@ -65,6 +69,28 @@ index 0000000000..ace4c6052d
 +import java.io.FileOutputStream
 +
 +class WearAudioSyncService : WearableListenerService() {
++    override fun onDataChanged(dataEvents: DataEventBuffer) {
++        try {
++            for (event in dataEvents) {
++                if (event.type != DataEvent.TYPE_CHANGED) continue
++                val path = event.dataItem.uri.path ?: continue
++                if (path == WearBridgeStore.PATH_CONFIG_DATA) {
++                    val dataMap = DataMapItem.fromDataItem(event.dataItem).dataMap
++                    val payload = mutableMapOf<String, Any?>("type" to "config")
++                    if (dataMap.containsKey("uploadOnlyOnCharger")) {
++                        payload["uploadOnlyOnCharger"] = dataMap.getBoolean("uploadOnlyOnCharger")
++                    }
++                    if (dataMap.containsKey("vadEnabled")) {
++                        payload["vadEnabled"] = dataMap.getBoolean("vadEnabled")
++                    }
++                    WearBridgeStore.emitEvent(payload)
++                }
++            }
++        } finally {
++            dataEvents.release()
++        }
++    }
++
 +    override fun onMessageReceived(event: MessageEvent) {
 +        if (event.path == WearBridgeStore.PATH_STATE) {
 +            val json = String(event.data, Charsets.UTF_8)
@@ -130,10 +156,10 @@ index 0000000000..ace4c6052d
 +}
 diff --git a/app/android/app/src/main/kotlin/com/friend/ios/wear/WearBridgeStore.kt b/app/android/app/src/main/kotlin/com/friend/ios/wear/WearBridgeStore.kt
 new file mode 100644
-index 0000000000..0fb62f6887
+index 0000000000..17ddb28aab
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/com/friend/ios/wear/WearBridgeStore.kt
-@@ -0,0 +1,246 @@
+@@ -0,0 +1,247 @@
 +package com.friend.ios.wear
 +
 +import android.content.Context
@@ -162,6 +188,7 @@ index 0000000000..0fb62f6887
 +    private const val KEY_ACCESS_TOKEN = "auth_access_token"
 +
 +    const val PATH_STATE = "/remind/state"
++    const val PATH_CONFIG_DATA = "/remind/config"
 +    const val PATH_AUDIO_CHUNK_PREFIX = "/remind/audio-chunk/"
 +    const val PATH_AUDIO_ACK_PREFIX = "/remind/audio-ack/"
 +    const val PATH_AUDIO_REJECT_PREFIX = "/remind/audio-reject/"
@@ -382,16 +409,17 @@ index 0000000000..0fb62f6887
 +}
 diff --git a/app/android/app/src/main/kotlin/com/friend/ios/wear/WearCompanionPlugin.kt b/app/android/app/src/main/kotlin/com/friend/ios/wear/WearCompanionPlugin.kt
 new file mode 100644
-index 0000000000..b7c3d754de
+index 0000000000..9fb9c6cd64
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/com/friend/ios/wear/WearCompanionPlugin.kt
-@@ -0,0 +1,147 @@
+@@ -0,0 +1,161 @@
 +package com.friend.ios.wear
 +
 +import android.content.Context
 +import android.os.Handler
 +import android.os.Looper
 +import android.util.Log
++import com.google.android.gms.wearable.PutDataMapRequest
 +import com.google.android.gms.wearable.Wearable
 +import io.flutter.embedding.engine.FlutterEngine
 +import io.flutter.plugin.common.EventChannel
@@ -429,9 +457,22 @@ index 0000000000..b7c3d754de
 +                WearBridgeStore.ioExecutor.execute { WearBridgeStore.drainInbox(context) }
 +            }
 +            "setWatchConfig" -> {
-+                val json = JSONObject()
-+                call.argument<Boolean>("uploadOnlyOnCharger")?.let { json.put("uploadOnlyOnCharger", it) }
-+                call.argument<Boolean>("vadEnabled")?.let { json.put("vadEnabled", it) }
++                val uploadOnly = call.argument<Boolean>("uploadOnlyOnCharger")
++                val vadEnabled = call.argument<Boolean>("vadEnabled")
++                val updatedAtMs = System.currentTimeMillis()
++                val req = PutDataMapRequest.create(WearBridgeStore.PATH_CONFIG_DATA).apply {
++                    uploadOnly?.let { dataMap.putBoolean("uploadOnlyOnCharger", it) }
++                    vadEnabled?.let { dataMap.putBoolean("vadEnabled", it) }
++                    dataMap.putLong("updatedAtMs", updatedAtMs)
++                }.asPutDataRequest().setUrgent()
++                Wearable.getDataClient(context).putDataItem(req)
++                    .addOnFailureListener { e ->
++                        Log.w(TAG, "DataClient putDataItem failed for config: ${e.message}")
++                    }
++
++                val json = JSONObject().put("updatedAtMs", updatedAtMs)
++                uploadOnly?.let { json.put("uploadOnlyOnCharger", it) }
++                vadEnabled?.let { json.put("vadEnabled", it) }
 +                sendCommandToWatch(
 +                    WearBridgeStore.PATH_CMD_CONFIG,
 +                    json.toString().toByteArray(Charsets.UTF_8),
@@ -626,7 +667,7 @@ index 3ebddb7994..28f89e35f0 100644
                      fillColor: OmiColors.surface3,
                      onPressed: onPauseToggle,
 diff --git a/app/lib/pages/conversations/widgets/processing_capture.dart b/app/lib/pages/conversations/widgets/processing_capture.dart
-index afea8697ba..e31c7f0d28 100644
+index afea8697ba..7313506b1d 100644
 --- a/app/lib/pages/conversations/widgets/processing_capture.dart
 +++ b/app/lib/pages/conversations/widgets/processing_capture.dart
 @@ -17,6 +17,9 @@ import 'package:provider/provider.dart';
@@ -639,7 +680,7 @@ index afea8697ba..e31c7f0d28 100644
  import 'package:omi/utils/l10n_extensions.dart';
  import 'package:omi/pages/episodes/episode_presentation.dart';
  import 'package:omi/pages/episodes/live_episode_page.dart';
-@@ -122,19 +125,58 @@ class _ConversationCaptureWidgetState extends State<ConversationCaptureWidget> {
+@@ -122,19 +125,80 @@ class _ConversationCaptureWidgetState extends State<ConversationCaptureWidget> {
        );
      }
  
@@ -653,14 +694,18 @@ index afea8697ba..e31c7f0d28 100644
 +            provider.recordingState == RecordingState.systemAudioRecord ||
 +            provider.isPhoneMicPaused;
 +
-+        if (Env.selfhosted && wear.isConnected && wear.isRecording && !phoneLive) {
-+          final watchStatus = wear.isSyncing
-+              ? 'Syncing'
-+              : (wear.voiceDetected ? 'Voice' : (wear.vadEnabled ? 'Listening' : 'Recording'));
-+          final watchDetail = wear.queuedChunks > 0
-+              ? '${wear.queuedChunks} queued'
-+              : (wear.vadEnabled ? 'VAD chunked' : 'Chunked');
-+          final omiStandby = provider.havingRecordingDevice
++        if (Env.selfhosted && wear.isConnected && (wear.isRecording || wear.isStartingWatch) && !phoneLive) {
++          final watchStatus = wear.isStartingWatch && !wear.isRecording
++              ? 'Starting…'
++              : (wear.isSyncing
++                  ? 'Syncing'
++                  : (wear.voiceDetected ? 'Voice' : (wear.vadEnabled ? 'Listening' : 'Recording')));
++          final watchDetail = wear.isStartingWatch && !wear.isRecording
++              ? 'Waiting for watch mic confirmation'
++              : (wear.queuedChunks > 0
++                  ? '${wear.queuedChunks} queued'
++                  : (wear.vadEnabled ? 'VAD chunked' : 'Chunked'));
++          final omiStandby = wear.isRecording && provider.havingRecordingDevice
 +              ? 'Pendant on standby · resumes when watch stops'
 +              : null;
 +          return GestureDetector(
@@ -672,11 +717,29 @@ index afea8697ba..e31c7f0d28 100644
 +                lastLine: watchDetail,
 +                note: omiStandby,
 +                compact: true,
-+                stopControl: true,
-+                onPauseToggle: () {
-+                  OmiHaptics.medium();
-+                  unawaited(wear.stopWatchRecording());
-+                },
++                stopControl: wear.isRecording,
++                onPauseToggle: wear.isRecording
++                    ? () {
++                        OmiHaptics.medium();
++                        unawaited(wear.stopWatchRecording());
++                      }
++                    : null,
++              ),
++              padding: EdgeInsets.zero,
++              decorated: false,
++            ),
++          );
++        }
++
++        if (Env.selfhosted && wear.lastError != null && !phoneLive && !provider.havingRecordingDevice) {
++          return GestureDetector(
++            onTap: () => showRecordingDevicesSheet(context),
++            child: _cardShell(
++              LiveCaptureCard(
++                source: 'wear_os',
++                status: 'Watch paused',
++                lastLine: wear.lastError,
++                compact: true,
 +              ),
 +              padding: EdgeInsets.zero,
 +              decorated: false,
@@ -745,10 +808,10 @@ index 6976267021..f4cc0ba620 100644
          else
 diff --git a/app/lib/providers/wear_device_provider.dart b/app/lib/providers/wear_device_provider.dart
 new file mode 100644
-index 0000000000..af5f136848
+index 0000000000..fd2e33cfa1
 --- /dev/null
 +++ b/app/lib/providers/wear_device_provider.dart
-@@ -0,0 +1,369 @@
+@@ -0,0 +1,431 @@
 +import 'dart:async';
 +import 'dart:convert';
 +import 'dart:io';
@@ -768,9 +831,11 @@ index 0000000000..af5f136848
 +class WearDeviceProvider extends ChangeNotifier {
 +  static const _methodChannel = MethodChannel('com.omi/wear_companion');
 +  static const _eventChannel = EventChannel('com.omi/wear_companion/events');
++  static const _startTimeout = Duration(seconds: 6);
 +
 +  StreamSubscription<dynamic>? _eventSub;
 +  Timer? _authRefreshTimer;
++  Timer? _startConfirmTimer;
 +  CaptureProvider? _captureProvider;
 +  ConversationProvider? _conversationProvider;
 +
@@ -781,16 +846,19 @@ index 0000000000..af5f136848
 +  int _batteryPercent = -1;
 +  bool _isCharging = false;
 +  bool _isRecording = false;
++  bool _isStartingWatch = false;
 +  int _startedAtMs = 0;
 +  bool _voiceDetected = false;
 +  bool _pieceActive = false;
 +  bool _uploadOnlyOnCharger = false;
 +  bool _vadEnabled = true;
++  bool _configPendingSync = false;
 +  int _queuedChunks = 0;
 +  int _queuedBytes = 0;
 +  int _pendingInboxCount = 0;
 +  bool _isSyncing = false;
 +  int _lastSyncAtMs = 0;
++  String? _lastError;
 +  ActiveRecordingDevice _activeDevice = ActiveRecordingDevice.omi;
 +  bool _pausedOmiForWear = false;
 +
@@ -801,18 +869,27 @@ index 0000000000..af5f136848
 +  int get batteryPercent => _batteryPercent;
 +  bool get isCharging => _isCharging;
 +  bool get isRecording => _isRecording;
++  bool get isStartingWatch => _isStartingWatch;
 +  int get startedAtMs => _startedAtMs;
 +  bool get voiceDetected => _voiceDetected;
 +  bool get pieceActive => _pieceActive;
 +  bool get uploadOnlyOnCharger => _uploadOnlyOnCharger;
 +  bool get vadEnabled => _vadEnabled;
++  bool get configPendingSync => _configPendingSync;
 +  int get queuedChunks => _queuedChunks + _pendingInboxCount;
 +  int get queuedBytes => _queuedBytes;
 +  bool get isSyncing => _isSyncing;
 +  int get lastSyncAtMs => _lastSyncAtMs;
++  String? get lastError => _lastError;
 +  ActiveRecordingDevice get activeDevice => _activeDevice;
-+  bool get isSuppressingOmi =>
-+      _pausedOmiForWear || (_isConnected && (_isRecording || _activeDevice == ActiveRecordingDevice.wear));
++  // Only suppress Omi when the watch is confirmed recording or actively holding Omi paused.
++  bool get isSuppressingOmi => _pausedOmiForWear || (_isConnected && _isRecording);
++
++  void clearError() {
++    if (_lastError == null) return;
++    _lastError = null;
++    notifyListeners();
++  }
 +
 +  void bindProviders(CaptureProvider capture, ConversationProvider conversations) {
 +    _captureProvider = capture;
@@ -833,9 +910,7 @@ index 0000000000..af5f136848
 +  void _enforceActiveDeviceExclusivity() {
 +    final capture = _captureProvider;
 +    if (capture == null) return;
-+    if ((_isRecording || _activeDevice == ActiveRecordingDevice.wear) &&
-+        capture.havingRecordingDevice &&
-+        !capture.isPaused) {
++    if (_isRecording && capture.havingRecordingDevice && !capture.isPaused) {
 +      _pausedOmiForWear = true;
 +      unawaited(capture.pauseCapture().catchError((Object e) {
 +        Logger.debug('[WearDeviceProvider] pauseCapture exclusivity error: $e');
@@ -863,6 +938,15 @@ index 0000000000..af5f136848
 +          } else {
 +            notifyListeners();
 +          }
++        } else if (type == 'config') {
++          if (raw['uploadOnlyOnCharger'] is bool) {
++            _uploadOnlyOnCharger = raw['uploadOnlyOnCharger'] as bool;
++          }
++          if (raw['vadEnabled'] is bool) {
++            _vadEnabled = raw['vadEnabled'] as bool;
++          }
++          _configPendingSync = false;
++          notifyListeners();
 +        } else if (type == 'chunkUploaded') {
 +          _pendingInboxCount = (raw['pendingInboxCount'] as num?)?.toInt() ?? 0;
 +          _lastSyncAtMs = DateTime.now().millisecondsSinceEpoch;
@@ -946,21 +1030,34 @@ index 0000000000..af5f136848
 +      _pieceActive = map['pieceActive'] == true;
 +      _vadEnabled = map['vadEnabled'] as bool? ?? _vadEnabled;
 +      _uploadOnlyOnCharger = map['uploadOnlyOnCharger'] as bool? ?? _uploadOnlyOnCharger;
++      _configPendingSync = false;
 +      _batteryPercent = (map['batteryPercent'] as num?)?.toInt() ?? _batteryPercent;
 +      _isCharging = map['isCharging'] == true;
 +      _queuedChunks = (map['queuedChunks'] as num?)?.toInt() ?? _queuedChunks;
 +      _queuedBytes = (map['queuedBytes'] as num?)?.toInt() ?? _queuedBytes;
 +      _isSyncing = map['isSyncing'] == true;
 +      _lastSyncAtMs = (map['lastSyncAtMs'] as num?)?.toInt() ?? _lastSyncAtMs;
++      final rawErr = (map['lastError'] as String?)?.trim() ?? '';
++      _lastError = rawErr.isEmpty ? null : rawErr;
 +      final deviceName = map['deviceName'] as String?;
 +      if (deviceName != null && deviceName.isNotEmpty) {
 +        _watchName = deviceName;
 +      }
 +
-+      if (_isRecording && !wasRecording) {
-+        _activateWatchAndPauseOmi();
-+      } else if (!_isRecording && wasRecording) {
-+        _fallbackToOmiAfterWatchStop();
++      if (_isRecording) {
++        _startConfirmTimer?.cancel();
++        _isStartingWatch = false;
++        if (!wasRecording) {
++          _activateWatchAndPauseOmi();
++        }
++      } else {
++        if (_isStartingWatch && _lastError != null) {
++          _startConfirmTimer?.cancel();
++          _isStartingWatch = false;
++        }
++        if (wasRecording) {
++          _fallbackToOmiAfterWatchStop();
++        }
 +      }
 +      if (notify) notifyListeners();
 +    } catch (e) {
@@ -1004,14 +1101,9 @@ index 0000000000..af5f136848
 +    notifyListeners();
 +
 +    if (target == ActiveRecordingDevice.wear) {
-+      final capture = _captureProvider;
-+      if (capture != null && !capture.isPaused && capture.havingRecordingDevice) {
-+        _pausedOmiForWear = true;
-+        try {
-+          await capture.pauseCapture();
-+        } catch (e) {
-+          Logger.debug('[WearDeviceProvider] pauseCapture failed: $e');
-+        }
++      // Only pause Omi once the watch is confirmed recording; never leave both idle.
++      if (_isRecording) {
++        _activateWatchAndPauseOmi();
 +      }
 +    } else if (target == ActiveRecordingDevice.omi) {
 +      if (_isRecording) {
@@ -1043,16 +1135,32 @@ index 0000000000..af5f136848
 +  Future<bool> startWatchRecording() async {
 +    if (!isSupported) return false;
 +    await syncAuthContext();
-+    await selectActiveDevice(ActiveRecordingDevice.wear);
++    _startConfirmTimer?.cancel();
++    _isStartingWatch = true;
++    _lastError = null;
++    notifyListeners();
 +    try {
 +      final ok = await _methodChannel.invokeMethod<bool>('startWatchRecording') ?? false;
-+      if (ok) {
-+        _isRecording = true;
-+        _startedAtMs = DateTime.now().millisecondsSinceEpoch;
++      if (!ok) {
++        _isStartingWatch = false;
++        _lastError = 'Watch not reachable over Bluetooth — open reMIND on your watch';
 +        notifyListeners();
++        return false;
 +      }
-+      return ok;
++      // Wait for the watch to confirm real mic capture via /remind/state instead of
++      // assuming success (Wear OS 5/6 blocks background microphone FGS starts).
++      _startConfirmTimer = Timer(_startTimeout, () {
++        if (!_isRecording && _isStartingWatch) {
++          _isStartingWatch = false;
++          _lastError ??= 'Tap the notification or Start on your watch to open the mic';
++          notifyListeners();
++        }
++      });
++      return true;
 +    } catch (e) {
++      _isStartingWatch = false;
++      _lastError = 'Unable to reach watch: $e';
++      notifyListeners();
 +      Logger.debug('[WearDeviceProvider] startWatchRecording error: $e');
 +      return false;
 +    }
@@ -1060,6 +1168,8 @@ index 0000000000..af5f136848
 +
 +  Future<bool> stopWatchRecording() async {
 +    if (!isSupported) return false;
++    _startConfirmTimer?.cancel();
++    _isStartingWatch = false;
 +    try {
 +      final ok = await _methodChannel.invokeMethod<bool>('stopWatchRecording') ?? false;
 +      if (ok) {
@@ -1077,12 +1187,19 @@ index 0000000000..af5f136848
 +
 +  Future<void> setUploadOnlyOnCharger(bool enabled) async {
 +    _uploadOnlyOnCharger = enabled;
++    _configPendingSync = true;
 +    notifyListeners();
 +    if (!isSupported) return;
 +    try {
-+      await _methodChannel.invokeMethod<bool>('setWatchConfig', {
-+        'uploadOnlyOnCharger': enabled,
-+      });
++      final delivered = await _methodChannel.invokeMethod<bool>('setWatchConfig', {
++            'uploadOnlyOnCharger': enabled,
++            'vadEnabled': _vadEnabled,
++          }) ??
++          false;
++      if (delivered) {
++        _configPendingSync = false;
++        notifyListeners();
++      }
 +    } catch (e) {
 +      Logger.debug('[WearDeviceProvider] setUploadOnlyOnCharger error: $e');
 +    }
@@ -1090,12 +1207,19 @@ index 0000000000..af5f136848
 +
 +  Future<void> setVadEnabled(bool enabled) async {
 +    _vadEnabled = enabled;
++    _configPendingSync = true;
 +    notifyListeners();
 +    if (!isSupported) return;
 +    try {
-+      await _methodChannel.invokeMethod<bool>('setWatchConfig', {
-+        'vadEnabled': enabled,
-+      });
++      final delivered = await _methodChannel.invokeMethod<bool>('setWatchConfig', {
++            'uploadOnlyOnCharger': _uploadOnlyOnCharger,
++            'vadEnabled': enabled,
++          }) ??
++          false;
++      if (delivered) {
++        _configPendingSync = false;
++        notifyListeners();
++      }
 +    } catch (e) {
 +      Logger.debug('[WearDeviceProvider] setVadEnabled error: $e');
 +    }
@@ -1113,6 +1237,7 @@ index 0000000000..af5f136848
 +
 +  @override
 +  void dispose() {
++    _startConfirmTimer?.cancel();
 +    _authRefreshTimer?.cancel();
 +    _eventSub?.cancel();
 +    super.dispose();
@@ -1120,10 +1245,10 @@ index 0000000000..af5f136848
 +}
 diff --git a/app/lib/ui/selfhost/wear_device_sheet.dart b/app/lib/ui/selfhost/wear_device_sheet.dart
 new file mode 100644
-index 0000000000..b3691ef573
+index 0000000000..fcdd787d4a
 --- /dev/null
 +++ b/app/lib/ui/selfhost/wear_device_sheet.dart
-@@ -0,0 +1,268 @@
+@@ -0,0 +1,298 @@
 +import 'dart:async';
 +
 +import 'package:flutter/material.dart';
@@ -1267,16 +1392,44 @@ index 0000000000..b3691ef573
 +              ),
 +            ],
 +          ),
++          if (wear.lastError != null) ...[
++            const SizedBox(height: OmiSpacing.sm),
++            Container(
++              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
++              decoration: BoxDecoration(
++                color: OmiColors.hermes.withValues(alpha: 0.14),
++                borderRadius: BorderRadius.circular(12),
++                border: Border.all(color: OmiColors.hermes.withValues(alpha: 0.55)),
++              ),
++              child: Row(
++                crossAxisAlignment: CrossAxisAlignment.start,
++                children: [
++                  Icon(Icons.info_outline_rounded, size: 18, color: OmiColors.hermes),
++                  const SizedBox(width: 8),
++                  Expanded(
++                    child: Text(
++                      wear.lastError!,
++                      style: OmiType.caption.copyWith(color: OmiColors.textPrimary),
++                    ),
++                  ),
++                ],
++              ),
++            ),
++          ],
 +          if (wear.isConnected) ...[
 +            const SizedBox(height: OmiSpacing.md),
 +            OmiButton(
-+              label: wear.isRecording ? 'Stop Watch Recording' : 'Start Watch Recording',
++              label: wear.isRecording
++                  ? 'Stop Watch Recording'
++                  : (wear.isStartingWatch ? 'Waiting for Watch…' : 'Start Watch Recording'),
 +              icon: wear.isRecording ? Icons.stop_rounded : Icons.fiber_manual_record_rounded,
 +              expand: true,
-+              onPressed: () {
-+                OmiHaptics.medium();
-+                unawaited(wear.toggleWatchRecording());
-+              },
++              onPressed: wear.isStartingWatch
++                  ? null
++                  : () {
++                      OmiHaptics.medium();
++                      unawaited(wear.toggleWatchRecording());
++                    },
 +            ),
 +            const SizedBox(height: OmiSpacing.md),
 +            OmiSettingsGroup(
@@ -1284,7 +1437,9 @@ index 0000000000..b3691ef573
 +                OmiSettingsRow.toggle(
 +                  leading: const Icon(Icons.battery_charging_full_rounded),
 +                  title: 'Upload only when charging',
-+                  subtitle: 'Hold watch recordings on flash until placed on the charging puck',
++                  subtitle: wear.configPendingSync
++                      ? 'Saved — will sync to watch when in Bluetooth range'
++                      : 'Hold watch recordings on flash until placed on the charging puck',
 +                  value: wear.uploadOnlyOnCharger,
 +                  onChanged: (v) => unawaited(wear.setUploadOnlyOnCharger(v)),
 +                ),
@@ -1416,17 +1571,17 @@ index 51c048394d..3aca98c545 100644
        case 'bee':
 diff --git a/app/test/unit/wear_device_provider_test.dart b/app/test/unit/wear_device_provider_test.dart
 new file mode 100644
-index 0000000000..4898272643
+index 0000000000..11952ee7ee
 --- /dev/null
 +++ b/app/test/unit/wear_device_provider_test.dart
-@@ -0,0 +1,51 @@
+@@ -0,0 +1,54 @@
 +import 'dart:convert';
 +
 +import 'package:flutter_test/flutter_test.dart';
 +import 'package:omi/providers/wear_device_provider.dart';
 +
 +void main() {
-+  test('WearDeviceProvider parses watch state JSON and auto-selects watch when recording starts', () {
++  test('WearDeviceProvider parses watch state JSON, propagates errors, and only suppresses Omi while recording', () {
 +    final provider = WearDeviceProvider();
 +    expect(provider.activeDevice, ActiveRecordingDevice.omi);
 +    expect(provider.isRecording, isFalse);
@@ -1445,25 +1600,28 @@ index 0000000000..4898272643
 +      'queuedChunks': 2,
 +      'queuedBytes': 320000,
 +      'isSyncing': false,
++      'lastError': '',
 +      'deviceName': 'Samsung SM-L705U',
 +    }));
 +
 +    expect(provider.isRecording, isTrue);
 +    expect(provider.activeDevice, ActiveRecordingDevice.wear);
 +    expect(provider.isSuppressingOmi, isTrue);
++    expect(provider.lastError, isNull);
 +    expect(provider.watchName, 'Samsung SM-L705U');
 +    expect(provider.batteryPercent, 84);
 +    expect(provider.uploadOnlyOnCharger, isTrue);
 +    expect(provider.queuedChunks, 2);
 +
-+    // Stopping watch recording keeps watch active when Omi is not connected.
++    // Stopping watch recording clears Omi suppression even before fallback.
 +    provider.applyWatchStateJson(jsonEncode({
 +      'isRecording': false,
 +      'queuedChunks': 2,
++      'lastError': 'Tap watch notification to start mic',
 +    }));
 +    expect(provider.isRecording, isFalse);
-+    expect(provider.activeDevice, ActiveRecordingDevice.wear);
-+    expect(provider.isSuppressingOmi, isTrue);
++    expect(provider.isSuppressingOmi, isFalse);
++    expect(provider.lastError, 'Tap watch notification to start mic');
 +
 +    // Stopping watch recording auto-falls back to Omi when Omi is connected.
 +    provider.handleWatchStopped(omiConnectedOverride: true);
