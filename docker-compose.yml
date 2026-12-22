@@ -486,10 +486,14 @@ services:
     environment:
       <<: *omi-common-env
       OMI_ROLE: all
+      SYNC_DISPATCH_MODE: cloud_tasks
       SYNC_TASKS_PROJECT: omi-selfhost
       SYNC_TASKS_LOCATION: us-local1
-      SYNC_TASKS_OIDC_AUDIENCE: http://omi-backend:8080/v2/sync-jobs/run
+      SYNC_TASKS_QUEUE: sync-jobs
+      SYNC_TASKS_HANDLER_URL: http://127.0.0.1:8080/v2/sync-jobs/run
+      SYNC_TASKS_OIDC_AUDIENCE: http://127.0.0.1:8080/v2/sync-jobs/run
       SYNC_TASKS_INVOKER_SA: omi-scheduler@omi-selfhost.iam.gserviceaccount.com
+      SYNC_TASKS_MAX_ATTEMPTS: "25"
       ENRICHMENT_TASKS_OIDC_AUDIENCE: http://omi-backend:8080/v2/enrichment/run
       ENRICHMENT_TASKS_INVOKER_SA: omi-scheduler@omi-selfhost.iam.gserviceaccount.com
       AUDIO_MERGE_TASKS_QUEUE: audio-merge

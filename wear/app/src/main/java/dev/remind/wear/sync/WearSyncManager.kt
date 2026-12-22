@@ -243,51 +243,51 @@ object WearSyncManager {
         }
 
         try {
-            val outputStream = channelClient.getOutputStream(channel).await()
-            outputStream.use { out ->
-                FileInputStream(file).use { input ->
-                    val buffer = ByteArray(16 * 1024)
-                    while (true) {
-                        val read = input.read(buffer)
-                        if (read <= 0) break
-                        out.write(buffer, 0, read)
+            try {
+                val outputStream = channelClient.getOutputStream(channel).await()
+                outputStream.use { out ->
+                    FileInputStream(file).use { input ->
+                        val buffer = ByteArray(16 * 1024)
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read <= 0) break
+                            out.write(buffer, 0, read)
+                        }
+                        out.flush()
                     }
-                    out.flush()
+                }
+            } catch (t: Throwable) {
+                pendingAcks.remove(file.name)
+                Log.w(TAG, "Channel stream failed for ${file.name}: ${t.message}")
+                return false
+            }
+
+            // Wait for the phone to finish receiveFile() and ACK before closing the channel,
+            // so channelClient.close() never races GMS's CLOSE_REASON_NORMAL callback.
+            val outcome = withTimeoutOrNull(ACK_TIMEOUT_MS) { ack.await() }
+            pendingAcks.remove(file.name)
+
+            return when (outcome) {
+                AckOutcome.ACCEPTED -> {
+                    file.delete()
+                    WearStore.markSynced(context)
+                    Log.i(TAG, "Chunk synced and acknowledged: ${file.name}")
+                    true
+                }
+                AckOutcome.REJECTED -> {
+                    file.delete()
+                    Log.w(TAG, "Chunk permanently rejected by phone/server, dropped: ${file.name}")
+                    true
+                }
+                null -> {
+                    Log.w(TAG, "Timed out waiting for phone ACK on ${file.name}; keeping in queue")
+                    false
                 }
             }
-        } catch (t: Throwable) {
-            pendingAcks.remove(file.name)
-            Log.w(TAG, "Channel stream failed for ${file.name}: ${t.message}")
+        } finally {
             try {
                 channelClient.close(channel).await()
             } catch (_: Throwable) {
-            }
-            return false
-        }
-
-        try {
-            channelClient.close(channel).await()
-        } catch (_: Throwable) {
-        }
-
-        val outcome = withTimeoutOrNull(ACK_TIMEOUT_MS) { ack.await() }
-        pendingAcks.remove(file.name)
-
-        return when (outcome) {
-            AckOutcome.ACCEPTED -> {
-                file.delete()
-                WearStore.markSynced(context)
-                Log.i(TAG, "Chunk synced and acknowledged: ${file.name}")
-                true
-            }
-            AckOutcome.REJECTED -> {
-                file.delete()
-                Log.w(TAG, "Chunk permanently rejected by phone/server, dropped: ${file.name}")
-                true
-            }
-            null -> {
-                Log.w(TAG, "Timed out waiting for phone ACK on ${file.name}; keeping in queue")
-                false
             }
         }
     }

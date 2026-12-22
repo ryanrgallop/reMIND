@@ -51,12 +51,13 @@ index 79475dcb69..6c3b430317 100644
          getSharedPreferences("FlutterSharedPreferences", MODE_PRIVATE)
 diff --git a/app/android/app/src/main/kotlin/com/friend/ios/wear/WearAudioSyncService.kt b/app/android/app/src/main/kotlin/com/friend/ios/wear/WearAudioSyncService.kt
 new file mode 100644
-index 0000000000..5c34cce97f
+index 0000000000..84ba0eb6f0
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/com/friend/ios/wear/WearAudioSyncService.kt
-@@ -0,0 +1,99 @@
+@@ -0,0 +1,111 @@
 +package com.friend.ios.wear
 +
++import android.net.Uri
 +import android.util.Log
 +import com.google.android.gms.wearable.ChannelClient
 +import com.google.android.gms.wearable.DataEvent
@@ -66,7 +67,6 @@ index 0000000000..5c34cce97f
 +import com.google.android.gms.wearable.Wearable
 +import com.google.android.gms.wearable.WearableListenerService
 +import java.io.File
-+import java.io.FileOutputStream
 +
 +class WearAudioSyncService : WearableListenerService() {
 +    override fun onDataChanged(dataEvents: DataEventBuffer) {
@@ -104,50 +104,62 @@ index 0000000000..5c34cce97f
 +            return
 +        }
 +        val filename = path.removePrefix(WearBridgeStore.PATH_AUDIO_CHUNK_PREFIX)
++        val appContext = applicationContext
++        val channelClient = Wearable.getChannelClient(appContext)
 +        if (!WearBridgeStore.isValidChunkName(filename)) {
 +            Log.w(TAG, "Ignoring invalid watch chunk filename: $filename")
-+            Wearable.getChannelClient(applicationContext).close(channel)
++            channelClient.close(channel)
 +            return
 +        }
 +
-+        val nodeId = channel.nodeId
-+        val appContext = applicationContext
-+        val channelClient = Wearable.getChannelClient(appContext)
-+        channelClient.getInputStream(channel)
-+            .addOnSuccessListener(WearBridgeStore.ioExecutor) { inputStream ->
-+                val dir = WearBridgeStore.inboxDir(appContext)
-+                val partFile = File(dir, "$filename.part")
-+                val targetFile = File(dir, filename)
-+                try {
-+                    inputStream.use { input ->
-+                        FileOutputStream(partFile).use { output ->
-+                            val buf = ByteArray(16 * 1024)
-+                            while (true) {
-+                                val read = input.read(buf)
-+                                if (read <= 0) break
-+                                output.write(buf, 0, read)
-+                            }
-+                            output.flush()
-+                        }
-+                    }
-+                    if (targetFile.exists()) targetFile.delete()
-+                    if (partFile.length() > 0L && partFile.renameTo(targetFile)) {
-+                        Log.i(TAG, "Received watch chunk ${targetFile.name} (${targetFile.length()} bytes)")
-+                        WearBridgeStore.uploadFileAndAck(appContext, nodeId, targetFile)
-+                    } else {
-+                        partFile.delete()
-+                    }
-+                } catch (t: Throwable) {
-+                    Log.e(TAG, "Failed receiving watch chunk $filename: ${t.message}", t)
-+                    partFile.delete()
-+                } finally {
-+                    channelClient.close(channel)
-+                }
-+            }
++        WearBridgeStore.sweepStaleStaging(appContext)
++        val partFile = File(WearBridgeStore.stagingDir(appContext), "${filename}.${System.nanoTime()}.part")
++        WearBridgeStore.registerPendingReceive(channel, channel.nodeId, filename, partFile)
++
++        // Non-blocking GMS native file receive: avoids blocking a Java thread on a stalled Bluetooth pipe.
++        channelClient.receiveFile(channel, Uri.fromFile(partFile), false)
 +            .addOnFailureListener { e ->
-+                Log.e(TAG, "getInputStream failed for $filename: ${e.message}")
++                Log.e(TAG, "receiveFile failed for $filename: ${e.message}")
++                WearBridgeStore.takePendingReceive(channel)?.partFile?.delete()
++                partFile.delete()
 +                channelClient.close(channel)
 +            }
++    }
++
++    override fun onInputClosed(channel: ChannelClient.Channel, closeReason: Int, appSpecificErrorCode: Int) {
++        val appContext = applicationContext
++        val pending = WearBridgeStore.takePendingReceive(channel)
++        Wearable.getChannelClient(appContext).close(channel)
++        if (pending == null) {
++            return
++        }
++
++        val normalClose = closeReason == ChannelClient.ChannelCallback.CLOSE_REASON_NORMAL
++        if (!normalClose) {
++            Log.w(
++                TAG,
++                "Watch chunk ${pending.filename} closed abnormally (reason=$closeReason err=$appSpecificErrorCode); dropping partial file",
++            )
++            pending.partFile.delete()
++            return
++        }
++
++        if (!pending.partFile.exists() || pending.partFile.length() <= 0L) {
++            Log.w(TAG, "Watch chunk ${pending.filename} arrived empty; dropping")
++            pending.partFile.delete()
++            return
++        }
++
++        WearBridgeStore.commitReceivedChunk(appContext, pending.nodeId, pending.filename, pending.partFile)
++    }
++
++    override fun onChannelClosed(channel: ChannelClient.Channel, closeReason: Int, appSpecificErrorCode: Int) {
++        val pending = WearBridgeStore.takePendingReceive(channel) ?: return
++        Log.w(
++            TAG,
++            "Channel closed before input completion for ${pending.filename} (reason=$closeReason err=$appSpecificErrorCode); cleaning partial file",
++        )
++        pending.partFile.delete()
 +    }
 +
 +    companion object {
@@ -156,14 +168,15 @@ index 0000000000..5c34cce97f
 +}
 diff --git a/app/android/app/src/main/kotlin/com/friend/ios/wear/WearBridgeStore.kt b/app/android/app/src/main/kotlin/com/friend/ios/wear/WearBridgeStore.kt
 new file mode 100644
-index 0000000000..17ddb28aab
+index 0000000000..18f7b06e06
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/com/friend/ios/wear/WearBridgeStore.kt
-@@ -0,0 +1,247 @@
+@@ -0,0 +1,318 @@
 +package com.friend.ios.wear
 +
 +import android.content.Context
 +import android.util.Log
++import com.google.android.gms.wearable.ChannelClient
 +import com.google.android.gms.wearable.Wearable
 +import okhttp3.MediaType.Companion.toMediaType
 +import okhttp3.MultipartBody
@@ -173,8 +186,6 @@ index 0000000000..17ddb28aab
 +import org.json.JSONObject
 +import java.io.File
 +import java.util.concurrent.ConcurrentHashMap
-+import java.util.concurrent.ExecutorService
-+import java.util.concurrent.Executors
 +import java.util.concurrent.TimeUnit
 +import java.util.concurrent.atomic.AtomicReference
 +
@@ -186,6 +197,7 @@ index 0000000000..17ddb28aab
 +    private const val KEY_NODE_NAME = "last_watch_node_name"
 +    private const val KEY_BASE_URL = "auth_base_url"
 +    private const val KEY_ACCESS_TOKEN = "auth_access_token"
++    private const val STALE_STAGING_MS = 10 * 60 * 1000L
 +
 +    const val PATH_STATE = "/remind/state"
 +    const val PATH_CONFIG_DATA = "/remind/config"
@@ -201,20 +213,29 @@ index 0000000000..17ddb28aab
 +    private val BIN_PATTERN = Regex("""^audio_wear_[a-z0-9_]+_\d+\.bin$""")
 +    private val OCTET_STREAM = "application/octet-stream".toMediaType()
 +
++    data class PendingReceive(
++        val nodeId: String,
++        val filename: String,
++        val partFile: File,
++        val openedAtMs: Long = System.currentTimeMillis(),
++    )
++
++    private data class PostResult(
++        val code: Int,
++        val bodySnippet: String = "",
++    )
++
 +    private val httpClient: OkHttpClient by lazy {
 +        OkHttpClient.Builder()
 +            .connectTimeout(15, TimeUnit.SECONDS)
-+            .readTimeout(60, TimeUnit.SECONDS)
++            .readTimeout(30, TimeUnit.SECONDS)
 +            .writeTimeout(60, TimeUnit.SECONDS)
 +            .build()
 +    }
 +
-+    // Process-lifetime executor: GMS unbinds WearableListenerService right after
-+    // onChannelOpened returns, so tying I/O to the service lifecycle kills uploads mid-flight.
-+    val ioExecutor: ExecutorService = Executors.newSingleThreadExecutor()
-+
 +    private val eventListener = AtomicReference<((Map<String, Any?>) -> Unit)?>(null)
-+    private val inFlightUploads = ConcurrentHashMap.newKeySet<String>()
++    private val pendingReceives = ConcurrentHashMap<String, PendingReceive>()
++    private val uploadLock = Any()
 +
 +    fun setEventListener(listener: ((Map<String, Any?>) -> Unit)?) {
 +        eventListener.set(listener)
@@ -226,7 +247,78 @@ index 0000000000..17ddb28aab
 +
 +    fun inboxDir(context: Context): File = File(context.filesDir, "wear_inbox").apply { mkdirs() }
 +
++    fun stagingDir(context: Context): File = File(context.filesDir, "wear_staging").apply { mkdirs() }
++
 +    fun isValidChunkName(name: String): Boolean = BIN_PATTERN.matches(name)
++
++    private fun channelKey(channel: ChannelClient.Channel): String = "${channel.nodeId}|${channel.path}"
++
++    fun registerPendingReceive(
++        channel: ChannelClient.Channel,
++        nodeId: String,
++        filename: String,
++        partFile: File,
++    ) {
++        val prev = pendingReceives.put(
++            channelKey(channel),
++            PendingReceive(nodeId = nodeId, filename = filename, partFile = partFile),
++        )
++        if (prev != null && prev.partFile != partFile) {
++            prev.partFile.delete()
++        }
++    }
++
++    fun takePendingReceive(channel: ChannelClient.Channel): PendingReceive? =
++        pendingReceives.remove(channelKey(channel))
++
++    fun sweepStaleStaging(context: Context) {
++        val cutoff = System.currentTimeMillis() - STALE_STAGING_MS
++        val activeFiles = pendingReceives.values.map { it.partFile.name }.toSet()
++        stagingDir(context).listFiles().orEmpty().forEach { file ->
++            if (file.isFile && file.name !in activeFiles && file.lastModified() < cutoff) {
++                file.delete()
++            }
++        }
++    }
++
++    /**
++     * Atomically commits a completed watch transfer into `wear_inbox`, immediately ACKs the watch
++     * so Bluetooth handoff never blocks on Tailscale/auth/backend availability, and schedules
++     * WorkManager to upload the inbox asynchronously.
++     */
++    fun commitReceivedChunk(context: Context, nodeId: String, filename: String, partFile: File): Boolean {
++        val appContext = context.applicationContext
++        val targetFile = File(inboxDir(appContext), filename)
++        val moved = try {
++            if (targetFile.exists()) targetFile.delete()
++            if (partFile.renameTo(targetFile)) {
++                true
++            } else {
++                partFile.copyTo(targetFile, overwrite = true)
++                partFile.delete()
++                targetFile.exists() && targetFile.length() > 0L
++            }
++        } catch (t: Throwable) {
++            Log.e(TAG, "Failed moving staged chunk $filename into wear_inbox: ${t.message}", t)
++            partFile.delete()
++            false
++        }
++        if (!moved) return false
++
++        Log.i(TAG, "Received watch chunk ${targetFile.name} (${targetFile.length()} bytes); ACKing watch")
++        if (nodeId.isNotEmpty()) {
++            sendAck(appContext, nodeId, filename, accepted = true)
++        }
++        emitEvent(
++            mapOf(
++                "type" to "chunkReceived",
++                "filename" to filename,
++                "pendingInboxCount" to pendingInboxFiles(appContext).size,
++            ),
++        )
++        WearInboxUploadWorker.enqueueOnChunkReceived(appContext)
++        return true
++    }
 +
 +    fun saveWatchState(context: Context, nodeId: String, stateJson: String) {
 +        val deviceName = try {
@@ -284,56 +376,41 @@ index 0000000000..17ddb28aab
 +
 +    enum class UploadOutcome { ACCEPTED, REJECTED, RETRY_LATER }
 +
-+    fun uploadFileAndAck(context: Context, nodeId: String?, file: File): UploadOutcome {
-+        if (!inFlightUploads.add(file.name)) {
-+            return UploadOutcome.RETRY_LATER
-+        }
-+        try {
-+            if (!file.exists() || file.length() <= 0L) {
-+                return UploadOutcome.REJECTED
-+            }
-+            val outcome = uploadToServer(context, file)
-+            when (outcome) {
++    fun drainInbox(context: Context): Int = synchronized(uploadLock) {
++        val appContext = context.applicationContext
++        var uploaded = 0
++        for (file in pendingInboxFiles(appContext)) {
++            if (!file.exists() || file.length() <= 0L) continue
++            when (uploadToServer(appContext, file)) {
 +                UploadOutcome.ACCEPTED -> {
 +                    file.delete()
-+                    if (!nodeId.isNullOrEmpty()) {
-+                        sendAck(context, nodeId, file.name, accepted = true)
-+                    }
++                    uploaded++
 +                    emitEvent(
 +                        mapOf(
 +                            "type" to "chunkUploaded",
 +                            "filename" to file.name,
-+                            "pendingInboxCount" to pendingInboxFiles(context).size,
++                            "pendingInboxCount" to pendingInboxFiles(appContext).size,
 +                        ),
 +                    )
 +                }
 +                UploadOutcome.REJECTED -> {
 +                    file.delete()
-+                    if (!nodeId.isNullOrEmpty()) {
-+                        sendAck(context, nodeId, file.name, accepted = false)
-+                    }
++                    Log.w(TAG, "Dropped permanently rejected chunk ${file.name} from phone inbox")
++                    emitEvent(
++                        mapOf(
++                            "type" to "chunkUploaded",
++                            "filename" to file.name,
++                            "pendingInboxCount" to pendingInboxFiles(appContext).size,
++                        ),
++                    )
 +                }
 +                UploadOutcome.RETRY_LATER -> {
 +                    Log.w(TAG, "Deferred upload for ${file.name}; keeping in phone inbox")
++                    break
 +                }
 +            }
-+            return outcome
-+        } finally {
-+            inFlightUploads.remove(file.name)
 +        }
-+    }
-+
-+    fun drainInbox(context: Context, nodeId: String? = null): Int {
-+        var uploaded = 0
-+        for (file in pendingInboxFiles(context)) {
-+            val outcome = uploadFileAndAck(context, nodeId ?: lastNodeId(context), file)
-+            if (outcome == UploadOutcome.ACCEPTED) {
-+                uploaded++
-+            } else if (outcome == UploadOutcome.RETRY_LATER) {
-+                break
-+            }
-+        }
-+        return uploaded
++        uploaded
 +    }
 +
 +    private fun uploadToServer(context: Context, file: File): UploadOutcome {
@@ -351,8 +428,8 @@ index 0000000000..17ddb28aab
 +            return UploadOutcome.RETRY_LATER
 +        }
 +
-+        val code = postChunk(baseUrl, token, file)
-+        if (code == 401) {
++        val res = postChunk(baseUrl, token, file)
++        if (res.code == 401) {
 +            // Flutter AuthService is the sole owner of rotating single-use refresh tokens.
 +            emitEvent(
 +                mapOf(
@@ -363,14 +440,19 @@ index 0000000000..17ddb28aab
 +            return UploadOutcome.RETRY_LATER
 +        }
 +
-+        return when (code) {
++        if (res.code == 409 && res.bodySnippet.contains("sync_content_in_progress", ignoreCase = true)) {
++            Log.i(TAG, "POST v2/sync-local-files ${file.name} already processing on server (409); treating as accepted")
++            return UploadOutcome.ACCEPTED
++        }
++
++        return when (res.code) {
 +            in 200..299 -> UploadOutcome.ACCEPTED
 +            400, 413, 415, 422 -> UploadOutcome.REJECTED
 +            else -> UploadOutcome.RETRY_LATER
 +        }
 +    }
 +
-+    private fun postChunk(baseUrl: String, token: String, file: File): Int {
++    private fun postChunk(baseUrl: String, token: String, file: File): PostResult {
 +        val body = MultipartBody.Builder()
 +            .setType(MultipartBody.FORM)
 +            .addFormDataPart("files", file.name, file.asRequestBody(OCTET_STREAM))
@@ -386,19 +468,20 @@ index 0000000000..17ddb28aab
 +            httpClient.newCall(req).execute().use { resp ->
 +                if (resp.isSuccessful) {
 +                    Log.i(TAG, "POST v2/sync-local-files ${file.name} -> HTTP ${resp.code}")
++                    PostResult(resp.code)
 +                } else {
 +                    val snippet = resp.body?.string().orEmpty().take(240)
 +                    Log.w(TAG, "POST v2/sync-local-files ${file.name} -> HTTP ${resp.code}: $snippet")
++                    PostResult(resp.code, snippet)
 +                }
-+                resp.code
 +            }
 +        } catch (t: Throwable) {
 +            Log.w(TAG, "Upload exception for ${file.name}: ${t.message}")
-+            -1
++            PostResult(-1, t.message.orEmpty())
 +        }
 +    }
 +
-+    private fun sendAck(context: Context, nodeId: String, filename: String, accepted: Boolean) {
++    fun sendAck(context: Context, nodeId: String, filename: String, accepted: Boolean) {
 +        val path = (if (accepted) PATH_AUDIO_ACK_PREFIX else PATH_AUDIO_REJECT_PREFIX) + filename
 +        Wearable.getMessageClient(context)
 +            .sendMessage(nodeId, path, ByteArray(0))
@@ -409,10 +492,10 @@ index 0000000000..17ddb28aab
 +}
 diff --git a/app/android/app/src/main/kotlin/com/friend/ios/wear/WearCompanionPlugin.kt b/app/android/app/src/main/kotlin/com/friend/ios/wear/WearCompanionPlugin.kt
 new file mode 100644
-index 0000000000..9fb9c6cd64
+index 0000000000..ac63c48675
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/com/friend/ios/wear/WearCompanionPlugin.kt
-@@ -0,0 +1,161 @@
+@@ -0,0 +1,165 @@
 +package com.friend.ios.wear
 +
 +import android.content.Context
@@ -454,7 +537,9 @@ index 0000000000..9fb9c6cd64
 +            "stopWatchRecording" -> sendCommandToWatch(WearBridgeStore.PATH_CMD_STOP, ByteArray(0), result)
 +            "syncWatchNow" -> {
 +                sendCommandToWatch(WearBridgeStore.PATH_CMD_SYNC, ByteArray(0), result)
-+                WearBridgeStore.ioExecutor.execute { WearBridgeStore.drainInbox(context) }
++                if (WearBridgeStore.pendingInboxFiles(context).isNotEmpty()) {
++                    WearInboxUploadWorker.enqueueImmediate(context)
++                }
 +            }
 +            "setWatchConfig" -> {
 +                val uploadOnly = call.argument<Boolean>("uploadOnlyOnCharger")
@@ -483,7 +568,9 @@ index 0000000000..9fb9c6cd64
 +                val baseUrl = call.argument<String>("baseUrl").orEmpty()
 +                val accessToken = call.argument<String>("accessToken").orEmpty()
 +                WearBridgeStore.saveAuthContext(context, baseUrl, accessToken)
-+                WearBridgeStore.ioExecutor.execute { WearBridgeStore.drainInbox(context) }
++                if (WearBridgeStore.pendingInboxFiles(context).isNotEmpty()) {
++                    WearInboxUploadWorker.enqueueImmediate(context)
++                }
 +                pingConnectedWatch()
 +                result.success(true)
 +            }
@@ -571,6 +658,77 @@ index 0000000000..9fb9c6cd64
 +            MethodChannel(messenger, METHOD_CHANNEL).setMethodCallHandler(plugin)
 +            EventChannel(messenger, EVENT_CHANNEL).setStreamHandler(plugin)
 +            return plugin
++        }
++    }
++}
+diff --git a/app/android/app/src/main/kotlin/com/friend/ios/wear/WearInboxUploadWorker.kt b/app/android/app/src/main/kotlin/com/friend/ios/wear/WearInboxUploadWorker.kt
+new file mode 100644
+index 0000000000..e2dc33ce93
+--- /dev/null
++++ b/app/android/app/src/main/kotlin/com/friend/ios/wear/WearInboxUploadWorker.kt
+@@ -0,0 +1,65 @@
++package com.friend.ios.wear
++
++import android.content.Context
++import android.util.Log
++import androidx.work.BackoffPolicy
++import androidx.work.Constraints
++import androidx.work.CoroutineWorker
++import androidx.work.ExistingWorkPolicy
++import androidx.work.NetworkType
++import androidx.work.OneTimeWorkRequestBuilder
++import androidx.work.WorkManager
++import androidx.work.WorkerParameters
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.withContext
++import java.util.concurrent.TimeUnit
++
++/**
++ * Decoupled background uploader that drains chunks already durably stored in `wear_inbox`
++ * to `/v2/sync-local-files`. Completely isolated from Wear OS Bluetooth channel I/O.
++ */
++class WearInboxUploadWorker(
++    appContext: Context,
++    params: WorkerParameters,
++) : CoroutineWorker(appContext, params) {
++
++    override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
++        val pendingBefore = WearBridgeStore.pendingInboxFiles(applicationContext).size
++        if (pendingBefore == 0) {
++            return@withContext Result.success()
++        }
++        Log.i(TAG, "WearInboxUploadWorker starting (pending=$pendingBefore attempt=$runAttemptCount)")
++        val uploaded = WearBridgeStore.drainInbox(applicationContext)
++        val remaining = WearBridgeStore.pendingInboxFiles(applicationContext).size
++        Log.i(TAG, "WearInboxUploadWorker finished (uploaded=$uploaded remaining=$remaining)")
++        if (remaining == 0) {
++            Result.success()
++        } else {
++            Result.retry()
++        }
++    }
++
++    companion object {
++        private const val TAG = "RemindWearInboxWorker"
++        private const val WORK_NAME = "remind_wear_inbox_upload"
++
++        private fun buildRequest() = OneTimeWorkRequestBuilder<WearInboxUploadWorker>()
++            .setConstraints(
++                Constraints.Builder()
++                    .setRequiredNetworkType(NetworkType.CONNECTED)
++                    .build(),
++            )
++            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
++            .build()
++
++        fun enqueueOnChunkReceived(context: Context) {
++            WorkManager.getInstance(context.applicationContext)
++                .enqueueUniqueWork(WORK_NAME, ExistingWorkPolicy.APPEND_OR_REPLACE, buildRequest())
++        }
++
++        fun enqueueImmediate(context: Context) {
++            WorkManager.getInstance(context.applicationContext)
++                .enqueueUniqueWork(WORK_NAME, ExistingWorkPolicy.REPLACE, buildRequest())
 +        }
 +    }
 +}
@@ -808,10 +966,10 @@ index 6976267021..f4cc0ba620 100644
          else
 diff --git a/app/lib/providers/wear_device_provider.dart b/app/lib/providers/wear_device_provider.dart
 new file mode 100644
-index 0000000000..fd2e33cfa1
+index 0000000000..30b6a113f5
 --- /dev/null
 +++ b/app/lib/providers/wear_device_provider.dart
-@@ -0,0 +1,431 @@
+@@ -0,0 +1,436 @@
 +import 'dart:async';
 +import 'dart:convert';
 +import 'dart:io';
@@ -877,6 +1035,8 @@ index 0000000000..fd2e33cfa1
 +  bool get vadEnabled => _vadEnabled;
 +  bool get configPendingSync => _configPendingSync;
 +  int get queuedChunks => _queuedChunks + _pendingInboxCount;
++  int get watchQueuedChunks => _queuedChunks;
++  int get pendingInboxCount => _pendingInboxCount;
 +  int get queuedBytes => _queuedBytes;
 +  bool get isSyncing => _isSyncing;
 +  int get lastSyncAtMs => _lastSyncAtMs;
@@ -946,6 +1106,9 @@ index 0000000000..fd2e33cfa1
 +            _vadEnabled = raw['vadEnabled'] as bool;
 +          }
 +          _configPendingSync = false;
++          notifyListeners();
++        } else if (type == 'chunkReceived') {
++          _pendingInboxCount = (raw['pendingInboxCount'] as num?)?.toInt() ?? _pendingInboxCount;
 +          notifyListeners();
 +        } else if (type == 'chunkUploaded') {
 +          _pendingInboxCount = (raw['pendingInboxCount'] as num?)?.toInt() ?? 0;
@@ -1245,10 +1408,10 @@ index 0000000000..fd2e33cfa1
 +}
 diff --git a/app/lib/ui/selfhost/wear_device_sheet.dart b/app/lib/ui/selfhost/wear_device_sheet.dart
 new file mode 100644
-index 0000000000..fcdd787d4a
+index 0000000000..c9e957bc77
 --- /dev/null
 +++ b/app/lib/ui/selfhost/wear_device_sheet.dart
-@@ -0,0 +1,298 @@
+@@ -0,0 +1,302 @@
 +import 'dart:async';
 +
 +import 'package:flutter/material.dart';
@@ -1453,7 +1616,11 @@ index 0000000000..fcdd787d4a
 +                OmiSettingsRow(
 +                  leading: const Icon(Icons.sync_rounded),
 +                  title: wear.queuedChunks > 0 ? 'Sync watch buffer (${wear.queuedChunks})' : 'Watch buffer synced',
-+                  subtitle: wear.isSyncing ? 'Transferring over Bluetooth...' : 'Tap to drain queued chunks now',
++                  subtitle: wear.isSyncing
++                      ? 'Transferring over Bluetooth...'
++                      : (wear.pendingInboxCount > 0 && wear.watchQueuedChunks == 0
++                          ? '${wear.pendingInboxCount} on phone · waiting to upload'
++                          : 'Tap to drain queued chunks now'),
 +                  onTap: wear.isSyncing ? null : () => unawaited(wear.syncWatchNow()),
 +                ),
 +              ],

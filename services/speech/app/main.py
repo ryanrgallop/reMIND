@@ -5,6 +5,8 @@ import functools
 import logging
 import math
 import time
+import urllib.error
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from typing import Any, Dict, Optional
@@ -114,6 +116,55 @@ def create_app(config: Optional[SpeechConfig] = None) -> FastAPI:
         if load_error is not None:
             body["error"] = load_error
         return JSONResponse(status_code=200 if ready else 503, content=body)
+
+    def _probe_external_stt_sync() -> tuple[bool, Optional[str]]:
+        base = cfg.stt_external_url.rstrip("/")
+        if not base:
+            return False, "STT_EXTERNAL_URL not configured"
+        candidates = [f"{base}/health"]
+        if base.endswith("/v1"):
+            candidates.append(f"{base}/models")
+        else:
+            candidates.append(f"{base}/v1/models")
+        headers = {}
+        if cfg.stt_external_api_key:
+            headers["Authorization"] = f"Bearer {cfg.stt_external_api_key}"
+        last_err = "unreachable"
+        for url in candidates:
+            req = urllib.request.Request(url, method="GET", headers=headers)
+            try:
+                with urllib.request.urlopen(req, timeout=3.0) as resp:
+                    if 200 <= resp.status < 500:
+                        return True, None
+                    last_err = f"http_{resp.status}"
+            except urllib.error.HTTPError as exc:
+                if exc.code < 500:
+                    return True, None
+                last_err = f"http_{exc.code}"
+            except Exception as exc:
+                last_err = f"{type(exc).__name__}: {exc}"
+        return False, last_err
+
+    @app.get("/ready")
+    async def ready_probe() -> JSONResponse:
+        stt_ok = (not cfg.mounts_stt) or (transcriber is not None and transcriber.ready)
+        lid_ok = (not cfg.mounts_lid) or (lid is not None and lid.ready)
+        emb_ok = (not cfg.mounts_embedding) or (embedder is not None and embedder.ready)
+        local_ready = (load_error is None) and stt_ok and lid_ok and emb_ok
+        if not local_ready:
+            return JSONResponse(
+                status_code=503,
+                content={"ready": False, "error": load_error or "local_models_loading"},
+            )
+        if cfg.mounts_stt and cfg.stt_mode == "external":
+            loop = asyncio.get_running_loop()
+            upstream_ok, err = await loop.run_in_executor(None, _probe_external_stt_sync)
+            if not upstream_ok:
+                return JSONResponse(
+                    status_code=503,
+                    content={"ready": False, "stt_mode": "external", "error": err},
+                )
+        return JSONResponse(status_code=200, content={"ready": True, "stt_mode": cfg.stt_mode})
 
     if cfg.mounts_stt:
         assert transcriber is not None

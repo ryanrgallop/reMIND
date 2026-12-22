@@ -414,3 +414,261 @@ def test_desktop_asgi_shim_uses_selfhost_firebase_bridge(monkeypatch: pytest.Mon
     enabled["value"] = False
     fake_desktop_backend._initialize_firebase_admin()
     assert calls == [("orig", None)]
+
+
+class _FakeRedisPipeline:
+    def __init__(self, r: "_FakeRedis") -> None:
+        self._r = r
+        self._ops: list[tuple[str, tuple, dict]] = []
+
+    def __getattr__(self, name: str):
+        def _record(*args, **kwargs):
+            self._ops.append((name, args, kwargs))
+            return self
+        return _record
+
+    def execute(self) -> list[object]:
+        return [getattr(self._r, name)(*args, **kwargs) for name, args, kwargs in self._ops]
+
+
+class _FakeRedis:
+    def __init__(self) -> None:
+        self.hashes: dict[str, dict[str, str]] = {}
+        self.zsets: dict[str, dict[str, float]] = {}
+
+    def pipeline(self) -> _FakeRedisPipeline:
+        return _FakeRedisPipeline(self)
+
+    def hset(self, key: str, field: str, value: str) -> int:
+        self.hashes.setdefault(key, {})[field] = value
+        return 1
+
+    def hget(self, key: str, field: str) -> str | None:
+        return self.hashes.get(key, {}).get(field)
+
+    def hdel(self, key: str, field: str) -> int:
+        return 1 if self.hashes.get(key, {}).pop(field, None) is not None else 0
+
+    def hexists(self, key: str, field: str) -> bool:
+        return field in self.hashes.get(key, {})
+
+    def hgetall(self, key: str) -> dict[str, str]:
+        return dict(self.hashes.get(key, {}))
+
+    def hlen(self, key: str) -> int:
+        return len(self.hashes.get(key, {}))
+
+    def zadd(self, key: str, mapping: dict[str, float]) -> int:
+        zs = self.zsets.setdefault(key, {})
+        for k, v in mapping.items():
+            zs[k] = float(v)
+        return len(mapping)
+
+    def zrem(self, key: str, member: str) -> int:
+        return 1 if self.zsets.get(key, {}).pop(member, None) is not None else 0
+
+    def zscore(self, key: str, member: str) -> float | None:
+        return self.zsets.get(key, {}).get(member)
+
+    def zcard(self, key: str) -> int:
+        return len(self.zsets.get(key, {}))
+
+    def zremrangebyscore(self, key: str, min_score: object, max_score: float) -> int:
+        zs = self.zsets.get(key, {})
+        to_del = [k for k, v in zs.items() if v <= float(max_score)]
+        for k in to_del:
+            del zs[k]
+        return len(to_del)
+
+    def zrange(self, key: str, start: int, end: int, *, withscores: bool = False) -> list:
+        items = sorted(self.zsets.get(key, {}).items(), key=lambda kv: (kv[1], kv[0]))
+        sliced = items[start : (None if end < 0 else end + 1)]
+        return sliced if withscores else [k for k, _ in sliced]
+
+    def zrangebyscore(self, key: str, min_score: object, max_score: float, *, start: int = 0, num: int = 1) -> list[str]:
+        items = sorted(
+            ((k, v) for k, v in self.zsets.get(key, {}).items() if v <= float(max_score)),
+            key=lambda kv: (kv[1], kv[0]),
+        )
+        return [k for k, _ in items[start : start + num]]
+
+
+def _install_fake_google_exceptions(monkeypatch: pytest.MonkeyPatch):
+    fake_exc = types.ModuleType("google.api_core.exceptions")
+    fake_exc.AlreadyExists = type("AlreadyExists", (Exception,), {})
+    fake_exc.NotFound = type("NotFound", (Exception,), {})
+    google_mod = types.ModuleType("google")
+    api_core_mod = types.ModuleType("google.api_core")
+    api_core_mod.exceptions = fake_exc
+    google_mod.api_core = api_core_mod
+    monkeypatch.setitem(sys.modules, "google", google_mod)
+    monkeypatch.setitem(sys.modules, "google.api_core", api_core_mod)
+    monkeypatch.setitem(sys.modules, "google.api_core.exceptions", fake_exc)
+    return fake_exc
+
+
+def _make_fake_task(tasks: local_cloud_tasks.LocalCloudTasks, queue: str, task_id: str, url: str) -> object:
+    return types.SimpleNamespace(
+        name=tasks.task_path("omi-selfhost", "us-local1", queue, task_id),
+        schedule_time=None,
+        http_request=types.SimpleNamespace(
+            url=url,
+            body=json.dumps({"job_id": task_id}).encode("utf-8"),
+            oidc_token=types.SimpleNamespace(
+                audience=url,
+                service_account_email="omi-scheduler@omi-selfhost.iam.gserviceaccount.com",
+            ),
+        ),
+    )
+
+
+def test_local_cloud_tasks_redis_durable_readiness_gate_and_crash_recovery(monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+    import time
+
+    fake_exc = _install_fake_google_exceptions(monkeypatch)
+    monkeypatch.setenv("SYNC_TASKS_PROJECT", "omi-selfhost")
+    monkeypatch.setenv("SYNC_TASKS_LOCATION", "us-local1")
+    monkeypatch.setenv("SYNC_TASKS_QUEUE", "sync-jobs")
+    monkeypatch.setenv("AUDIO_MERGE_TASKS_QUEUE", "audio-merge")
+    monkeypatch.setenv("HOSTED_PARAKEET_API_URL", "http://speech:8080")
+    monkeypatch.setenv("OMI_LLM_GATEWAY_URL", "http://llm-shim:8085")
+    monkeypatch.setattr(local_cloud_tasks, "UNREADY_PROBE_BACKOFF_SECONDS", (0.05,))
+    monkeypatch.setattr(local_cloud_tasks, "READINESS_CACHE_SECONDS", 0.01)
+
+    fake_redis = _FakeRedis()
+    upstream_ready = {"speech": False, "llm": False}
+    delivered: list[tuple[str, int]] = []
+    delivered_ev = threading.Event()
+    merge_ev = threading.Event()
+
+    def probe(url: str) -> tuple[bool, str | None]:
+        if "speech" in url:
+            return (True, None) if upstream_ready["speech"] else (False, "ConnectionRefusedError")
+        return (True, None) if upstream_ready["llm"] else (False, "ConnectionRefusedError")
+
+    def deliver(item: dict) -> tuple[int, bytes]:
+        tid = item["name"].rsplit("/", 1)[-1]
+        delivered.append((tid, item["attempt"]))
+        if tid.startswith("merge-"):
+            merge_ev.set()
+        else:
+            delivered_ev.set()
+        return 200, b'{"status":"done"}'
+
+    tasks = local_cloud_tasks.LocalCloudTasks(
+        b"test-secret",
+        redis_client=fake_redis,
+        probe_fn=probe,
+        deliver_fn=deliver,
+    )
+    try:
+        assert tasks.is_durable is True
+        sync_parent = tasks.queue_path("omi-selfhost", "us-local1", "sync-jobs")
+        merge_parent = tasks.queue_path("omi-selfhost", "us-local1", "audio-merge")
+
+        sync_task = _make_fake_task(tasks, "sync-jobs", "job-1", "http://127.0.0.1:8080/v2/sync-jobs/run")
+        tasks.create_task(parent=sync_parent, task=sync_task)
+        with pytest.raises(fake_exc.AlreadyExists):
+            tasks.create_task(parent=sync_parent, task=sync_task)
+        assert tasks.get_task(name=sync_task.name)["name"] == sync_task.name
+
+        # Audio-merge does not depend on speech/LLM and drains even while both are offline.
+        merge_task = _make_fake_task(tasks, "audio-merge", "merge-1", "http://127.0.0.1:8080/v2/audio-merge-jobs/run")
+        tasks.create_task(parent=merge_parent, task=merge_task)
+        assert merge_ev.wait(timeout=2.0)
+
+        # Sync job stays parked while speech/LLM are offline without burning attempts.
+        time.sleep(0.2)
+        assert all(tid != "job-1" for tid, _ in delivered)
+        assert tasks.queue_stats()["sync-jobs"]["queued"] == 1
+
+        # Bring speech + LLM online -> job drains immediately with attempt=0.
+        upstream_ready["speech"] = True
+        upstream_ready["llm"] = True
+        assert delivered_ev.wait(timeout=2.0)
+        assert ("job-1", 0) in delivered
+        time.sleep(0.05)
+        with pytest.raises(fake_exc.NotFound):
+            tasks.get_task(name=sync_task.name)
+    finally:
+        tasks.close()
+
+    # Simulate crash while a task is inflight -> new LocalCloudTasks instance recovers it from Redis.
+    crash_store = local_cloud_tasks._RedisTaskStore(fake_redis)
+    crash_item = {
+        "name": local_cloud_tasks.LocalCloudTasks.task_path("omi-selfhost", "us-local1", "sync-jobs", "job-crash"),
+        "url": "http://127.0.0.1:8080/v2/sync-jobs/run",
+        "body": b'{"job_id":"job-crash"}',
+        "audience": "http://127.0.0.1:8080/v2/sync-jobs/run",
+        "identity": "omi-scheduler@omi-selfhost.iam.gserviceaccount.com",
+        "attempt": 0,
+        "created_at": time.time(),
+    }
+    assert crash_store.enqueue("sync-jobs", crash_item, time.time() - 1, now=time.time())
+    popped = crash_store.pop_due("sync-jobs", now=time.time())
+    assert popped is not None and crash_store.stats("sync-jobs")["inflight"] == 1
+
+    recovered_ev = threading.Event()
+    tasks2 = local_cloud_tasks.LocalCloudTasks(
+        b"test-secret",
+        redis_client=fake_redis,
+        probe_fn=lambda _u: (True, None),
+        deliver_fn=lambda item: (recovered_ev.set() or 200, b'{"status":"done"}'),
+    )
+    try:
+        assert recovered_ev.wait(timeout=2.0)
+    finally:
+        tasks2.close()
+
+
+def test_local_cloud_tasks_midflight_outage_does_not_burn_attempt(monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+    import time
+
+    _install_fake_google_exceptions(monkeypatch)
+    monkeypatch.setenv("SYNC_TASKS_PROJECT", "omi-selfhost")
+    monkeypatch.setenv("SYNC_TASKS_LOCATION", "us-local1")
+    monkeypatch.setenv("SYNC_TASKS_QUEUE", "sync-jobs")
+    monkeypatch.setenv("SYNC_TASKS_MAX_ATTEMPTS", "2")
+    monkeypatch.setenv("HOSTED_PARAKEET_API_URL", "http://speech:8080")
+    monkeypatch.setenv("OMI_LLM_GATEWAY_URL", "http://llm-shim:8085")
+    monkeypatch.setattr(local_cloud_tasks, "UNREADY_PROBE_BACKOFF_SECONDS", (0.05,))
+    monkeypatch.setattr(local_cloud_tasks, "READINESS_CACHE_SECONDS", 0.01)
+
+    fake_redis = _FakeRedis()
+    state = {"ready": True, "calls": 0}
+    attempts_seen: list[int] = []
+    done_ev = threading.Event()
+
+    def probe(_url: str) -> tuple[bool, str | None]:
+        return (True, None) if state["ready"] else (False, "http_503")
+
+    def deliver(item: dict) -> tuple[int, bytes]:
+        state["calls"] += 1
+        attempts_seen.append(item["attempt"])
+        if state["calls"] == 1:
+            # Upstream drops mid-flight while the task is running.
+            state["ready"] = False
+            return 500, b'{"status":"retry"}'
+        done_ev.set()
+        return 200, b'{"status":"done"}'
+
+    tasks = local_cloud_tasks.LocalCloudTasks(
+        b"test-secret",
+        redis_client=fake_redis,
+        probe_fn=probe,
+        deliver_fn=deliver,
+    )
+    try:
+        parent = tasks.queue_path("omi-selfhost", "us-local1", "sync-jobs")
+        t = _make_fake_task(tasks, "sync-jobs", "job-midflight", "http://127.0.0.1:8080/v2/sync-jobs/run")
+        tasks.create_task(parent=parent, task=t)
+        time.sleep(0.2)
+        assert attempts_seen == [0]
+        state["ready"] = True
+        assert done_ev.wait(timeout=2.0)
+        # Second delivery still ran with attempt=0 because mid-flight outage did not consume a retry.
+        assert attempts_seen == [0, 0]
+    finally:
+        tasks.close()

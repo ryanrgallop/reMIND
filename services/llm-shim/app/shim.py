@@ -692,6 +692,28 @@ class ShimHandler(BaseHTTPRequestHandler):
             headers["Authorization"] = f"Bearer {api_key}"
         return headers
 
+    def _probe_upstream_llm(self) -> tuple[bool, str | None]:
+        base = self.server.cfg.llm_base_url.rstrip("/")
+        if not base:
+            return False, "LLM_BASE_URL not configured"
+        url = f"{base}/models"
+        req = urllib.request.Request(
+            url,
+            method="GET",
+            headers=self._upstream_headers(self.server.cfg.llm_api_key),
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=3.0) as resp:
+                if resp.status < 500:
+                    return True, None
+                return False, f"http_{resp.status}"
+        except urllib.error.HTTPError as exc:
+            if exc.code < 500:
+                return True, None
+            return False, f"http_{exc.code}"
+        except Exception as exc:
+            return False, f"{type(exc).__name__}: {exc}"
+
     def do_GET(self) -> None:
         path = self._clean_path()
         if path in ("/health", "/v1/health"):
@@ -701,6 +723,15 @@ class ShimHandler(BaseHTTPRequestHandler):
                 "embed_model": self.server.cfg.embed_model or None,
             }
             return self._send(200, json.dumps(payload).encode("utf-8"))
+
+        if path in ("/ready", "/v1/ready"):
+            ready, err = self._probe_upstream_llm()
+            payload = {
+                "ready": ready,
+                "llm_model": self.server.cfg.llm_model or None,
+                **({"error": err} if err else {}),
+            }
+            return self._send(200 if ready else 503, json.dumps(payload).encode("utf-8"))
 
         if path in ("/models", "/v1/models"):
             models: list[dict[str, Any]] = []
