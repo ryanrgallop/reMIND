@@ -1,0 +1,149 @@
+diff --git a/backend/database/users.py b/backend/database/users.py
+index 84505beed3..2c450f22d7 100644
+--- a/backend/database/users.py
++++ b/backend/database/users.py
+@@ -59,6 +59,7 @@ from models.users import (
+     LOCATION_CONTEXT_PURPOSE,
+     LocationContextConsent,
+     LocationContextConsentStatus,
++    PlanLimits,
+     Subscription,
+     PlanType,
+     SubscriptionStatus,
+@@ -1866,7 +1867,27 @@ def _s4_subscription_read(uid: str, variant: str, fetch) -> Subscription:
+     return subscription
+ 
+ 
++def _selfhost_unlimited_subscription() -> Subscription:
++    return Subscription(
++        plan=PlanType.unlimited,
++        status=SubscriptionStatus.active,
++        limits=PlanLimits(
++            transcription_seconds=None,
++            words_transcribed=None,
++            insights_gained=None,
++            chat_questions_per_month=None,
++            chat_cost_usd_per_month=None,
++        ),
++    )
++
++
+ def get_user_subscription(uid: str, *, firestore_client: Any | None = None, read_only: bool = False) -> Subscription:
++    from utils import selfhost_auth
++
++    if selfhost_auth.is_unlimited_selfhost_user(uid):
++        subscription = _selfhost_unlimited_subscription()
++        observe_subscription(uid, subscription)
++        return subscription
+     if not lever_enabled('subscription_cache', uid) and not lever_enabled('request_read_dedupe', uid):
+         return _s4_get_user_subscription_uncached(uid, firestore_client=firestore_client, read_only=read_only)
+     variant = f'subscription:{bool(read_only)}:{plane_id(firestore_client or db)}'
+@@ -1909,6 +1930,13 @@ def _s4_get_user_subscription_uncached(
+     # Imported here, not at module scope: utils.subscription imports this module, so a
+     # module-level import makes utils.subscription unimportable on its own (see
+     # get_user_valid_subscription, which defers the same import for the same reason).
++    from utils import selfhost_auth
++
++    if selfhost_auth.is_unlimited_selfhost_user(uid):
++        subscription = _selfhost_unlimited_subscription()
++        observe_subscription(uid, subscription)
++        return subscription
++
+     from utils.subscription import get_default_basic_subscription
+ 
+     default_subscription = get_default_basic_subscription()
+@@ -1926,6 +1954,12 @@ def _s4_get_user_subscription_uncached(
+ 
+ def get_existing_user_subscription(uid: str, *, firestore_client: Any | None = None) -> Optional[Subscription]:
+     """Gets the user's stored subscription without creating a default record."""
++    from utils import selfhost_auth
++
++    if selfhost_auth.is_unlimited_selfhost_user(uid):
++        subscription = _selfhost_unlimited_subscription()
++        observe_subscription(uid, subscription)
++        return subscription
+     user_ref = (firestore_client or db).collection('users').document(uid)
+     user_doc = user_ref.get(['subscription'])
+     if not user_doc.exists:
+@@ -2053,6 +2087,13 @@ def get_user_valid_subscription(
+     # Imported here, not at module scope: utils.subscription imports this module, and a
+     # module-level import back into it forms a cycle that makes utils.subscription raise
+     # ImportError whenever it is the first of the pair to be imported.
++    from utils import selfhost_auth
++
++    if selfhost_auth.is_unlimited_selfhost_user(uid):
++        subscription = _selfhost_unlimited_subscription()
++        observe_subscription(uid, subscription)
++        return subscription
++
+     from utils.subscription import get_default_basic_subscription
+ 
+     if provision:
+diff --git a/backend/tests/unit/test_selfhost_unlimited_data_layer.py b/backend/tests/unit/test_selfhost_unlimited_data_layer.py
+new file mode 100644
+index 0000000000..1c6d515f95
+--- /dev/null
++++ b/backend/tests/unit/test_selfhost_unlimited_data_layer.py
+@@ -0,0 +1,29 @@
++from __future__ import annotations
++
++import pytest
++
++
++def test_selfhost_unlimited_data_layer_unlocks_all_subscription_readers_and_speaker_prompts(
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    monkeypatch.setenv('OMI_AUTH_MODE', 'native')
++    monkeypatch.setenv('OMI_AUTH_JWT_SECRET', 'a' * 48)
++    monkeypatch.setenv('OMI_SELFHOST_UNLIMITED', 'true')
++    monkeypatch.delenv('FIRESTORE_EMULATOR_HOST', raising=False)
++
++    from database import users as users_db
++    from models.users import PlanType, SubscriptionStatus
++    from utils import speaker_permissions
++
++    uid = 'selfhost-user-123'
++    for sub in (
++        users_db.get_user_subscription(uid, read_only=True),
++        users_db.get_existing_user_subscription(uid),
++        users_db.get_user_valid_subscription(uid, provision=False),
++        users_db.get_user_valid_subscription(uid, provision=True),
++    ):
++        assert sub is not None
++        assert sub.plan == PlanType.unlimited
++        assert sub.status == SubscriptionStatus.active
++
++    assert speaker_permissions.named_speaker_prompts_allowed(uid) is True
+diff --git a/backend/utils/selfhost_auth.py b/backend/utils/selfhost_auth.py
+index 3d8464da9d..a63c064f20 100644
+--- a/backend/utils/selfhost_auth.py
++++ b/backend/utils/selfhost_auth.py
+@@ -749,6 +749,11 @@ def register_user(
+             'email': normalized_email,
+             'created_at': datetime.now(timezone.utc),
+         }
++        if is_unlimited_selfhost(environ):
++            profile_doc['subscription'] = {
++                'plan': 'unlimited',
++                'status': 'active',
++            }
+         if clean_name:
+             profile_doc['name'] = clean_name
+         client.collection('users').document(uid).set(profile_doc, merge=True)
+@@ -802,6 +807,16 @@ def login_user(
+     if user.get('disabled'):
+         raise AccountDisabledError('User account is disabled')
+ 
++    if is_unlimited_selfhost(environ):
++        try:
++            profile_ref = client.collection('users').document(str(uid))
++            profile_snap = profile_ref.get()
++            stored_plan = ((profile_snap.to_dict() or {}).get('subscription') or {}).get('plan') if getattr(profile_snap, 'exists', False) else None
++            if stored_plan != 'unlimited':
++                profile_ref.set({'subscription': {'plan': 'unlimited', 'status': 'active'}}, merge=True)
++        except Exception:
++            pass
++
+     return _token_bundle(user, cfg, firestore_client=client)
+ 
+ 
