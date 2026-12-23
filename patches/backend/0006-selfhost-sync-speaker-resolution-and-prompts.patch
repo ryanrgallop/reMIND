@@ -1,0 +1,249 @@
+diff --git a/backend/tests/unit/test_selfhost_sync_speaker_prompts.py b/backend/tests/unit/test_selfhost_sync_speaker_prompts.py
+new file mode 100644
+index 0000000000..1884c64d28
+--- /dev/null
++++ b/backend/tests/unit/test_selfhost_sync_speaker_prompts.py
+@@ -0,0 +1,106 @@
++import importlib
++from datetime import datetime, timedelta, timezone
++from types import SimpleNamespace
++
++from utils.speaker_tag_prompts import selection
++
++NOW = datetime(2026, 9, 24, 12, 0, tzinfo=timezone.utc)
++
++
++def _segment(sid, speaker, start, end, text='hello there how are you doing today', **extra):
++    return {'id': sid, 'speaker_id': speaker, 'start': start, 'end': end, 'text': text, **extra}
++
++
++def _conversation(cid='c1', hours_ago=2, segments=None, **extra):
++    return {
++        'id': cid,
++        'started_at': NOW - timedelta(hours=hours_ago),
++        'status': 'completed',
++        'audio_files': [{'chunk_timestamps': [(NOW - timedelta(hours=hours_ago)).timestamp()], 'duration': 300.0}],
++        'structured': {'title': 'Chat'},
++        'transcript_segments': segments or [],
++        **extra,
++    }
++
++
++def test_uncropped_dense_run_wins_over_longer_cropped_run_for_same_speaker():
++    conv = _conversation(
++        segments=[
++            _segment('long_sparse', 0, 0, 25, text='yeah okay'),
++            _segment('other', 1, 26, 28, text='short reply'),
++            _segment('clean_short', 0, 30, 38, text='this is a clean eight second utterance'),
++        ]
++    )
++    prompts = selection.select_prompts(
++        [conv], now=NOW, owner_has_voice=False, named_allowed=True, answered=set(), people={}
++    )
++    assert len(prompts) == 1
++    assert prompts[0].segment_ids == ['clean_short']
++    assert (prompts[0].clip_start, prompts[0].clip_end) == (30.0, 38.0)
++
++
++def test_uncropped_dense_candidates_are_verified_before_sparse_cropped_candidates():
++    sparse_conv = _conversation(
++        cid='sparse',
++        hours_ago=1,
++        segments=[_segment('s1', 0, 0, 26, text='two words')],
++    )
++    clean_conv = _conversation(
++        cid='clean',
++        hours_ago=2,
++        segments=[_segment('s2', 0, 0, 8, text='this is a clean eight second clip')],
++    )
++    order = []
++    selection.select_prompts(
++        [sparse_conv, clean_conv],
++        now=NOW,
++        owner_has_voice=False,
++        named_allowed=True,
++        answered=set(),
++        people={},
++        verify=lambda row, prompt, text: order.append(row['id']) or False,
++        max_verifications=2,
++    )
++    assert order == ['clean', 'sparse']
++
++
++def test_service_verify_budget_and_max_verifications_env_overrides(monkeypatch):
++    import utils.speaker_tag_prompts.service as service
++
++    monkeypatch.delenv('SELFHOST_SPEAKER_TAG_LIST_VERIFY_BUDGET_SECONDS', raising=False)
++    monkeypatch.delenv('SELFHOST_SPEAKER_TAG_MAX_VERIFICATIONS', raising=False)
++    service = importlib.reload(service)
++    assert service.LIST_VERIFY_BUDGET_SECONDS == 8.0
++    assert service.LIST_MAX_VERIFICATIONS == 4
++
++    monkeypatch.setenv('SELFHOST_SPEAKER_TAG_LIST_VERIFY_BUDGET_SECONDS', '20.0')
++    monkeypatch.setenv('SELFHOST_SPEAKER_TAG_MAX_VERIFICATIONS', '12')
++    service = importlib.reload(service)
++    assert service.LIST_VERIFY_BUDGET_SECONDS == 20.0
++    assert service.LIST_MAX_VERIFICATIONS == 12
++
++
++def test_finalize_sync_audio_files_returns_finalized_ids(monkeypatch):
++    from utils.sync import pipeline
++
++    class FakeAudioFile:
++        def model_dump(self):
++            return {'id': 'af1', 'chunk_timestamps': [100.0], 'duration': 10.0}
++
++    monkeypatch.setattr(
++        pipeline.conversations_db,
++        'create_audio_files_from_chunks',
++        lambda uid, cid: [FakeAudioFile()] if cid == 'c1' else [],
++    )
++    updated = []
++    monkeypatch.setattr(
++        pipeline.conversations_db,
++        'update_conversation',
++        lambda uid, cid, payload: updated.append((cid, payload)),
++    )
++    monkeypatch.setattr(pipeline, 'precache_conversation_audio', lambda *a, **kw: None)
++    monkeypatch.setattr(pipeline, 'is_audio_merge_dispatch_enabled', lambda: False)
++
++    finalized = pipeline._finalize_sync_audio_files('u1', {'new_memories': {'c1', 'c2'}, 'updated_memories': set()})
++    assert finalized == ['c1']
++    assert [cid for cid, _ in updated] == ['c1']
+diff --git a/backend/utils/speaker_tag_prompts/selection.py b/backend/utils/speaker_tag_prompts/selection.py
+index f85fdc00f2..7f002f992b 100644
+--- a/backend/utils/speaker_tag_prompts/selection.py
++++ b/backend/utils/speaker_tag_prompts/selection.py
+@@ -200,6 +200,18 @@ def complete_owner_runs(conversation: Mapping[str, Any]) -> List[_Run]:
+     return result
+ 
+ 
++def _has_verifiable_words(text: str) -> bool:
++    stripped = text.strip()
++    words = stripped.split()
++    return len(words) >= 5 or (len(words) == 1 and len(stripped) >= 12)
++
++
++def _run_preference(run: _Run) -> Tuple[int, int, float]:
++    uncropped = int(run.duration <= MAX_CLIP_SECONDS)
++    dense = int(_has_verifiable_words(run.text))
++    return (uncropped & dense, dense, run.duration)
++
++
+ def _clip_window(run: _Run) -> Tuple[float, float]:
+     if run.duration <= MAX_CLIP_SECONDS:
+         return run.start, run.end
+@@ -339,7 +351,7 @@ def select_prompts(
+             ):
+                 continue
+             key = (run.speaker_id, run.identity)
+-            if key not in best_run or run.duration > best_run[key].duration:
++            if key not in best_run or _run_preference(run) > _run_preference(best_run[key]):
+                 best_run[key] = run
+ 
+         unnamed = sorted(
+@@ -439,11 +451,16 @@ def select_prompts(
+             elif named_allowed:
+                 recent = mentioned_people(conversation, stored_people) if recurring else recent_people
+                 offered = ranked_candidates(voice, recent, people=people, pinned=pinned, exclude=labeled_here)
++                base_score = 1.0 + min(talk.get(run.speaker_id, 0.0), 120.0) / 120.0
++                if not _has_verifiable_words(run.text):
++                    base_score *= 0.4
++                elif run.duration > MAX_CLIP_SECONDS:
++                    base_score *= 0.75
+                 add(
+                     run,
+                     SpeakerTagPromptKind.identify,
+                     SpeakerTagPromptOrigin.unnamed,
+-                    1.0 + min(talk.get(run.speaker_id, 0.0), 120.0) / 120.0,
++                    base_score,
+                     suggested_person_ids=[candidate.person_id for candidate in offered],
+                     candidates=offered,
+                 )
+diff --git a/backend/utils/speaker_tag_prompts/service.py b/backend/utils/speaker_tag_prompts/service.py
+index 8f0880e78a..db8872cf6c 100644
+--- a/backend/utils/speaker_tag_prompts/service.py
++++ b/backend/utils/speaker_tag_prompts/service.py
+@@ -11,6 +11,7 @@ import contextvars
+ import hashlib
+ import json
+ import logging
++import os
+ import threading
+ import time
+ import uuid
+@@ -99,7 +100,8 @@ EMPTY_RECHECK = timedelta(hours=2)
+ RECENT_CONVERSATION_LIMIT = 30
+ VERIFY_CACHE_SECONDS = 12 * 60 * 60
+ VERIFY_ERROR_CACHE_SECONDS = 5 * 60
+-LIST_VERIFY_BUDGET_SECONDS = 8.0
++LIST_VERIFY_BUDGET_SECONDS = float(os.getenv('SELFHOST_SPEAKER_TAG_LIST_VERIFY_BUDGET_SECONDS', '8.0'))
++LIST_MAX_VERIFICATIONS = int(os.getenv('SELFHOST_SPEAKER_TAG_MAX_VERIFICATIONS', '4'))
+ MIN_EXPECTED_CONTAINMENT = 0.7
+ _inflight_verifications: Dict[str, Future[Optional[bytes]]] = {}
+ _inflight_lock = threading.RLock()
+@@ -461,6 +463,7 @@ def get_prompts(uid: str, now: Optional[datetime] = None, *, owner_excerpt: bool
+         ignored=voice_profiles_db.ignored_voice_keys(state),
+         prior_enabled=pinned_speaker_prior_enabled(),
+         verify=verify_in_budget,
++        max_verifications=LIST_MAX_VERIFICATIONS,
+         owner_evidence=owner_evidence,
+         on_skip=lambda reason: SPEAKER_TAG_PROMPTS_SKIPPED.labels(reason=reason).inc(),
+     )
+diff --git a/backend/utils/sync/pipeline.py b/backend/utils/sync/pipeline.py
+index cd1aa8aa3d..ce445cf6d0 100644
+--- a/backend/utils/sync/pipeline.py
++++ b/backend/utils/sync/pipeline.py
+@@ -2254,12 +2254,13 @@ def _store_sync_audio_chunk(
+ 
+ 
+ @sync_phase('firestore')
+-def _finalize_sync_audio_files(uid: str, response: dict):
++def _finalize_sync_audio_files(uid: str, response: dict) -> list[str]:
+     """After all segments are assigned, build audio_files from the uploaded chunks and
+     persist them on each conversation — exactly as the realtime flush does — then warm the
+     playback artifact. Rebuild+replace is idempotent across retries (create_audio_files_from_chunks
+     always rebuilds from the full chunk listing)."""
+     conversation_ids = set(response.get('new_memories', set())) | set(response.get('updated_memories', set()))
++    finalized_ids: list[str] = []
+     for conversation_id in conversation_ids:
+         try:
+             audio_files = conversations_db.create_audio_files_from_chunks(uid, conversation_id)
+@@ -2267,6 +2268,7 @@ def _finalize_sync_audio_files(uid: str, response: dict):
+                 continue
+             files_payload = [af.model_dump() for af in audio_files]
+             conversations_db.update_conversation(uid, conversation_id, {'audio_files': files_payload})
++            finalized_ids.append(conversation_id)
+             precache_conversation_audio(uid, conversation_id, files_payload)
+             if is_audio_merge_dispatch_enabled():
+                 enqueue_conversation_artifact_build(
+@@ -2277,6 +2279,7 @@ def _finalize_sync_audio_files(uid: str, response: dict):
+                 'event=sync_audio_finalize outcome=failed exception_type=%s',
+                 type(e).__name__,
+             )
++    return finalized_ids
+ 
+ 
+ def _cleanup_files(file_paths: Iterable[str]):
+@@ -3658,7 +3661,20 @@ async def run_full_pipeline_background_async(  # pyright: ignore[reportGeneralTy
+             # Persist conversation audio (private-cloud chunks → audio_files) so synced
+             # conversations play exactly like realtime ones. Gated on the user's setting.
+             if private_cloud_sync_enabled:
+-                await run_blocking(sync_executor, _finalize_sync_audio_files, uid, response)
++                finalized_audio_ids = await run_blocking(sync_executor, _finalize_sync_audio_files, uid, response)
++                retry_ids = sorted(
++                    set(finalized_audio_ids or ()) - set(response.get(_RESPONSE_FENCED_CONVERSATION_IDS) or ())
++                )
++                if retry_ids:
++                    try:
++                        from utils.conversations.speaker_identity_retry import schedule_completed_identity_retries
++
++                        schedule_completed_identity_retries(uid, retry_ids)
++                    except Exception as e:
++                        logger.warning(
++                            'event=sync_speaker_identity_retry outcome=failed exception_type=%s',
++                            type(e).__name__,
++                        )
+             if raw_capture_paths:
+                 await run_blocking(
+                     storage_executor,
