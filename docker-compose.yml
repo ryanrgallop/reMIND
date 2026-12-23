@@ -214,6 +214,10 @@ services:
   qdrant:
     image: qdrant/qdrant:v1.13.4
     restart: unless-stopped
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
     environment:
       QDRANT__TELEMETRY_DISABLED: "true"
     volumes:
