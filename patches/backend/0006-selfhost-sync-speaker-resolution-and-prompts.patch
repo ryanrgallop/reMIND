@@ -1,9 +1,24 @@
+diff --git a/backend/database/voice_profiles.py b/backend/database/voice_profiles.py
+index 85c724cc1a..9c84e44a76 100644
+--- a/backend/database/voice_profiles.py
++++ b/backend/database/voice_profiles.py
+@@ -115,6 +115,10 @@ def mark_tag_prompts_empty(uid: str, now: datetime, *, firestore_client: Any = N
+     _state_ref(uid, firestore_client).set({'last_empty_check_at': now}, merge=True)
+ 
+ 
++def clear_tag_prompts_empty(uid: str, *, firestore_client: Any = None) -> None:
++    _state_ref(uid, firestore_client).set({'last_empty_check_at': firestore.DELETE_FIELD}, merge=True)
++
++
+ def record_tag_prompts_dismissed(uid: str, now: datetime, *, firestore_client: Any = None) -> int:
+     """Count a set closed without any answer. Returns the new streak length."""
+     client = _client(firestore_client)
 diff --git a/backend/tests/unit/test_selfhost_sync_speaker_prompts.py b/backend/tests/unit/test_selfhost_sync_speaker_prompts.py
 new file mode 100644
-index 0000000000..1884c64d28
+index 0000000000..d17b7dd627
 --- /dev/null
 +++ b/backend/tests/unit/test_selfhost_sync_speaker_prompts.py
-@@ -0,0 +1,106 @@
+@@ -0,0 +1,121 @@
 +import importlib
 +from datetime import datetime, timedelta, timezone
 +from types import SimpleNamespace
@@ -110,6 +125,21 @@ index 0000000000..1884c64d28
 +    finalized = pipeline._finalize_sync_audio_files('u1', {'new_memories': {'c1', 'c2'}, 'updated_memories': set()})
 +    assert finalized == ['c1']
 +    assert [cid for cid, _ in updated] == ['c1']
++
++
++def test_clear_tag_prompts_empty_deletes_field(monkeypatch):
++    from google.cloud import firestore
++    from database import voice_profiles as vp_db
++
++    writes = []
++
++    class FakeRef:
++        def set(self, data, merge=False):
++            writes.append((data, merge))
++
++    monkeypatch.setattr(vp_db, '_state_ref', lambda uid, client=None: FakeRef())
++    vp_db.clear_tag_prompts_empty('u1')
++    assert writes == [({'last_empty_check_at': firestore.DELETE_FIELD}, True)]
 diff --git a/backend/utils/speaker_tag_prompts/selection.py b/backend/utils/speaker_tag_prompts/selection.py
 index f85fdc00f2..7f002f992b 100644
 --- a/backend/utils/speaker_tag_prompts/selection.py
@@ -191,7 +221,7 @@ index 8f0880e78a..db8872cf6c 100644
          on_skip=lambda reason: SPEAKER_TAG_PROMPTS_SKIPPED.labels(reason=reason).inc(),
      )
 diff --git a/backend/utils/sync/pipeline.py b/backend/utils/sync/pipeline.py
-index cd1aa8aa3d..ce445cf6d0 100644
+index cd1aa8aa3d..7be8c9fb66 100644
 --- a/backend/utils/sync/pipeline.py
 +++ b/backend/utils/sync/pipeline.py
 @@ -2254,12 +2254,13 @@ def _store_sync_audio_chunk(
@@ -225,7 +255,7 @@ index cd1aa8aa3d..ce445cf6d0 100644
  
  
  def _cleanup_files(file_paths: Iterable[str]):
-@@ -3658,7 +3661,20 @@ async def run_full_pipeline_background_async(  # pyright: ignore[reportGeneralTy
+@@ -3658,7 +3661,29 @@ async def run_full_pipeline_background_async(  # pyright: ignore[reportGeneralTy
              # Persist conversation audio (private-cloud chunks → audio_files) so synced
              # conversations play exactly like realtime ones. Gated on the user's setting.
              if private_cloud_sync_enabled:
@@ -235,6 +265,15 @@ index cd1aa8aa3d..ce445cf6d0 100644
 +                    set(finalized_audio_ids or ()) - set(response.get(_RESPONSE_FENCED_CONVERSATION_IDS) or ())
 +                )
 +                if retry_ids:
++                    try:
++                        from database import voice_profiles as voice_profiles_db
++
++                        await run_blocking(db_executor, voice_profiles_db.clear_tag_prompts_empty, uid)
++                    except Exception as e:
++                        logger.warning(
++                            'event=sync_clear_tag_prompts_empty outcome=failed exception_type=%s',
++                            type(e).__name__,
++                        )
 +                    try:
 +                        from utils.conversations.speaker_identity_retry import schedule_completed_identity_retries
 +

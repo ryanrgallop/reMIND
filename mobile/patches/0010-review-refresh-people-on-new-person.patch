@@ -1,0 +1,47 @@
+diff --git a/app/lib/pages/review/review_item_sheet.dart b/app/lib/pages/review/review_item_sheet.dart
+index 22897590ad..dfbad968b2 100644
+--- a/app/lib/pages/review/review_item_sheet.dart
++++ b/app/lib/pages/review/review_item_sheet.dart
+@@ -137,7 +137,12 @@ class _SpeakerDetailState extends State<_SpeakerDetail> {
+   /// picked by id instead of a lookalike new name.
+   Future<void> _someoneElse() async {
+     final speaker = widget.item.speaker!;
+-    final people = context.read<PeopleProvider?>()?.people ?? const <Person>[];
++    final peopleProvider = context.read<PeopleProvider?>();
++    if (peopleProvider != null && peopleProvider.people.isEmpty && !peopleProvider.loading) {
++      await peopleProvider.refresh();
++      if (!mounted) return;
++    }
++    final people = peopleProvider?.people ?? const <Person>[];
+     final choice = await showSpeakerPicker(
+       context,
+       candidates: [
+diff --git a/app/lib/pages/review/widgets/review_question_card.dart b/app/lib/pages/review/widgets/review_question_card.dart
+index a708f94b71..874019f2a7 100644
+--- a/app/lib/pages/review/widgets/review_question_card.dart
++++ b/app/lib/pages/review/widgets/review_question_card.dart
+@@ -5,6 +5,7 @@ import 'package:provider/provider.dart';
+ import 'package:omi/backend/schema/review.dart';
+ import 'package:omi/pages/review/review_item_sheet.dart';
+ import 'package:omi/pages/review/widgets/review_parts.dart';
++import 'package:omi/providers/people_provider.dart';
+ import 'package:omi/providers/review_provider.dart';
+ import 'package:omi/ui/ui.dart';
+ import 'package:omi/utils/l10n_extensions.dart';
+@@ -168,12 +169,16 @@ class ReviewQuestionCard extends StatelessWidget {
+ /// Sends [answer] for [item] through the shared provider; says so if it did not save.
+ Future<bool> answerReviewItem(BuildContext context, ReviewItem item, ReviewAnswer answer) async {
+   final provider = context.read<ReviewProvider>();
++  final peopleProvider = context.read<PeopleProvider?>();
+   // A sheet may close before the answer settles; the root navigator outlives it.
+   final host = Navigator.of(context, rootNavigator: true).context;
+   final failedMessage = context.l10n.reviewAnswerFailed;
+   final conflictMessage = context.l10n.reviewQuestionOutOfDate;
+   OmiHaptics.light();
+   final saved = await provider.answer(item, answer);
++  if (saved && answer.speakerNewName != null && peopleProvider != null) {
++    await peopleProvider.refresh();
++  }
+   if (!saved) {
+     OmiHaptics.error();
+     final target = context.mounted ? context : host;
