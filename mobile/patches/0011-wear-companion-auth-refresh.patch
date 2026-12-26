@@ -1,0 +1,608 @@
+diff --git a/app/android/app/src/main/kotlin/com/friend/ios/wear/WearBridgeStore.kt b/app/android/app/src/main/kotlin/com/friend/ios/wear/WearBridgeStore.kt
+index 18f7b06e06..631d6377a8 100644
+--- a/app/android/app/src/main/kotlin/com/friend/ios/wear/WearBridgeStore.kt
++++ b/app/android/app/src/main/kotlin/com/friend/ios/wear/WearBridgeStore.kt
+@@ -9,6 +9,7 @@ import okhttp3.MultipartBody
+ import okhttp3.OkHttpClient
+ import okhttp3.Request
+ import okhttp3.RequestBody.Companion.asRequestBody
++import okhttp3.RequestBody.Companion.toRequestBody
+ import org.json.JSONObject
+ import java.io.File
+ import java.util.concurrent.ConcurrentHashMap
+@@ -23,6 +24,7 @@ object WearBridgeStore {
+     private const val KEY_NODE_NAME = "last_watch_node_name"
+     private const val KEY_BASE_URL = "auth_base_url"
+     private const val KEY_ACCESS_TOKEN = "auth_access_token"
++    private const val KEY_REFRESH_TOKEN = "auth_refresh_token"
+     private const val STALE_STAGING_MS = 10 * 60 * 1000L
+ 
+     const val PATH_STATE = "/remind/state"
+@@ -38,6 +40,13 @@ object WearBridgeStore {
+ 
+     private val BIN_PATTERN = Regex("""^audio_wear_[a-z0-9_]+_\d+\.bin$""")
+     private val OCTET_STREAM = "application/octet-stream".toMediaType()
++    private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
++
++    private sealed class RefreshResult {
++        data class Refreshed(val accessToken: String) : RefreshResult()
++        object Terminal : RefreshResult()
++        object Transient : RefreshResult()
++    }
+ 
+     data class PendingReceive(
+         val nodeId: String,
+@@ -179,20 +188,45 @@ object WearBridgeStore {
+     fun lastNodeName(context: Context): String? =
+         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_NODE_NAME, null)
+ 
+-    fun saveAuthContext(context: Context, baseUrl: String, accessToken: String) {
+-        val normalized = baseUrl.trim().let { if (it.isEmpty() || it.endsWith("/")) it else "$it/" }
++    fun hasRefreshToken(context: Context): Boolean =
+         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+-            .edit()
+-            .putString(KEY_BASE_URL, normalized)
+-            .putString(KEY_ACCESS_TOKEN, accessToken.trim())
+-            .apply()
++            .getString(KEY_REFRESH_TOKEN, "")
++            .orEmpty()
++            .isNotBlank()
++
++    fun saveAuthContext(
++        context: Context,
++        baseUrl: String,
++        accessToken: String,
++        refreshToken: String? = null,
++    ) {
++        val normalized = baseUrl.trim().let { if (it.isEmpty() || it.endsWith("/")) it else "$it/" }
++        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
++        val editor = prefs.edit().putString(KEY_BASE_URL, normalized)
++        val trimmedRefresh = refreshToken?.trim().orEmpty()
++        if (trimmedRefresh.isNotEmpty()) {
++            editor.putString(KEY_ACCESS_TOKEN, accessToken.trim())
++            editor.putString(KEY_REFRESH_TOKEN, trimmedRefresh)
++        } else if (prefs.getString(KEY_REFRESH_TOKEN, "").orEmpty().isBlank()) {
++            // Preserve an existing companion session when Flutter sends only a fallback access token.
++            editor.putString(KEY_ACCESS_TOKEN, accessToken.trim())
++        }
++        editor.commit()
+     }
+ 
+     fun clearAuthContext(context: Context) {
+-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+-            .edit()
++        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
++        val baseUrl = prefs.getString(KEY_BASE_URL, "").orEmpty().trim()
++        val oldRefresh = prefs.getString(KEY_REFRESH_TOKEN, "").orEmpty().trim()
++        prefs.edit()
+             .remove(KEY_ACCESS_TOKEN)
+-            .apply()
++            .remove(KEY_REFRESH_TOKEN)
++            .commit()
++        if (baseUrl.isNotEmpty() && oldRefresh.isNotEmpty()) {
++            Thread {
++                revokeCompanionRefreshToken(baseUrl, oldRefresh)
++            }.start()
++        }
+     }
+ 
+     fun pendingInboxFiles(context: Context): List<File> =
+@@ -242,9 +276,10 @@ object WearBridgeStore {
+     private fun uploadToServer(context: Context, file: File): UploadOutcome {
+         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+         val baseUrl = prefs.getString(KEY_BASE_URL, "").orEmpty().trim()
+-        val token = prefs.getString(KEY_ACCESS_TOKEN, "").orEmpty().trim()
+-        if (baseUrl.isEmpty() || token.isEmpty()) {
+-            Log.w(TAG, "No auth access token synced yet; deferring ${file.name}")
++        var token = prefs.getString(KEY_ACCESS_TOKEN, "").orEmpty().trim()
++        val refreshToken = prefs.getString(KEY_REFRESH_TOKEN, "").orEmpty().trim()
++        if (baseUrl.isEmpty() || (token.isEmpty() && refreshToken.isEmpty())) {
++            Log.w(TAG, "No auth credentials synced yet; deferring ${file.name}")
+             emitEvent(
+                 mapOf(
+                     "type" to "authNeeded",
+@@ -254,16 +289,57 @@ object WearBridgeStore {
+             return UploadOutcome.RETRY_LATER
+         }
+ 
+-        val res = postChunk(baseUrl, token, file)
++        var refreshedThisCall = false
++        if (token.isEmpty() && refreshToken.isNotEmpty()) {
++            when (val r = refreshCompanionToken(context, baseUrl, refreshToken)) {
++                is RefreshResult.Refreshed -> {
++                    token = r.accessToken
++                    refreshedThisCall = true
++                }
++                RefreshResult.Terminal -> {
++                    clearStoredCompanionCredentials(context)
++                    emitEvent(
++                        mapOf(
++                            "type" to "authNeeded",
++                            "pendingInboxCount" to pendingInboxFiles(context).size,
++                        ),
++                    )
++                    return UploadOutcome.RETRY_LATER
++                }
++                RefreshResult.Transient -> return UploadOutcome.RETRY_LATER
++            }
++        }
++
++        var res = postChunk(baseUrl, token, file)
+         if (res.code == 401) {
+-            // Flutter AuthService is the sole owner of rotating single-use refresh tokens.
+-            emitEvent(
+-                mapOf(
+-                    "type" to "authNeeded",
+-                    "pendingInboxCount" to pendingInboxFiles(context).size,
+-                ),
+-            )
+-            return UploadOutcome.RETRY_LATER
++            val currentRefresh = prefs.getString(KEY_REFRESH_TOKEN, "").orEmpty().trim()
++            if (!refreshedThisCall && currentRefresh.isNotEmpty()) {
++                when (val r = refreshCompanionToken(context, baseUrl, currentRefresh)) {
++                    is RefreshResult.Refreshed -> {
++                        res = postChunk(baseUrl, r.accessToken, file)
++                    }
++                    RefreshResult.Terminal -> {
++                        clearStoredCompanionCredentials(context)
++                        emitEvent(
++                            mapOf(
++                                "type" to "authNeeded",
++                                "pendingInboxCount" to pendingInboxFiles(context).size,
++                            ),
++                        )
++                        return UploadOutcome.RETRY_LATER
++                    }
++                    RefreshResult.Transient -> return UploadOutcome.RETRY_LATER
++                }
++            }
++            if (res.code == 401) {
++                emitEvent(
++                    mapOf(
++                        "type" to "authNeeded",
++                        "pendingInboxCount" to pendingInboxFiles(context).size,
++                    ),
++                )
++                return UploadOutcome.RETRY_LATER
++            }
+         }
+ 
+         if (res.code == 409 && res.bodySnippet.contains("sync_content_in_progress", ignoreCase = true)) {
+@@ -278,6 +354,75 @@ object WearBridgeStore {
+         }
+     }
+ 
++    private fun clearStoredCompanionCredentials(context: Context) {
++        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
++            .edit()
++            .remove(KEY_ACCESS_TOKEN)
++            .remove(KEY_REFRESH_TOKEN)
++            .commit()
++    }
++
++    private fun refreshCompanionToken(context: Context, baseUrl: String, refreshToken: String): RefreshResult {
++        val payload = JSONObject().put("refresh_token", refreshToken).toString()
++        val req = Request.Builder()
++            .url("${baseUrl}v1/auth/refresh")
++            .header("Content-Type", "application/json")
++            .post(payload.toRequestBody(JSON_MEDIA_TYPE))
++            .build()
++        return try {
++            httpClient.newCall(req).execute().use { resp ->
++                val bodyText = resp.body?.string().orEmpty()
++                when {
++                    resp.isSuccessful -> {
++                        val json = JSONObject(bodyText)
++                        val newAccess = json.optString("access_token", "").ifBlank {
++                            json.optString("id_token", "")
++                        }.trim()
++                        val newRefresh = json.optString("refresh_token", "").trim()
++                        if (newAccess.isEmpty() || newRefresh.isEmpty()) {
++                            Log.w(TAG, "POST v1/auth/refresh returned incomplete token bundle")
++                            RefreshResult.Transient
++                        } else {
++                            // Synchronous commit prevents losing a rotated single-use refresh token on process kill.
++                            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
++                                .edit()
++                                .putString(KEY_ACCESS_TOKEN, newAccess)
++                                .putString(KEY_REFRESH_TOKEN, newRefresh)
++                                .commit()
++                            Log.i(TAG, "Refreshed companion session token in background")
++                            RefreshResult.Refreshed(newAccess)
++                        }
++                    }
++                    resp.code == 401 || resp.code == 403 -> {
++                        Log.w(TAG, "POST v1/auth/refresh rejected (HTTP ${resp.code}); clearing companion session")
++                        RefreshResult.Terminal
++                    }
++                    else -> {
++                        Log.w(TAG, "POST v1/auth/refresh transient failure (HTTP ${resp.code})")
++                        RefreshResult.Transient
++                    }
++                }
++            }
++        } catch (t: Throwable) {
++            Log.w(TAG, "Companion token refresh exception: ${t.message}")
++            RefreshResult.Transient
++        }
++    }
++
++    private fun revokeCompanionRefreshToken(baseUrl: String, refreshToken: String) {
++        val payload = JSONObject().put("refresh_token", refreshToken).toString()
++        val req = Request.Builder()
++            .url("${baseUrl}v1/auth/logout")
++            .header("Content-Type", "application/json")
++            .post(payload.toRequestBody(JSON_MEDIA_TYPE))
++            .build()
++        try {
++            httpClient.newCall(req).execute().use { }
++        } catch (t: Throwable) {
++            Log.d(TAG, "Best-effort companion logout ignored: ${t.message}")
++        }
++    }
++
+     private fun postChunk(baseUrl: String, token: String, file: File): PostResult {
+         val body = MultipartBody.Builder()
+             .setType(MultipartBody.FORM)
+diff --git a/app/android/app/src/main/kotlin/com/friend/ios/wear/WearCompanionPlugin.kt b/app/android/app/src/main/kotlin/com/friend/ios/wear/WearCompanionPlugin.kt
+index ac63c48675..39a62de154 100644
+--- a/app/android/app/src/main/kotlin/com/friend/ios/wear/WearCompanionPlugin.kt
++++ b/app/android/app/src/main/kotlin/com/friend/ios/wear/WearCompanionPlugin.kt
+@@ -66,10 +66,14 @@ class WearCompanionPlugin private constructor(
+                     result,
+                 )
+             }
++            "hasCompanionRefreshToken" -> {
++                result.success(WearBridgeStore.hasRefreshToken(context))
++            }
+             "syncAuthContext" -> {
+                 val baseUrl = call.argument<String>("baseUrl").orEmpty()
+                 val accessToken = call.argument<String>("accessToken").orEmpty()
+-                WearBridgeStore.saveAuthContext(context, baseUrl, accessToken)
++                val refreshToken = call.argument<String>("refreshToken")
++                WearBridgeStore.saveAuthContext(context, baseUrl, accessToken, refreshToken)
+                 if (WearBridgeStore.pendingInboxFiles(context).isNotEmpty()) {
+                     WearInboxUploadWorker.enqueueImmediate(context)
+                 }
+@@ -110,6 +114,7 @@ class WearCompanionPlugin private constructor(
+                         "nodeName" to (watch?.displayName ?: WearBridgeStore.lastNodeName(context).orEmpty()),
+                         "stateJson" to WearBridgeStore.lastStateJson(context),
+                         "pendingInboxCount" to WearBridgeStore.pendingInboxFiles(context).size,
++                        "hasRefreshToken" to WearBridgeStore.hasRefreshToken(context),
+                     ),
+                 )
+             }
+@@ -122,6 +127,7 @@ class WearCompanionPlugin private constructor(
+                         "nodeName" to "",
+                         "stateJson" to WearBridgeStore.lastStateJson(context),
+                         "pendingInboxCount" to WearBridgeStore.pendingInboxFiles(context).size,
++                        "hasRefreshToken" to WearBridgeStore.hasRefreshToken(context),
+                     ),
+                 )
+             }
+diff --git a/app/lib/providers/wear_device_provider.dart b/app/lib/providers/wear_device_provider.dart
+index 30b6a113f5..21a6d761ff 100644
+--- a/app/lib/providers/wear_device_provider.dart
++++ b/app/lib/providers/wear_device_provider.dart
+@@ -9,21 +9,46 @@ import 'package:omi/backend/preferences.dart';
+ import 'package:omi/env/env.dart';
+ import 'package:omi/providers/capture_provider.dart';
+ import 'package:omi/providers/conversation_provider.dart';
++import 'package:omi/services/auth/auth_token_result.dart';
++import 'package:omi/services/auth/selfhost_auth_service.dart';
+ import 'package:omi/services/auth_service.dart';
+ import 'package:omi/utils/logger.dart';
+ 
+ enum ActiveRecordingDevice { omi, wear, phone }
+ 
+ class WearDeviceProvider extends ChangeNotifier {
+-  static const _methodChannel = MethodChannel('com.omi/wear_companion');
++  static const _defaultMethodChannel = MethodChannel('com.omi/wear_companion');
+   static const _eventChannel = EventChannel('com.omi/wear_companion/events');
+   static const _startTimeout = Duration(seconds: 6);
+ 
++  WearDeviceProvider({
++    MethodChannel? methodChannel,
++    bool? isSupportedOverride,
++    bool? selfhostedAuthOverride,
++    String? Function()? baseUrlProvider,
++    Future<String?> Function()? accessTokenProvider,
++    Future<SelfhostAuthSession?> Function(String accessToken)? companionSessionProvider,
++  })  : _methodChannel = methodChannel ?? _defaultMethodChannel,
++        _isSupportedOverride = isSupportedOverride,
++        _selfhostedAuthOverride = selfhostedAuthOverride,
++        _baseUrlProvider = baseUrlProvider,
++        _accessTokenProvider = accessTokenProvider,
++        _companionSessionProvider = companionSessionProvider;
++
++  final MethodChannel _methodChannel;
++  final bool? _isSupportedOverride;
++  final bool? _selfhostedAuthOverride;
++  final String? Function()? _baseUrlProvider;
++  final Future<String?> Function()? _accessTokenProvider;
++  final Future<SelfhostAuthSession?> Function(String accessToken)? _companionSessionProvider;
++
+   StreamSubscription<dynamic>? _eventSub;
++  StreamSubscription<AuthUserSnapshot?>? _authStateSub;
+   Timer? _authRefreshTimer;
+   Timer? _startConfirmTimer;
+   CaptureProvider? _captureProvider;
+   ConversationProvider? _conversationProvider;
++  String? _lastAuthUid;
+ 
+   bool _initialized = false;
+   bool _isConnected = false;
+@@ -48,7 +73,8 @@ class WearDeviceProvider extends ChangeNotifier {
+   ActiveRecordingDevice _activeDevice = ActiveRecordingDevice.omi;
+   bool _pausedOmiForWear = false;
+ 
+-  bool get isSupported => !kIsWeb && Platform.isAndroid;
++  bool get isSupported => _isSupportedOverride ?? (!kIsWeb && Platform.isAndroid);
++  bool get _isSelfhostedAuth => _selfhostedAuthOverride ?? Env.selfhostedAuth;
+   bool get isConnected => _isConnected;
+   String get nodeId => _nodeId;
+   String get watchName => _watchName.isEmpty ? 'Wear OS Watch' : _watchName;
+@@ -85,6 +111,7 @@ class WearDeviceProvider extends ChangeNotifier {
+     if (!_initialized && isSupported) {
+       _initialized = true;
+       _listenEvents();
++      _listenSelfhostAuthState();
+       unawaited(syncAuthContext());
+       unawaited(refreshStatus());
+       _authRefreshTimer?.cancel();
+@@ -95,6 +122,22 @@ class WearDeviceProvider extends ChangeNotifier {
+     _enforceActiveDeviceExclusivity();
+   }
+ 
++  void _listenSelfhostAuthState() {
++    if (!_isSelfhostedAuth) return;
++    _authStateSub?.cancel();
++    _lastAuthUid = SelfhostAuthTokenGateway.instance.currentUser?.uid;
++    _authStateSub = SelfhostAuthTokenGateway.instance.authStateChanges.listen((AuthUserSnapshot? user) {
++      final nextUid = user?.uid;
++      if (nextUid == null || nextUid.isEmpty) {
++        _lastAuthUid = null;
++        unawaited(_methodChannel.invokeMethod<bool>('clearAuthContext').catchError((Object _) => false));
++      } else if (nextUid != _lastAuthUid) {
++        _lastAuthUid = nextUid;
++        unawaited(syncAuthContext(forceCompanionRefresh: true));
++      }
++    });
++  }
++
+   void _enforceActiveDeviceExclusivity() {
+     final capture = _captureProvider;
+     if (capture == null) return;
+@@ -145,7 +188,7 @@ class WearDeviceProvider extends ChangeNotifier {
+           unawaited(_conversationProvider?.fetchConversations());
+         } else if (type == 'authNeeded') {
+           _pendingInboxCount = (raw['pendingInboxCount'] as num?)?.toInt() ?? _pendingInboxCount;
+-          unawaited(syncAuthContext());
++          unawaited(syncAuthContext(forceCompanionRefresh: true));
+         }
+       },
+       onError: (Object err) {
+@@ -154,20 +197,45 @@ class WearDeviceProvider extends ChangeNotifier {
+     );
+   }
+ 
+-  Future<void> syncAuthContext() async {
++  Future<void> syncAuthContext({bool forceCompanionRefresh = false}) async {
+     if (!isSupported) return;
+     try {
+-      final baseUrl = Env.apiBaseUrl ?? '';
+-      // Route token retrieval through AuthService so Flutter remains the sole owner
+-      // of rotating single-use self-hosted refresh tokens.
+-      final freshToken = await AuthService.instance.getIdToken();
++      final baseUrl = (_baseUrlProvider?.call() ?? Env.apiBaseUrl ?? '').trim();
++      final tokenProvider = _accessTokenProvider;
++      final freshToken = tokenProvider != null
++          ? await tokenProvider()
++          : await AuthService.instance.getIdToken();
+       final accessToken = (freshToken != null && freshToken.isNotEmpty)
+           ? freshToken
+-          : SharedPreferencesUtil().authToken;
++          : (tokenProvider != null ? '' : SharedPreferencesUtil().authToken);
+       if (baseUrl.isEmpty || accessToken.isEmpty) {
+         await _methodChannel.invokeMethod<bool>('clearAuthContext');
+         return;
+       }
++
++      if (_isSelfhostedAuth) {
++        final hasCompanionRefresh =
++            await _methodChannel.invokeMethod<bool>('hasCompanionRefreshToken') ?? false;
++        if (forceCompanionRefresh || !hasCompanionRefresh) {
++          try {
++            final companionProvider = _companionSessionProvider;
++            final companion = companionProvider != null
++                ? await companionProvider(accessToken)
++                : await SelfhostAuthTokenGateway.instance.createCompanionSession(accessToken: accessToken);
++            if (companion != null) {
++              await _methodChannel.invokeMethod<bool>('syncAuthContext', {
++                'baseUrl': baseUrl,
++                'accessToken': companion.accessToken,
++                'refreshToken': companion.refreshToken,
++              });
++              return;
++            }
++          } catch (e) {
++            Logger.debug('[WearDeviceProvider] createCompanionSession fallback: $e');
++          }
++        }
++      }
++
+       await _methodChannel.invokeMethod<bool>('syncAuthContext', {
+         'baseUrl': baseUrl,
+         'accessToken': accessToken,
+@@ -431,6 +499,7 @@ class WearDeviceProvider extends ChangeNotifier {
+     _startConfirmTimer?.cancel();
+     _authRefreshTimer?.cancel();
+     _eventSub?.cancel();
++    _authStateSub?.cancel();
+     super.dispose();
+   }
+ }
+diff --git a/app/lib/services/auth/selfhost_auth_service.dart b/app/lib/services/auth/selfhost_auth_service.dart
+index d8bd6bff87..e7a0a22002 100644
+--- a/app/lib/services/auth/selfhost_auth_service.dart
++++ b/app/lib/services/auth/selfhost_auth_service.dart
+@@ -213,6 +213,28 @@ class SelfhostAuthClient {
+     return SelfhostAuthSession.fromJson(jsonDecode(response.body) as Map<String, dynamic>);
+   }
+ 
++  Future<SelfhostAuthSession?> createCompanionSession(String accessToken) async {
++    final response = await _client
++        .post(
++          _endpoint('v1/auth/companion-session'),
++          headers: {
++            'Content-Type': 'application/json',
++            'Authorization': 'Bearer $accessToken',
++          },
++          body: '{}',
++        )
++        .timeout(const Duration(seconds: 8));
++    if (response.statusCode == HttpStatus.notFound ||
++        response.statusCode == HttpStatus.methodNotAllowed ||
++        response.statusCode == HttpStatus.notImplemented) {
++      return null;
++    }
++    if (response.statusCode != 200 && response.statusCode != 201) {
++      throw SelfhostAuthException(response.statusCode, _extractErrorMessage(response.body, response.statusCode));
++    }
++    return SelfhostAuthSession.fromJson(jsonDecode(response.body) as Map<String, dynamic>);
++  }
++
+   Future<SelfhostServerProbe> probeServer(String serverUrl) async {
+     final normalized = BackendUrlOverride.parse(serverUrl).url;
+     final stopwatch = Stopwatch()..start();
+@@ -400,6 +422,11 @@ final class SelfhostAuthTokenGateway implements AuthTokenGateway {
+     SharedPreferencesUtil().familyName = parts.length > 1 ? parts.sublist(1).join(' ') : '';
+   }
+ 
++  Future<SelfhostAuthSession?> createCompanionSession({required String accessToken}) async {
++    if (accessToken.trim().isEmpty) return null;
++    return _client.createCompanionSession(accessToken.trim());
++  }
++
+   @override
+   Future<RefreshedAuthToken?> forceRefresh() async {
+     if (_refreshToken.isEmpty) {
+diff --git a/app/test/unit/wear_device_provider_test.dart b/app/test/unit/wear_device_provider_test.dart
+index 11952ee7ee..60128d2e9b 100644
+--- a/app/test/unit/wear_device_provider_test.dart
++++ b/app/test/unit/wear_device_provider_test.dart
+@@ -1,9 +1,13 @@
+ import 'dart:convert';
+ 
++import 'package:flutter/services.dart';
+ import 'package:flutter_test/flutter_test.dart';
+ import 'package:omi/providers/wear_device_provider.dart';
++import 'package:omi/services/auth/selfhost_auth_service.dart';
+ 
+ void main() {
++  TestWidgetsFlutterBinding.ensureInitialized();
++
+   test('WearDeviceProvider parses watch state JSON, propagates errors, and only suppresses Omi while recording', () {
+     final provider = WearDeviceProvider();
+     expect(provider.activeDevice, ActiveRecordingDevice.omi);
+@@ -51,4 +55,100 @@ void main() {
+     expect(provider.activeDevice, ActiveRecordingDevice.omi);
+     expect(provider.isSuppressingOmi, isFalse);
+   });
++
++  test('WearDeviceProvider provisions companion refresh session once and re-provisions when forced', () async {
++    const channel = MethodChannel('com.omi/wear_companion_test_provision');
++    var storedRefresh = false;
++    final calls = <MethodCall>[];
++    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(
++      channel,
++      (MethodCall call) async {
++        calls.add(call);
++        if (call.method == 'hasCompanionRefreshToken') return storedRefresh;
++        if (call.method == 'syncAuthContext') {
++          final args = call.arguments as Map<dynamic, dynamic>;
++          if ((args['refreshToken'] as String?)?.isNotEmpty == true) {
++            storedRefresh = true;
++          }
++          return true;
++        }
++        return true;
++      },
++    );
++    addTearDown(() {
++      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(channel, null);
++    });
++
++    var companionMintCalls = 0;
++    final provider = WearDeviceProvider(
++      methodChannel: channel,
++      isSupportedOverride: true,
++      selfhostedAuthOverride: true,
++      baseUrlProvider: () => 'https://example.invalid/',
++      accessTokenProvider: () async => 'primary-access',
++      companionSessionProvider: (token) async {
++        companionMintCalls++;
++        expect(token, 'primary-access');
++        return SelfhostAuthSession(
++          uid: 'user-1',
++          accessToken: 'companion-access-$companionMintCalls',
++          refreshToken: 'rt1.user-1.companion-$companionMintCalls',
++          expirationTime: DateTime.now().add(const Duration(hours: 1)),
++        );
++      },
++    );
++
++    // Initial sync mints a companion session because Kotlin does not hold a refresh token yet.
++    await provider.syncAuthContext();
++    expect(companionMintCalls, 1);
++    final firstSync = calls.last;
++    expect(firstSync.method, 'syncAuthContext');
++    expect((firstSync.arguments as Map)['accessToken'], 'companion-access-1');
++    expect((firstSync.arguments as Map)['refreshToken'], 'rt1.user-1.companion-1');
++
++    // Subsequent periodic sync does not churn/mint a new companion session.
++    await provider.syncAuthContext();
++    expect(companionMintCalls, 1);
++    final steadySync = calls.last;
++    expect(steadySync.method, 'syncAuthContext');
++    expect((steadySync.arguments as Map).containsKey('refreshToken'), isFalse);
++
++    // Forced refresh (e.g. after authNeeded) mints a fresh companion session.
++    await provider.syncAuthContext(forceCompanionRefresh: true);
++    expect(companionMintCalls, 2);
++    final forcedSync = calls.last;
++    expect((forcedSync.arguments as Map)['accessToken'], 'companion-access-2');
++    expect((forcedSync.arguments as Map)['refreshToken'], 'rt1.user-1.companion-2');
++  });
++
++  test('WearDeviceProvider falls back to access token when server does not support companion sessions', () async {
++    const channel = MethodChannel('com.omi/wear_companion_test_fallback');
++    final calls = <MethodCall>[];
++    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(
++      channel,
++      (MethodCall call) async {
++        calls.add(call);
++        if (call.method == 'hasCompanionRefreshToken') return false;
++        return true;
++      },
++    );
++    addTearDown(() {
++      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(channel, null);
++    });
++
++    final provider = WearDeviceProvider(
++      methodChannel: channel,
++      isSupportedOverride: true,
++      selfhostedAuthOverride: true,
++      baseUrlProvider: () => 'https://example.invalid/',
++      accessTokenProvider: () async => 'primary-access',
++      companionSessionProvider: (_) async => null,
++    );
++
++    await provider.syncAuthContext();
++    final syncCall = calls.last;
++    expect(syncCall.method, 'syncAuthContext');
++    expect((syncCall.arguments as Map)['accessToken'], 'primary-access');
++    expect((syncCall.arguments as Map).containsKey('refreshToken'), isFalse);
++  });
+ }

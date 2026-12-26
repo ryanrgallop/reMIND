@@ -1,0 +1,372 @@
+diff --git a/backend/routers/selfhost_auth.py b/backend/routers/selfhost_auth.py
+index 43f8ae6182..dbfc3a6ea3 100644
+--- a/backend/routers/selfhost_auth.py
++++ b/backend/routers/selfhost_auth.py
+@@ -157,6 +157,22 @@ async def refresh(body: RefreshRequest, response: Response) -> dict:
+         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
+ 
+ 
++@router.post('/companion-session', response_model=AuthTokenResponse)
++async def create_companion_session(
++    response: Response,
++    uid: str = Depends(auth_endpoints.get_current_user_uid),
++) -> dict:
++    _require_enabled()
++    _set_no_store(response)
++    try:
++        return await run_blocking(
++            db_executor,
++            lambda: selfhost_auth.issue_companion_session(uid),
++        )
++    except selfhost_auth.SelfhostAuthError as exc:
++        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
++
++
+ @router.post('/logout')
+ async def logout(
+     response: Response,
+diff --git a/backend/tests/unit/test_selfhost_companion_session.py b/backend/tests/unit/test_selfhost_companion_session.py
+new file mode 100644
+index 0000000000..c4283f9728
+--- /dev/null
++++ b/backend/tests/unit/test_selfhost_companion_session.py
+@@ -0,0 +1,191 @@
++"""Tests for independent self-hosted companion background auth sessions."""
++
++from __future__ import annotations
++
++from fastapi import FastAPI
++from fastapi.testclient import TestClient
++from google.api_core.exceptions import AlreadyExists
++import pytest
++
++from routers import selfhost_auth as auth_router
++from utils import selfhost_auth
++from utils.other import endpoints as auth_endpoints
++
++
++class _FakeSnap:
++    def __init__(self, doc_id: str, data: dict | None):
++        self.id = doc_id
++        self._data = dict(data) if data is not None else None
++        self.exists = data is not None
++
++    def to_dict(self):
++        return dict(self._data) if self._data is not None else None
++
++
++class _FakeDocRef:
++    def __init__(self, store: dict, path: tuple[str, ...]):
++        self._store = store
++        self._path = path
++        self.id = path[-1]
++
++    def get(self):
++        return _FakeSnap(self.id, self._store.get(self._path))
++
++    def set(self, data: dict, merge: bool = False):
++        if merge and self._path in self._store:
++            self._store[self._path] = {**self._store[self._path], **data}
++        else:
++            self._store[self._path] = dict(data)
++
++    def create(self, data: dict):
++        if self._path in self._store:
++            raise AlreadyExists('already exists')
++        self._store[self._path] = dict(data)
++
++    def update(self, data: dict):
++        if self._path not in self._store:
++            raise KeyError(self._path)
++        self._store[self._path] = {**self._store[self._path], **data}
++
++    def delete(self):
++        self._store.pop(self._path, None)
++
++    def collection(self, name: str):
++        return _FakeCollection(self._store, self._path + (name,))
++
++
++class _FakeCollection:
++    def __init__(self, store: dict, prefix: tuple[str, ...]):
++        self._store = store
++        self._prefix = prefix
++
++    def document(self, doc_id: str):
++        return _FakeDocRef(self._store, self._prefix + (doc_id,))
++
++    def list_documents(self):
++        depth = len(self._prefix) + 1
++        return [
++            _FakeDocRef(self._store, path)
++            for path in list(self._store.keys())
++            if len(path) == depth and path[:-1] == self._prefix
++        ]
++
++    def limit(self, n: int):
++        docs = self.list_documents()[:n]
++
++        class _Query:
++            def stream(self_inner):
++                return [d.get() for d in docs]
++
++        return _Query()
++
++
++class _FakeFirestore:
++    def __init__(self):
++        self._store: dict[tuple[str, ...], dict] = {}
++
++    def collection(self, name: str):
++        return _FakeCollection(self._store, (name,))
++
++
++@pytest.fixture
++def auth_env():
++    return {
++        'OMI_AUTH_MODE': 'native',
++        'OMI_AUTH_JWT_SECRET': 's' * 48,
++        'OMI_AUTH_ALLOW_SIGNUP': 'true',
++        'OMI_AUTH_SINGLE_USER': 'false',
++        'OMI_AUTH_ACCESS_TTL_SECONDS': '3600',
++        'OMI_AUTH_REFRESH_TTL_SECONDS': '2592000',
++    }
++
++
++def test_companion_session_rotates_independently_from_primary(auth_env):
++    db = _FakeFirestore()
++    primary = selfhost_auth.register_user(
++        'owner@example.com', 'correct-horse-battery', environ=auth_env, firestore_client=db
++    )
++    companion = selfhost_auth.issue_companion_session(primary['uid'], environ=auth_env, firestore_client=db)
++
++    assert companion['uid'] == primary['uid']
++    assert companion['refresh_token'] != primary['refresh_token']
++    assert selfhost_auth.verify_access_token(companion['access_token'], environ=auth_env, firestore_client=db) == primary['uid']
++
++    # Rotating companion twice does not affect primary refresh token.
++    comp_rot1 = selfhost_auth.refresh_session(companion['refresh_token'], environ=auth_env, firestore_client=db)
++    comp_rot2 = selfhost_auth.refresh_session(comp_rot1['refresh_token'], environ=auth_env, firestore_client=db)
++    assert selfhost_auth.verify_access_token(comp_rot2['access_token'], environ=auth_env, firestore_client=db) == primary['uid']
++
++    primary_rot1 = selfhost_auth.refresh_session(primary['refresh_token'], environ=auth_env, firestore_client=db)
++    assert primary_rot1['uid'] == primary['uid']
++
++    # Companion token remains usable after primary rotated.
++    comp_rot3 = selfhost_auth.refresh_session(comp_rot2['refresh_token'], environ=auth_env, firestore_client=db)
++    assert comp_rot3['uid'] == primary['uid']
++
++
++def test_companion_replay_revokes_only_companion_family_not_primary(auth_env):
++    db = _FakeFirestore()
++    primary = selfhost_auth.register_user(
++        'owner@example.com', 'correct-horse-battery', environ=auth_env, firestore_client=db
++    )
++    companion = selfhost_auth.issue_companion_session(primary['uid'], environ=auth_env, firestore_client=db)
++    comp_rot1 = selfhost_auth.refresh_session(companion['refresh_token'], environ=auth_env, firestore_client=db)
++
++    # Replaying the already-rotated companion token revokes the companion family.
++    with pytest.raises(selfhost_auth.InvalidRefreshTokenError):
++        selfhost_auth.refresh_session(companion['refresh_token'], environ=auth_env, firestore_client=db)
++
++    # The newer token in the same companion family is now also rejected.
++    with pytest.raises(selfhost_auth.InvalidRefreshTokenError):
++        selfhost_auth.refresh_session(comp_rot1['refresh_token'], environ=auth_env, firestore_client=db)
++
++    # Primary session stays completely intact and usable.
++    primary_rot1 = selfhost_auth.refresh_session(primary['refresh_token'], environ=auth_env, firestore_client=db)
++    assert primary_rot1['uid'] == primary['uid']
++    assert selfhost_auth.verify_access_token(primary_rot1['access_token'], environ=auth_env, firestore_client=db) == primary['uid']
++
++
++def test_revoke_all_and_password_change_invalidate_companion_session(auth_env):
++    db = _FakeFirestore()
++    primary = selfhost_auth.register_user(
++        'owner@example.com', 'correct-horse-battery', environ=auth_env, firestore_client=db
++    )
++    companion = selfhost_auth.issue_companion_session(primary['uid'], environ=auth_env, firestore_client=db)
++
++    selfhost_auth.change_password(
++        primary['uid'],
++        'correct-horse-battery',
++        'new-correct-horse-battery',
++        environ=auth_env,
++        firestore_client=db,
++    )
++
++    with pytest.raises(selfhost_auth.InvalidRefreshTokenError):
++        selfhost_auth.refresh_session(companion['refresh_token'], environ=auth_env, firestore_client=db)
++    with pytest.raises(Exception):
++        selfhost_auth.verify_access_token(companion['access_token'], environ=auth_env, firestore_client=db)
++
++
++def test_companion_session_endpoint_requires_auth_and_issues_bundle(monkeypatch, auth_env):
++    db = _FakeFirestore()
++    for k, v in auth_env.items():
++        monkeypatch.setenv(k, v)
++    monkeypatch.setattr(selfhost_auth, '_db', lambda firestore_client=None: db)
++
++    primary = selfhost_auth.register_user(
++        'owner@example.com', 'correct-horse-battery', environ=auth_env, firestore_client=db
++    )
++
++    app = FastAPI()
++    app.include_router(auth_router.router, prefix='/v1/auth')
++    app.dependency_overrides[auth_endpoints.get_current_user_uid] = lambda: primary['uid']
++
++    client = TestClient(app)
++    resp = client.post('/v1/auth/companion-session')
++    assert resp.status_code == 200
++    assert resp.headers.get('cache-control') == 'no-store'
++    body = resp.json()
++    assert body['uid'] == primary['uid']
++    assert body['refresh_token'] != primary['refresh_token']
++    assert body['access_token']
+diff --git a/backend/utils/selfhost_auth.py b/backend/utils/selfhost_auth.py
+index a63c064f20..1f52a737a9 100644
+--- a/backend/utils/selfhost_auth.py
++++ b/backend/utils/selfhost_auth.py
+@@ -37,6 +37,7 @@ EMAILS_COLLECTION = '_selfhost_auth_emails'
+ META_COLLECTION = '_selfhost_auth_meta'
+ SINGLE_USER_LOCK_DOC = 'single_user_lock'
+ REFRESH_TOKENS_SUBCOLLECTION = 'refresh_tokens'
++REVOKED_FAMILIES_SUBCOLLECTION = 'revoked_refresh_families'
+ 
+ _REFRESH_TOKEN_PREFIX = 'rt1'
+ _JWT_ALGORITHM = 'HS256'
+@@ -585,6 +586,7 @@ def _issue_refresh_token(
+     cfg: SelfhostAuthConfig,
+     *,
+     family_id: Optional[str] = None,
++    session_kind: str = 'primary',
+     now: Optional[int] = None,
+     firestore_client: Any = None,
+ ) -> str:
+@@ -604,6 +606,7 @@ def _issue_refresh_token(
+                 'uid': uid,
+                 'token_version': int(token_version),
+                 'family_id': fam,
++                'session_kind': session_kind,
+                 'created_at': issued_at,
+                 'expires_at': expires_at,
+                 'revoked': False,
+@@ -631,6 +634,7 @@ def _token_bundle(
+     cfg: SelfhostAuthConfig,
+     *,
+     family_id: Optional[str] = None,
++    session_kind: str = 'primary',
+     now: Optional[int] = None,
+     firestore_client: Any = None,
+ ) -> dict[str, Any]:
+@@ -641,6 +645,7 @@ def _token_bundle(
+         int(user.get('token_version', 1)),
+         cfg,
+         family_id=family_id,
++        session_kind=session_kind,
+         now=issued_at,
+         firestore_client=firestore_client,
+     )
+@@ -820,6 +825,33 @@ def login_user(
+     return _token_bundle(user, cfg, firestore_client=client)
+ 
+ 
++def issue_companion_session(
++    uid: str,
++    *,
++    environ: Optional[Mapping[str, str]] = None,
++    firestore_client: Any = None,
++) -> dict[str, Any]:
++    """Issue an independent rotating refresh-token family for background companion uploaders."""
++    cfg = load_config(environ)
++    if not cfg.enabled:
++        raise AuthConfigError('Native self-hosted auth is not enabled')
++
++    client = _db(firestore_client)
++    user_snap = client.collection(USERS_COLLECTION).document(uid).get()
++    if not getattr(user_snap, 'exists', False):
++        raise InvalidCredentialsError('Account no longer exists')
++    user = user_snap.to_dict() or {}
++    if user.get('disabled'):
++        raise AccountDisabledError('User account is disabled')
++
++    return _token_bundle(
++        user,
++        cfg,
++        session_kind='companion',
++        firestore_client=client,
++    )
++
++
+ def refresh_session(
+     refresh_token: str,
+     *,
+@@ -840,18 +872,16 @@ def refresh_session(
+         raise AccountDisabledError('User account is disabled')
+ 
+     token_id = _token_hash(secret_part)
+-    token_ref = (
+-        client.collection(USERS_COLLECTION)
+-        .document(uid)
+-        .collection(REFRESH_TOKENS_SUBCOLLECTION)
+-        .document(token_id)
+-    )
++    user_ref = client.collection(USERS_COLLECTION).document(uid)
++    token_ref = user_ref.collection(REFRESH_TOKENS_SUBCOLLECTION).document(token_id)
+     token_snap = token_ref.get()
+     if not getattr(token_snap, 'exists', False):
+         raise InvalidRefreshTokenError('Invalid or expired refresh token')
+ 
+     token_data = token_snap.to_dict() or {}
+     now = _now_ts()
++    session_kind = str(token_data.get('session_kind') or 'primary')
++    family_id = str(token_data.get('family_id') or '')
+ 
+     if int(token_data.get('token_version', 0)) != int(user.get('token_version', 1)):
+         raise InvalidRefreshTokenError('Refresh token has been revoked')
+@@ -859,9 +889,21 @@ def refresh_session(
+     if int(token_data.get('created_at', 0)) < int(user.get('tokens_valid_after', 0)):
+         raise InvalidRefreshTokenError('Refresh token has been revoked')
+ 
++    if session_kind == 'companion' and family_id:
++        revoked_family_snap = user_ref.collection(REVOKED_FAMILIES_SUBCOLLECTION).document(family_id).get()
++        if getattr(revoked_family_snap, 'exists', False):
++            raise InvalidRefreshTokenError('Refresh token has been revoked')
++
+     if token_data.get('revoked'):
+-        # Replay of a rotated/revoked refresh token in the current epoch invalidates active tokens.
+-        revoke_refresh_tokens(uid, firestore_client=client)
++        if session_kind == 'companion' and family_id:
++            # Companion replay revokes only its own family so a dropped network response on a
++            # background worker never signs the user out of the foreground app.
++            user_ref.collection(REVOKED_FAMILIES_SUBCOLLECTION).document(family_id).set(
++                {'family_id': family_id, 'revoked_at': now}
++            )
++        else:
++            # Replay of a rotated/revoked refresh token in the current epoch invalidates active tokens.
++            revoke_refresh_tokens(uid, firestore_client=client)
+         raise InvalidRefreshTokenError('Refresh token has been revoked')
+ 
+     if now >= int(token_data.get('expires_at', 0)):
+@@ -872,7 +914,8 @@ def refresh_session(
+     return _token_bundle(
+         user,
+         cfg,
+-        family_id=str(token_data.get('family_id') or uuid.uuid4().hex),
++        family_id=family_id or uuid.uuid4().hex,
++        session_kind=session_kind,
+         now=now,
+         firestore_client=client,
+     )
+@@ -1191,9 +1234,11 @@ def delete_user(uid: str, *, delete_profile_doc: bool = False, firestore_client:
+     data = snap.to_dict() or {}
+     email = data.get('email')
+ 
+-    # Delete all stored refresh tokens first.
++    # Delete all stored refresh tokens and revoked-family tombstones first.
+     for doc_ref in user_ref.collection(REFRESH_TOKENS_SUBCOLLECTION).list_documents():
+         doc_ref.delete()
++    for doc_ref in user_ref.collection(REVOKED_FAMILIES_SUBCOLLECTION).list_documents():
++        doc_ref.delete()
+ 
+     # Release email index if still owned by this uid.
+     if email:
