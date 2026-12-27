@@ -1,9 +1,9 @@
 diff --git a/backend/tests/unit/test_selfhost_speaker_teaching_selection.py b/backend/tests/unit/test_selfhost_speaker_teaching_selection.py
 new file mode 100644
-index 0000000000..f6a8bb2325
+index 0000000000..00a61ef5b4
 --- /dev/null
 +++ b/backend/tests/unit/test_selfhost_speaker_teaching_selection.py
-@@ -0,0 +1,79 @@
+@@ -0,0 +1,96 @@
 +"""Tests for uncropped speech-dense teaching selection and clean-candidate retry."""
 +
 +import asyncio
@@ -83,6 +83,23 @@ index 0000000000..f6a8bb2325
 +    assert len(calls) == 2
 +    assert 'clean backup segment' in calls[1]
 +    assert store.rows[('users', UID, 'people', PERSON)]['speech_sample_source']['segment_ids'] == ['good-backup']
++
++
++def test_speaker_sample_min_containment_env_override(monkeypatch):
++    from utils import speaker_sample
++
++    monkeypatch.setattr(speaker_sample, 'compute_text_containment', lambda _a, _b: 0.85)
++    words = [{'text': 'one two three four five six', 'speaker': 'SPEAKER_00'}]
++
++    monkeypatch.delenv('SELFHOST_SPEAKER_SAMPLE_MIN_CONTAINMENT', raising=False)
++    _, ok_default, reason_default = speaker_sample._validate_transcription(words, 'expected', 'en')
++    assert ok_default is False
++    assert reason_default == 'text_mismatch: containment=0.85'
++
++    monkeypatch.setenv('SELFHOST_SPEAKER_SAMPLE_MIN_CONTAINMENT', '0.80')
++    _, ok_override, reason_override = speaker_sample._validate_transcription(words, 'expected', 'en')
++    assert ok_override is True
++    assert reason_override == 'ok'
 diff --git a/backend/utils/speaker_identification.py b/backend/utils/speaker_identification.py
 index 7936f660ee..d209ca85ac 100644
 --- a/backend/utils/speaker_identification.py
@@ -581,3 +598,42 @@ index c6dac0a8cc..a220c947b2 100644
          reverse=True,
      )[:TEACHING_CANDIDATE_LIMIT]
      selected: List[Tuple[float, float]] = []
+diff --git a/backend/utils/speaker_sample.py b/backend/utils/speaker_sample.py
+index 70cc8e9cab..2583577a4c 100644
+--- a/backend/utils/speaker_sample.py
++++ b/backend/utils/speaker_sample.py
+@@ -7,6 +7,7 @@ Provides functions for:
+ - Deleting samples from GCS
+ """
+ 
++import os
+ from typing import Any, Dict, List, Optional, Tuple, cast
+ 
+ from config.stt_provider_policy import normalized_stt_language
+@@ -20,6 +21,17 @@ MIN_WORDS = 5
+ MIN_CONTAINMENT = 0.9
+ MIN_DOMINANT_SPEAKER_RATIO = 0.7
+ 
++
++def _min_containment() -> float:
++    raw = os.getenv('SELFHOST_SPEAKER_SAMPLE_MIN_CONTAINMENT')
++    if raw is None or not raw.strip():
++        return MIN_CONTAINMENT
++    try:
++        value = float(raw.strip())
++    except ValueError:
++        return MIN_CONTAINMENT
++    return max(0.5, min(1.0, value))
++
+ # Chinese, Japanese and Thai don't put spaces between words, so `.split()` treats a whole
+ # segment-granular entry (Parakeet, Modulate) as a single "word" no matter how long it is.
+ # Counting characters instead keeps the same gate meaningful for these languages. 12 chars is
+@@ -133,7 +145,7 @@ def _validate_transcription(
+ 
+     if expected_text:
+         containment = compute_text_containment(transcript, expected_text)
+-        if containment < MIN_CONTAINMENT:
++        if containment < _min_containment():
+             return transcript, False, f"text_mismatch: containment={containment:.2f}"
+ 
+     return transcript, True, "ok"
