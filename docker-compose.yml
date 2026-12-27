@@ -61,6 +61,7 @@ x-omi-common-env: &omi-common-env
   OMI_HARNESS_STATE_ROOT: /data/omi-state
   OMI_PUBLIC_URL: ${OMI_PUBLIC_URL:-http://localhost:8000}
   BASE_API_URL: ${OMI_PUBLIC_URL:-http://localhost:8000}
+  MCP_AUTHORIZATION_SERVER_URL: ${OMI_PUBLIC_URL:-http://localhost:8000}
   GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
   GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
   OMI_LOCAL_STORAGE_ROOT: /data/omi-state/storage

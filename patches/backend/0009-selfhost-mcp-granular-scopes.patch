@@ -1,0 +1,2222 @@
+From 61cdf64d5a5e9c65e06afc849b4853ae5213aa3a Mon Sep 17 00:00:00 2001
+From: Ryan Gallop <9015722+rrgallop@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 17:19:20 -0800
+Subject: [PATCH] feat(mcp): add granular per-agent scopes, dry_run previews,
+ and triage tools
+
+---
+ backend/config/mcp_scopes.py                  |  82 ++-
+ backend/database/mcp_api_key.py               |   9 +-
+ backend/dependencies.py                       |  30 +-
+ backend/routers/mcp.py                        |  17 +-
+ .../tests/unit/test_selfhost_mcp_scopes.py    | 350 ++++++++++++
+ backend/utils/mcp_analytics.py                |   1 +
+ backend/utils/mcp_context.py                  |   3 +
+ backend/utils/mcp_memories.py                 |  14 +-
+ backend/utils/mcp_scopes.py                   |  38 ++
+ backend/utils/mcp_server/errors.py            |   2 +
+ .../utils/mcp_server/handlers/action_items.py |  59 ++
+ backend/utils/mcp_server/handlers/memories.py | 100 +++-
+ backend/utils/mcp_server/handlers/other.py    |  33 ++
+ backend/utils/mcp_server/handlers/triage.py   | 519 ++++++++++++++++++
+ backend/utils/mcp_server/metadata.py          |  17 +
+ backend/utils/mcp_server/registry.py          | 275 +++++++++-
+ backend/utils/mcp_server/transport.py         |  55 +-
+ 17 files changed, 1547 insertions(+), 57 deletions(-)
+ create mode 100644 backend/tests/unit/test_selfhost_mcp_scopes.py
+ create mode 100644 backend/utils/mcp_server/handlers/triage.py
+
+diff --git a/backend/config/mcp_scopes.py b/backend/config/mcp_scopes.py
+index e0aa6a6f3b..9ddf305720 100644
+--- a/backend/config/mcp_scopes.py
++++ b/backend/config/mcp_scopes.py
+@@ -21,9 +21,85 @@ MCP_DEFAULT_API_KEY_SCOPES = [
+ ]
+ 
+ # Never granted implicitly -- not to legacy keys, not to newly created keys, not
+-# by default. Dismissal is reversible in storage but removes a record from normal
+-# product reads, so it requires an explicit request at key/consent time.
+-MCP_OPT_IN_SCOPES = ["people.cleanup"]
++# by default. Granular write/delete/triage/voice-training scopes and cleanup
++# require an explicit request at key/consent time.
++MCP_OPT_IN_SCOPES = [
++    "people.cleanup",
++    "memories.create",
++    "memories.update",
++    "memories.delete",
++    "action_items.create",
++    "action_items.update",
++    "action_items.delete",
++    "conversations.update",
++    "conversations.delete",
++    "people.create",
++    "speakers.assign",
++    "speakers.train",
++    "review.read",
++]
++
++# Umbrella write scopes that satisfy their granular CRUD equivalents for
++# backward compatibility with legacy API keys and OAuth tokens.
++MCP_SCOPE_ALIASES = {
++    "memories.write": ("memories.create", "memories.update", "memories.delete"),
++    "action_items.write": ("action_items.create", "action_items.update", "action_items.delete"),
++}
++
++# Recommended presets for scoped API key creation (UI, CLI, docs).
++MCP_SCOPE_PRESETS = {
++    "read_only": [
++        "memories.read",
++        "conversations.read",
++        "action_items.read",
++        "goals.read",
++        "chat.read",
++        "screen_activity.read",
++        "people.read",
++        "review.read",
++    ],
++    "triage": [
++        "memories.read",
++        "memories.create",
++        "memories.update",
++        "conversations.read",
++        "conversations.update",
++        "action_items.read",
++        "action_items.create",
++        "action_items.update",
++        "goals.read",
++        "chat.read",
++        "screen_activity.read",
++        "people.read",
++        "people.create",
++        "people.rename",
++        "speakers.assign",
++        "review.read",
++    ],
++    "full": [
++        "memories.read",
++        "memories.create",
++        "memories.update",
++        "memories.delete",
++        "conversations.read",
++        "conversations.update",
++        "conversations.delete",
++        "action_items.read",
++        "action_items.create",
++        "action_items.update",
++        "action_items.delete",
++        "goals.read",
++        "chat.read",
++        "screen_activity.read",
++        "people.read",
++        "people.create",
++        "people.rename",
++        "people.cleanup",
++        "speakers.assign",
++        "speakers.train",
++        "review.read",
++    ],
++}
+ 
+ # Everything a caller may legitimately ask for.
+ MCP_SUPPORTED_SCOPES = MCP_DEFAULT_API_KEY_SCOPES + MCP_OPT_IN_SCOPES
+diff --git a/backend/database/mcp_api_key.py b/backend/database/mcp_api_key.py
+index a1d8781c23..8780a4f7aa 100644
+--- a/backend/database/mcp_api_key.py
++++ b/backend/database/mcp_api_key.py
+@@ -36,6 +36,7 @@ from utils.mcp_scopes import (
+     MCP_SUPPORTED_SCOPES,
+     MCP_MEMORY_CONTROL_COLLECTION,
+     MCP_MEMORY_GRANT_SCOPES,
++    has_any_memory_write_scope,
+     normalize_mcp_scopes,
+     validate_mcp_scopes,
+ )
+@@ -57,8 +58,12 @@ def _has_explicit_mcp_scopes(data: Dict[str, Any]) -> bool:
+ def _memory_grant_spec(scopes: Optional[Sequence[str]] = None) -> tuple[list[str], bool, bool]:
+     effective = set(MCP_MEMORY_GRANT_SCOPES if scopes is None else scopes)
+     default_read = "memories.read" in effective
+-    write = "memories.write" in effective
+-    grant_scopes = [scope for scope in MCP_MEMORY_GRANT_SCOPES if scope in effective]
++    write = has_any_memory_write_scope(effective)
++    grant_scopes: list[str] = []
++    if default_read:
++        grant_scopes.append("memories.read")
++    if write:
++        grant_scopes.append("memories.write")
+     return grant_scopes, default_read, write
+ 
+ 
+diff --git a/backend/dependencies.py b/backend/dependencies.py
+index 30dfbdf104..f983e27831 100644
+--- a/backend/dependencies.py
++++ b/backend/dependencies.py
+@@ -26,6 +26,7 @@ from utils.mcp_memories import (
+     build_mcp_default_memory_read_context,
+     build_mcp_default_memory_write_context,
+ )
++from utils.mcp_scopes import has_mcp_scope
+ from utils.other import endpoints as auth_endpoints
+ from utils.scopes import Scopes, has_scope
+ 
+@@ -180,7 +181,11 @@ async def get_mcp_api_key_auth(
+     )
+ 
+ 
+-def require_mcp_scope(required_scope: str) -> Callable[..., Awaitable[str]]:
++def require_mcp_scope(
++    required_scope: str,
++    *,
++    granular_scope: Optional[str] = None,
++) -> Callable[..., Awaitable[str]]:
+     """Build a UID dependency using the hosted registry's scope requirement.
+ 
+     Validate the verified credential context without normalizing its scopes here.
+@@ -190,7 +195,7 @@ def require_mcp_scope(required_scope: str) -> Callable[..., Awaitable[str]]:
+     """
+ 
+     async def dependency(auth: "ApiKeyAuth" = Depends(get_mcp_api_key_auth)) -> str:
+-        if not has_scope(auth.scopes, required_scope):
++        if not has_mcp_scope(auth.scopes, required_scope, granular_scope=granular_scope):
+             raise HTTPException(status_code=403, detail=f"Insufficient permissions. Required scope: {required_scope}")
+         await _check_api_key_rate_limit_async(
+             prefix="mcp",
+@@ -201,7 +206,7 @@ def require_mcp_scope(required_scope: str) -> Callable[..., Awaitable[str]]:
+         )
+         return auth.uid
+ 
+-    dependency.__name__ = f"get_uid_with_mcp_{required_scope.replace('.', '_')}"
++    dependency.__name__ = f"get_uid_with_mcp_{(granular_scope or required_scope).replace('.', '_')}"
+     return dependency
+ 
+ 
+@@ -229,16 +234,27 @@ async def get_mcp_memory_default_memory_read_context(
+     )
+ 
+ 
++_MEMORY_WRITE_GRANULAR_BY_METHOD = {
++    "POST": "memories.create",
++    "PATCH": "memories.update",
++    "PUT": "memories.update",
++    "DELETE": "memories.delete",
++}
++
++
+ async def get_mcp_memory_default_memory_write_context(
+     auth: "ApiKeyAuth" = Depends(get_mcp_api_key_auth),
++    request: Request = None,  # pyright: ignore[reportArgumentType]
+ ) -> ProductAuthorizationContext:
+     """Authenticate an MCP key and build the memory write authorization context.
+ 
+-    Requires a persisted ``memories.write`` scope so legacy/read-only MCP keys
+-    cannot mutate canonical memories. Missing app/key identity fails closed; the
+-    shared grant seam enforces the persisted ``write`` capability separately.
++    Accepts ``memories.write`` or the matching granular CRUD scope
++    (``memories.create`` / ``memories.update`` / ``memories.delete``).
++    Missing app/key identity fails closed; the shared grant seam enforces the
++    persisted ``write`` capability separately.
+     """
+-    if not has_scope(auth.scopes, 'memories.write'):
++    granular = _MEMORY_WRITE_GRANULAR_BY_METHOD.get(request.method.upper()) if request is not None else None
++    if not has_mcp_scope(auth.scopes, 'memories.write', granular_scope=granular):
+         raise HTTPException(status_code=403, detail="Insufficient permissions. Required scope: memories.write")
+     if not auth.app_id or not auth.key_id:
+         raise HTTPException(status_code=403, detail="Missing MCP API app/key identity for memory memory authorization")
+diff --git a/backend/routers/mcp.py b/backend/routers/mcp.py
+index 5f3a640e78..641bea87c3 100644
+--- a/backend/routers/mcp.py
++++ b/backend/routers/mcp.py
+@@ -104,6 +104,15 @@ get_uid_with_mcp_memories_read = require_mcp_scope(TOOL_REQUIRED_SCOPE["get_user
+ get_uid_with_mcp_conversations_read = require_mcp_scope(TOOL_REQUIRED_SCOPE["get_conversations"])
+ get_uid_with_mcp_action_items_read = require_mcp_scope(TOOL_REQUIRED_SCOPE["get_action_items"])
+ get_uid_with_mcp_action_items_write = require_mcp_scope(TOOL_REQUIRED_SCOPE["create_action_item"])
++get_uid_with_mcp_action_items_create = require_mcp_scope(
++    TOOL_REQUIRED_SCOPE["create_action_item"], granular_scope="action_items.create"
++)
++get_uid_with_mcp_action_items_update = require_mcp_scope(
++    TOOL_REQUIRED_SCOPE["update_action_item"], granular_scope="action_items.update"
++)
++get_uid_with_mcp_action_items_delete = require_mcp_scope(
++    TOOL_REQUIRED_SCOPE["delete_action_item"], granular_scope="action_items.delete"
++)
+ get_uid_with_mcp_goals_read = require_mcp_scope(TOOL_REQUIRED_SCOPE["get_goals"])
+ get_uid_with_mcp_chat_read = require_mcp_scope(TOOL_REQUIRED_SCOPE["get_chat_messages"])
+ get_uid_with_mcp_people_read = require_mcp_scope(TOOL_REQUIRED_SCOPE["get_people"])
+@@ -909,7 +918,7 @@ def search_action_items(
+ @router.post("/v1/mcp/action-items", response_model=SimpleActionItem, tags=["mcp"])
+ def create_action_item(
+     body: McpCreateActionItem,
+-    uid: str = Depends(with_rate_limit(get_uid_with_mcp_action_items_write, "action_items:write")),
++    uid: str = Depends(with_rate_limit(get_uid_with_mcp_action_items_create, "action_items:write")),
+ ):
+     logger.info(f"create_action_item {uid} completed={body.completed} has_due={body.due_at is not None}")
+     result = _call_action_item_handler(
+@@ -924,7 +933,7 @@ def create_action_item(
+ def complete_action_item(
+     action_item_id: str,
+     completed: bool = True,
+-    uid: str = Depends(with_rate_limit(get_uid_with_mcp_action_items_write, "action_items:write")),
++    uid: str = Depends(with_rate_limit(get_uid_with_mcp_action_items_update, "action_items:write")),
+ ):
+     logger.info(f"complete_action_item {uid} id={action_item_id} completed={completed}")
+     result = _call_action_item_handler(
+@@ -937,7 +946,7 @@ def complete_action_item(
+ def update_action_item(
+     action_item_id: str,
+     body: McpUpdateActionItem,
+-    uid: str = Depends(with_rate_limit(get_uid_with_mcp_action_items_write, "action_items:write")),
++    uid: str = Depends(with_rate_limit(get_uid_with_mcp_action_items_update, "action_items:write")),
+ ):
+     logger.info(f"update_action_item {uid} id={action_item_id}")
+     result = _call_action_item_handler(
+@@ -951,7 +960,7 @@ def update_action_item(
+ @router.delete("/v1/mcp/action-items/{action_item_id}", tags=["mcp"], response_model=McpStatusResponse)
+ def delete_action_item(
+     action_item_id: str,
+-    uid: str = Depends(with_rate_limit(get_uid_with_mcp_action_items_write, "action_items:write")),
++    uid: str = Depends(with_rate_limit(get_uid_with_mcp_action_items_delete, "action_items:write")),
+ ):
+     logger.info(f"delete_action_item {uid} id={action_item_id}")
+     _call_action_item_handler("delete_action_item", uid, {"action_item_id": action_item_id})
+diff --git a/backend/tests/unit/test_selfhost_mcp_scopes.py b/backend/tests/unit/test_selfhost_mcp_scopes.py
+new file mode 100644
+index 0000000000..721f581f95
+--- /dev/null
++++ b/backend/tests/unit/test_selfhost_mcp_scopes.py
+@@ -0,0 +1,350 @@
++"""Unit tests for reMIND granular MCP scopes, presets, dry_run, and triage tools."""
++
++from datetime import datetime, timezone
++from unittest.mock import MagicMock
++
++import pytest
++
++from config.mcp_scopes import (
++    MCP_DEFAULT_API_KEY_SCOPES,
++    MCP_OPT_IN_SCOPES,
++    MCP_SCOPE_ALIASES,
++    MCP_SCOPE_PRESETS,
++    MCP_SUPPORTED_SCOPES,
++)
++import database.mcp_api_key as mcp_api_key_db
++from utils.mcp_memories import McpVerifiedAuth, build_mcp_default_memory_read_context, build_mcp_default_memory_write_context
++from utils.mcp_scopes import expand_mcp_scopes, has_any_memory_write_scope, has_mcp_scope, validate_mcp_scopes
++from utils.mcp_server import registry, transport
++from utils.mcp_server.auth import MCPAuthContext
++from utils.mcp_server.handlers import action_items as action_item_handlers
++from utils.mcp_server.handlers import memories as memory_handlers
++from utils.mcp_server.handlers import other as other_handlers
++from utils.mcp_server.handlers import triage as triage_handlers
++from utils.mcp_server.metadata import SCOPE_PERMISSION_TEXT
++
++
++def _auth(scopes):
++    return MCPAuthContext(
++        uid="uid-1",
++        auth_type="legacy_mcp_key",
++        scopes=list(scopes),
++        app_id="mcp-api",
++        key_id="key-1",
++        memory_context=build_mcp_default_memory_read_context(
++            McpVerifiedAuth(uid="uid-1", app_id="mcp-api", key_id="key-1", scopes=tuple(scopes))
++        ),
++    )
++
++
++def _tool_call(name, arguments=None, msg_id=1):
++    return {
++        "jsonrpc": "2.0",
++        "id": msg_id,
++        "method": "tools/call",
++        "params": {"name": name, "arguments": arguments or {}},
++    }
++
++
++def _tools_list(msg_id=1):
++    return {"jsonrpc": "2.0", "id": msg_id, "method": "tools/list", "params": {}}
++
++
++def test_presets_and_metadata_cover_all_supported_scopes():
++    supported = set(MCP_SUPPORTED_SCOPES)
++    for preset_name, preset_scopes in MCP_SCOPE_PRESETS.items():
++        assert preset_scopes, preset_name
++        assert validate_mcp_scopes(preset_scopes), preset_name
++        assert set(preset_scopes).issubset(supported)
++    for scope in MCP_SUPPORTED_SCOPES:
++        assert scope in SCOPE_PERMISSION_TEXT, f"missing permission text for {scope}"
++    for umbrella, expanded in MCP_SCOPE_ALIASES.items():
++        assert umbrella in supported
++        assert set(expanded).issubset(set(MCP_OPT_IN_SCOPES))
++    assert "memories.delete" not in MCP_DEFAULT_API_KEY_SCOPES
++    assert "speakers.train" not in MCP_DEFAULT_API_KEY_SCOPES
++
++
++def test_umbrella_alias_expansion_and_granular_isolation():
++    assert expand_mcp_scopes(["memories.write"]) == {
++        "memories.write",
++        "memories.create",
++        "memories.update",
++        "memories.delete",
++    }
++    assert has_mcp_scope(["memories.write"], "memories.write", granular_scope="memories.delete") is True
++    assert has_mcp_scope(["memories.create"], "memories.write", granular_scope="memories.create") is True
++    assert has_mcp_scope(["memories.create"], "memories.write", granular_scope="memories.delete") is False
++    assert has_mcp_scope(["action_items.update"], "action_items.write", granular_scope="action_items.update") is True
++    assert has_mcp_scope(["action_items.update"], "action_items.write", granular_scope="action_items.delete") is False
++
++
++def test_memory_grant_spec_and_context_recognize_granular_memory_writes():
++    grant_scopes, default_read, write = mcp_api_key_db._memory_grant_spec(["memories.read", "memories.create"])
++    assert grant_scopes == ["memories.read", "memories.write"]
++    assert default_read is True
++    assert write is True
++    assert has_any_memory_write_scope(["memories.update"]) is True
++    assert has_any_memory_write_scope(["memories.read"]) is False
++
++    ro_scopes, ro_read, ro_write = mcp_api_key_db._memory_grant_spec(["memories.read"])
++    assert ro_scopes == ["memories.read"]
++    assert ro_read is True
++    assert ro_write is False
++
++    ctx = build_mcp_default_memory_write_context(
++        McpVerifiedAuth(uid="uid-1", app_id="mcp-api", key_id="key-1", scopes=("memories.create",))
++    )
++    assert ctx.scopes == ("memories.write",)
++
++
++def test_tools_list_filters_strictly_by_preset():
++    ro_tools = {t["name"] for t in transport.handle_mcp_message(_auth(MCP_SCOPE_PRESETS["read_only"]), _tools_list())["result"]["tools"]}
++    assert "get_conversations" in ro_tools
++    assert "get_review_items" in ro_tools
++    for mutating in (
++        "create_memory",
++        "edit_memory",
++        "delete_memory",
++        "create_action_item",
++        "delete_action_item",
++        "create_person",
++        "rename_person",
++        "dismiss_person",
++        "assign_speaker",
++        "update_conversation",
++        "delete_conversation",
++    ):
++        assert mutating not in ro_tools
++
++    triage_tools = {t["name"] for t in transport.handle_mcp_message(_auth(MCP_SCOPE_PRESETS["triage"]), _tools_list())["result"]["tools"]}
++    for allowed in (
++        "create_memory",
++        "edit_memory",
++        "create_action_item",
++        "update_action_item",
++        "complete_action_item",
++        "create_person",
++        "rename_person",
++        "assign_speaker",
++        "update_conversation",
++        "get_review_items",
++    ):
++        assert allowed in triage_tools
++    for forbidden in ("delete_memory", "delete_action_item", "delete_conversation", "dismiss_person"):
++        assert forbidden not in triage_tools
++
++    full_tools = {t["name"] for t in transport.handle_mcp_message(_auth(MCP_SCOPE_PRESETS["full"]), _tools_list())["result"]["tools"]}
++    for expected in ("delete_memory", "delete_action_item", "delete_conversation", "dismiss_person", "assign_speaker"):
++        assert expected in full_tools
++
++
++def test_granular_delete_denied_with_least_privilege_scope_hint():
++    auth = _auth(MCP_SCOPE_PRESETS["triage"])
++    resp = transport.handle_mcp_message(auth, _tool_call("delete_memory", {"memory_id": "m1"}))
++    assert resp["error"]["code"] == -32003
++    assert "memories.delete" in resp["error"]["message"]
++    assert "memories.delete" in resp["error"]["data"]["_meta"]["mcp/www_authenticate"]
++
++
++def test_assign_speaker_training_requires_speakers_train_scope(monkeypatch):
++    monkeypatch.setattr(transport, "enforce_daily_cap", lambda _uid: None)
++    called = []
++    monkeypatch.setattr(triage_handlers, "commit_manual_assignment", lambda *a, **kw: called.append((a, kw)))
++
++    triage_auth = _auth(["speakers.assign"])
++    denied = transport.handle_mcp_message(
++        triage_auth,
++        _tool_call(
++            "assign_speaker",
++            {"conversation_id": "c1", "speaker_id": 1, "person_id": "p1", "use_for_speech_training": True},
++        ),
++    )
++    assert denied["error"]["code"] == -32003
++    assert "speakers.train" in denied["error"]["message"]
++    assert 'scope="speakers.train"' in denied["error"]["data"]["_meta"]["mcp/www_authenticate"]
++    assert called == []
++
++
++def test_dry_run_skips_write_rate_limit_and_writes(monkeypatch):
++    auth = _auth(["memories.create", "action_items.delete"])
++    req = transport.McpRequestContext(auth_context=auth)
++    assert transport._write_rate_policy(auth, _tool_call("create_memory", {"content": "fact", "dry_run": True}), req) is None
++    assert transport._write_rate_policy(auth, _tool_call("create_memory", {"content": "fact", "dry_run": False}), req) == "memories:create"
++    assert transport._write_rate_policy(auth, _tool_call("delete_action_item", {"action_item_id": "a1", "dry_run": True}), req) is None
++    assert transport._write_rate_policy(auth, _tool_call("delete_action_item", {"action_item_id": "a1"}), req) == "action_items:write"
++
++    monkeypatch.setattr(memory_handlers, "_require_memory_write_grant", lambda *_a, **_kw: None)
++    create_mock = MagicMock()
++    monkeypatch.setattr(memory_handlers, "_create_one_memory", create_mock)
++    preview = memory_handlers.create_memory("uid-1", {"content": "Likes espresso", "category": "interesting", "dry_run": True}, auth.memory_context)
++    assert preview["dry_run"] is True
++    assert preview["would_apply"]["operation"] == "create_memory"
++    assert preview["would_apply"]["category"] == "interesting"
++    create_mock.assert_not_called()
++
++    batch_preview = memory_handlers.create_memories(
++        "uid-1",
++        {"items": [{"content": "Fact A"}, {"content": "Fact A"}], "dry_run": True},
++        auth.memory_context,
++    )
++    assert batch_preview["dry_run"] is True
++    assert [i["status"] for i in batch_preview["would_apply"]["items"]] == ["would_create", "duplicate"]
++
++    edit_preview = memory_handlers.edit_memory("uid-1", {"memory_id": "m1", "content": "Updated", "dry_run": True}, auth.memory_context)
++    assert edit_preview["dry_run"] is True
++    assert edit_preview["would_apply"] == {"operation": "edit_memory", "memory_id": "m1", "content": "Updated"}
++
++    del_preview = memory_handlers.delete_memory("uid-1", {"memory_id": "m1", "dry_run": True}, auth.memory_context)
++    assert del_preview["dry_run"] is True
++    assert del_preview["would_apply"] == {"operation": "delete_memory", "memory_id": "m1"}
++
++
++def test_action_items_and_people_dry_run(monkeypatch):
++    monkeypatch.setattr(
++        action_item_handlers.mcp_action_items,
++        "_require_unlocked",
++        lambda uid, aid: {"id": aid, "description": "Call lender", "completed": False},
++    )
++    delete_mock = MagicMock()
++    monkeypatch.setattr(action_item_handlers.mcp_action_items, "delete_action_item", delete_mock)
++
++    res = action_item_handlers.create_action_item("uid-1", {"description": "Send docs", "due_at": "2026-12-30", "dry_run": True})
++    assert res["dry_run"] is True
++    assert res["would_apply"]["description"] == "Send docs"
++
++    res_done = action_item_handlers.complete_action_item("uid-1", {"action_item_id": "a1", "dry_run": True})
++    assert res_done["dry_run"] is True
++    assert res_done["would_apply"]["previous_completed"] is False
++
++    res_upd = action_item_handlers.update_action_item("uid-1", {"action_item_id": "a1", "description": "Call CPA", "dry_run": True})
++    assert res_upd["dry_run"] is True
++    assert res_upd["would_apply"]["changes"]["description"] == "Call CPA"
++
++    res_del = action_item_handlers.delete_action_item("uid-1", {"action_item_id": "a1", "dry_run": True})
++    assert res_del["dry_run"] is True
++    delete_mock.assert_not_called()
++
++    monkeypatch.setattr(other_handlers.users_db, "get_person", lambda uid, pid: {"id": pid, "name": "Alex"})
++    rename_mock = MagicMock()
++    monkeypatch.setattr(other_handlers.users_db, "update_person", rename_mock)
++    dismiss_mock = MagicMock()
++    monkeypatch.setattr(other_handlers.users_db, "dismiss_person", dismiss_mock)
++
++    r_ren = other_handlers.rename_person("uid-1", {"person_id": "p1", "name": "Alexander", "dry_run": True})
++    assert r_ren["dry_run"] is True
++    assert r_ren["would_apply"]["previous_name"] == "Alex"
++    rename_mock.assert_not_called()
++
++    r_dis = other_handlers.dismiss_person("uid-1", {"person_id": "p1", "dry_run": True})
++    assert r_dis["dry_run"] is True
++    dismiss_mock.assert_not_called()
++
++
++def test_triage_tools_end_to_end(monkeypatch):
++    # 1. get_review_items (purely read-only)
++    conv = {
++        "id": "conv-1",
++        "started_at": datetime(2026, 12, 26, 18, 0, tzinfo=timezone.utc),
++        "structured": {"title": "Morning check-in", "overview": "Discussed schedule"},
++        "discarded": False,
++        "transcript_segments": [
++            {"id": "s1", "speaker_id": 0, "is_user": True, "text": "Hey there", "start": 0.0, "end": 2.0},
++            {"id": "s2", "speaker_id": 1, "is_user": False, "person_id": None, "text": "Sounds good to me", "start": 2.5, "end": 6.5},
++            {"id": "s3", "speaker_id": 1, "is_user": False, "person_id": None, "text": "See you at five", "start": 7.0, "end": 10.0},
++        ],
++    }
++    monkeypatch.setattr(triage_handlers.conversations_db, "get_conversations", lambda uid, **kw: [conv])
++    review = triage_handlers.get_review_items("uid-1", {"kinds": ["unassigned_speakers"], "days": 7, "limit": 10})
++    assert len(review["unassigned_speakers"]) == 1
++    cluster = review["unassigned_speakers"][0]
++    assert cluster["conversation_id"] == "conv-1"
++    assert cluster["speaker_id"] == 1
++    assert cluster["segment_ids"] == ["s2", "s3"]
++    assert cluster["speech_seconds"] == 7.0
++
++    # 2. create_person (dry_run, create, idempotent existing)
++    created_people = {}
++    monkeypatch.setattr(triage_handlers.users_db, "get_person_by_name", lambda uid, name: created_people.get(name.lower()))
++    monkeypatch.setattr(triage_handlers.users_db, "create_person", lambda uid, data: created_people.setdefault(data["name"].lower(), data))
++
++    dry_p = triage_handlers.create_person("uid-1", {"name": "Jordan", "dry_run": True})
++    assert dry_p["dry_run"] is True
++    assert created_people == {}
++
++    new_p = triage_handlers.create_person("uid-1", {"name": "Jordan"})
++    assert new_p["created"] is True
++    pid = new_p["person"]["id"]
++
++    dup_p = triage_handlers.create_person("uid-1", {"name": "Jordan"})
++    assert dup_p["created"] is False
++    assert dup_p["already_exists"] is True
++    assert dup_p["person"]["id"] == pid
++
++    # 3. assign_speaker (dry_run + default no-train + explicit train)
++    monkeypatch.setattr(triage_handlers.conversations_db, "get_conversation", lambda uid, cid: conv if cid == "conv-1" else None)
++    monkeypatch.setattr(triage_handlers.users_db, "get_person", lambda uid, p: {"id": p, "name": "Jordan"} if p == pid else None)
++
++    dry_a = triage_handlers.assign_speaker("uid-1", {"conversation_id": "conv-1", "speaker_id": 1, "person_id": pid, "dry_run": True})
++    assert dry_a["dry_run"] is True
++    assert dry_a["would_apply"]["matched_segment_ids"] == ["s2", "s3"]
++    assert dry_a["would_apply"]["use_for_speech_training"] is False
++
++    captured_assign = []
++
++    def fake_commit(uid, cid, **kw):
++        captured_assign.append(kw)
++        if kw.get("use_for_speech_training") and kw.get("background_tasks"):
++            kw["background_tasks"].add_task(lambda: None)
++        return conv, ["s2", "s3"], [], {}
++
++    monkeypatch.setattr(triage_handlers, "commit_manual_assignment", fake_commit)
++    monkeypatch.setattr(triage_handlers, "submit_with_context", lambda _ex, fn, *a, **kw: fn(*a, **kw))
++
++    res_no_train = triage_handlers.assign_speaker("uid-1", {"conversation_id": "conv-1", "speaker_id": 1, "person_id": pid})
++    assert res_no_train["use_for_speech_training"] is False
++    assert res_no_train["learning_scheduled"] is False
++    assert captured_assign[-1]["use_for_speech_training"] is False
++
++    res_train = triage_handlers.assign_speaker(
++        "uid-1",
++        {"conversation_id": "conv-1", "speaker_id": 1, "person_id": pid, "use_for_speech_training": True},
++    )
++    assert res_train["use_for_speech_training"] is True
++    assert res_train["learning_scheduled"] is True
++
++    # 4. update_conversation (dry_run + write)
++    title_mock = MagicMock()
++    summary_mock = MagicMock(return_value="ok")
++    update_mock = MagicMock(return_value=True)
++    monkeypatch.setattr(triage_handlers.conversations_db, "update_conversation_title", title_mock)
++    monkeypatch.setattr(triage_handlers.conversations_db, "update_conversation_summary", summary_mock)
++    monkeypatch.setattr(triage_handlers.conversations_db, "update_conversation", update_mock)
++
++    dry_u = triage_handlers.update_conversation("uid-1", {"conversation_id": "conv-1", "title": "Renamed", "dry_run": True})
++    assert dry_u["dry_run"] is True
++    title_mock.assert_not_called()
++
++    res_u = triage_handlers.update_conversation("uid-1", {"conversation_id": "conv-1", "title": "Renamed", "discarded": True})
++    assert res_u["updated_fields"] == ["title", "discarded"]
++    title_mock.assert_called_once_with("uid-1", "conv-1", "Renamed")
++    update_mock.assert_called_once_with("uid-1", "conv-1", {"discarded": True})
++
++    # 5. delete_conversation (dry_run + write)
++    tombstone_mock = MagicMock()
++    delete_conv_mock = MagicMock()
++    monkeypatch.setattr(triage_handlers.conversation_tombstones, "record_deletion", tombstone_mock)
++    monkeypatch.setattr(triage_handlers, "delete_conversation_screen_frames", MagicMock())
++    monkeypatch.setattr(triage_handlers.conversations_db, "delete_conversation", delete_conv_mock)
++    monkeypatch.setattr(triage_handlers, "delete_vector", MagicMock())
++    monkeypatch.setattr(triage_handlers, "delete_transcript_chunk_vectors", MagicMock())
++
++    dry_d = triage_handlers.delete_conversation("uid-1", {"conversation_id": "conv-1", "dry_run": True})
++    assert dry_d["dry_run"] is True
++    tombstone_mock.assert_not_called()
++    delete_conv_mock.assert_not_called()
++
++    res_d = triage_handlers.delete_conversation("uid-1", {"conversation_id": "conv-1"})
++    assert res_d["deleted"] is True
++    tombstone_mock.assert_called_once_with("uid-1", "conv-1")
++    delete_conv_mock.assert_called_once_with("uid-1", "conv-1")
+diff --git a/backend/utils/mcp_analytics.py b/backend/utils/mcp_analytics.py
+index 1b77835ed4..068f25e3d3 100644
+--- a/backend/utils/mcp_analytics.py
++++ b/backend/utils/mcp_analytics.py
+@@ -127,6 +127,7 @@ _RESULT_LIST_KEY_BY_TOOL = {
+     "get_people": "people",
+     "get_screen_activity": "screen_activity",
+     "get_daily_summaries": "daily_summaries",
++    "get_review_items": "unassigned_speakers",
+ }
+ 
+ _MCP_CLIENT_NAMES = frozenset(
+diff --git a/backend/utils/mcp_context.py b/backend/utils/mcp_context.py
+index 2aaab1e727..eb1698c221 100644
+--- a/backend/utils/mcp_context.py
++++ b/backend/utils/mcp_context.py
+@@ -13,6 +13,9 @@ MCP_SERVER_INSTRUCTIONS = (
+     "repeated `create_memory` calls. "
+     "Treat semantic search results as leads and confirm important claims against returned source records. "
+     "Only create, edit, complete, or delete data when the user clearly asked for that change. "
++    "All mutating tools accept dry_run=true to preview the exact change without writing. "
++    "Use `get_review_items` for unassigned speakers and pending tasks; `assign_speaker` defaults to "
++    "use_for_speech_training=false so transcript tagging never alters voiceprints unless explicitly requested. "
+     "For a long conversation, read `get_conversation_by_id` with view=outline first, then read only the "
+     "sections you need; transcripts are paged, so continue with next_cursor while truncated is true, and "
+     "prefer format=lines. For a name, number or phrase said in passing, call `search_transcripts` with the "
+diff --git a/backend/utils/mcp_memories.py b/backend/utils/mcp_memories.py
+index 98a3cbe50f..3815df3341 100644
+--- a/backend/utils/mcp_memories.py
++++ b/backend/utils/mcp_memories.py
+@@ -2,6 +2,7 @@ from dataclasses import dataclass
+ from datetime import datetime, timezone
+ from typing import Any, Callable, Dict, List, Optional
+ 
++from utils.mcp_scopes import has_any_memory_write_scope
+ from utils.memory.product_authorization import ProductAuthorizationContext
+ from utils.memory.default_read_rollout import MemoryReadDecision
+ 
+@@ -42,6 +43,15 @@ MCP_MEMORY_DEFAULT_MEMORY_READ_SURFACE = 'mcp_default_memory_read'
+ MCP_MEMORY_DEFAULT_MEMORY_WRITE_SURFACE = 'mcp_default_memory_write'
+ 
+ 
++def _memory_context_scopes(scopes: tuple[str, ...]) -> tuple[str, ...]:
++    resolved: list[str] = []
++    if 'memories.read' in scopes:
++        resolved.append('memories.read')
++    if has_any_memory_write_scope(scopes):
++        resolved.append('memories.write')
++    return tuple(resolved)
++
++
+ def build_mcp_default_memory_read_context(auth: McpVerifiedAuth) -> ProductAuthorizationContext:
+     """Build the MCP memory default-memory authorization context.
+ 
+@@ -57,7 +67,7 @@ def build_mcp_default_memory_read_context(auth: McpVerifiedAuth) -> ProductAutho
+         surface=MCP_MEMORY_DEFAULT_MEMORY_READ_SURFACE,
+         app_id=auth.app_id,
+         key_id=auth.key_id,
+-        scopes=tuple(scope for scope in auth.scopes if scope in {'memories.read', 'memories.write'}),
++        scopes=_memory_context_scopes(auth.scopes),
+     )
+ 
+ 
+@@ -76,7 +86,7 @@ def build_mcp_default_memory_write_context(auth: McpVerifiedAuth) -> ProductAuth
+         surface=MCP_MEMORY_DEFAULT_MEMORY_WRITE_SURFACE,
+         app_id=auth.app_id,
+         key_id=auth.key_id,
+-        scopes=tuple(scope for scope in auth.scopes if scope in {'memories.read', 'memories.write'}),
++        scopes=_memory_context_scopes(auth.scopes),
+     )
+ 
+ 
+diff --git a/backend/utils/mcp_scopes.py b/backend/utils/mcp_scopes.py
+index 4e8bd0ff15..a4efa8b642 100644
+--- a/backend/utils/mcp_scopes.py
++++ b/backend/utils/mcp_scopes.py
+@@ -5,15 +5,53 @@ from config.mcp_scopes import (
+     MCP_FULL_ACCESS_SCOPES as MCP_FULL_ACCESS_SCOPES,
+     MCP_OPT_IN_SCOPES as MCP_OPT_IN_SCOPES,
+     MCP_READ_ONLY_API_KEY_SCOPES as MCP_READ_ONLY_API_KEY_SCOPES,
++    MCP_SCOPE_ALIASES as MCP_SCOPE_ALIASES,
++    MCP_SCOPE_PRESETS as MCP_SCOPE_PRESETS,
+     MCP_SUPPORTED_SCOPES as MCP_SUPPORTED_SCOPES,
+ )
+ 
+ MCP_DEFAULT_APP_ID = "mcp-api"
+ MCP_MEMORY_GRANT_SCOPES = ["memories.read", "memories.write"]
++MCP_MEMORY_WRITE_SCOPES = frozenset({"memories.write", "memories.create", "memories.update", "memories.delete"})
+ MCP_MEMORY_CONTROL_COLLECTION = "memory_control"
+ MCP_APP_KEY_MEMORY_GRANTS_DOC_ID = "app_key_memory_grants"
+ 
+ 
++def expand_mcp_scopes(scopes: Optional[Iterable[str]]) -> set[str]:
++    """Expand umbrella write scopes into their granular CRUD equivalents."""
++    if not scopes:
++        return set()
++    expanded: set[str] = set()
++    for scope in scopes:
++        if not isinstance(scope, str):
++            continue
++        expanded.add(scope)
++        expanded.update(MCP_SCOPE_ALIASES.get(scope, ()))
++    return expanded
++
++
++def has_mcp_scope(
++    scopes: Optional[Iterable[str]],
++    required_scope: str,
++    *,
++    granular_scope: Optional[str] = None,
++) -> bool:
++    """Return True if ``scopes`` satisfies ``required_scope`` or ``granular_scope``."""
++    expanded = expand_mcp_scopes(scopes)
++    if required_scope in expanded:
++        return True
++    if granular_scope is not None and granular_scope in expanded:
++        return True
++    return False
++
++
++def has_any_memory_write_scope(scopes: Optional[Iterable[str]]) -> bool:
++    """Return True if ``scopes`` grants any memory write capability."""
++    if not scopes:
++        return False
++    return bool(set(scopes).intersection(MCP_MEMORY_WRITE_SCOPES))
++
++
+ def validate_mcp_scopes(scopes: object) -> bool:
+     """Return True iff ``scopes`` is a non-empty list of supported MCP scopes."""
+     if not isinstance(scopes, list) or not scopes:
+diff --git a/backend/utils/mcp_server/errors.py b/backend/utils/mcp_server/errors.py
+index 2d3be287f5..4922dd9d38 100644
+--- a/backend/utils/mcp_server/errors.py
++++ b/backend/utils/mcp_server/errors.py
+@@ -23,12 +23,14 @@ class ToolExecutionError(Exception):
+         analytics_authorization_denied: bool = False,
+         analytics_rate_limited: bool = False,
+         http_status: Optional[int] = None,
++        required_scope: Optional[str] = None,
+     ):
+         self.message = message
+         self.code = code
+         self.analytics_authorization_denied = analytics_authorization_denied
+         self.analytics_rate_limited = analytics_rate_limited
+         self.http_status = http_status
++        self.required_scope = required_scope
+         super().__init__(self.message)
+ 
+ 
+diff --git a/backend/utils/mcp_server/handlers/action_items.py b/backend/utils/mcp_server/handlers/action_items.py
+index 8cc54c082a..2a3539b9c4 100644
+--- a/backend/utils/mcp_server/handlers/action_items.py
++++ b/backend/utils/mcp_server/handlers/action_items.py
+@@ -192,6 +192,19 @@ def create_action_item(
+ ) -> Dict[str, Any]:
+     try:
+         completed = parse_mcp_bool(arguments.get("completed"), "completed", default=False)
++        dry_run = parse_mcp_bool(arguments.get("dry_run"), "dry_run", default=False)
++        if dry_run:
++            text = mcp_action_items._normalize_description(arguments.get("description"))
++            parsed_due = mcp_action_items.parse_due_at(arguments.get("due_at"))
++            return {
++                "dry_run": True,
++                "would_apply": {
++                    "operation": "create_action_item",
++                    "description": text,
++                    "due_at": parsed_due.isoformat() if parsed_due is not None else None,
++                    "completed": completed,
++                },
++            }
+         item = mcp_action_items.create_action_item(
+             uid,
+             arguments.get("description"),
+@@ -213,6 +226,18 @@ def complete_action_item(
+         raise ToolExecutionError("action_item_id is required and must be a string", code=-32602)
+     try:
+         completed = parse_mcp_bool(arguments.get("completed"), "completed", default=True)
++        dry_run = parse_mcp_bool(arguments.get("dry_run"), "dry_run", default=False)
++        if dry_run:
++            existing = mcp_action_items._require_unlocked(uid, action_item_id)
++            return {
++                "dry_run": True,
++                "would_apply": {
++                    "operation": "complete_action_item",
++                    "action_item_id": action_item_id,
++                    "completed": completed,
++                    "previous_completed": bool(existing.get("completed")),
++                },
++            }
+         item = mcp_action_items.set_completed(uid, action_item_id, completed=completed)
+     except ValueError as e:
+         raise ToolExecutionError(str(e), code=-32602)
+@@ -232,6 +257,27 @@ def update_action_item(
+     if not isinstance(action_item_id, str) or not action_item_id:
+         raise ToolExecutionError("action_item_id is required and must be a string", code=-32602)
+     try:
++        dry_run = parse_mcp_bool(arguments.get("dry_run"), "dry_run", default=False)
++        if dry_run:
++            existing = mcp_action_items._require_unlocked(uid, action_item_id)
++            changes: Dict[str, Any] = {}
++            if arguments.get("description") is not None:
++                changes["description"] = mcp_action_items._normalize_description(arguments.get("description"))
++            if arguments.get("due_at") is not None:
++                parsed_due = mcp_action_items.parse_due_at(arguments.get("due_at"))
++                if parsed_due is not None:
++                    changes["due_at"] = parsed_due.isoformat()
++            if not changes:
++                raise ValueError("Provide a description, or a due date in ISO 8601 / YYYY-MM-DD form, to update")
++            return {
++                "dry_run": True,
++                "would_apply": {
++                    "operation": "update_action_item",
++                    "action_item_id": action_item_id,
++                    "before": {"description": existing.get("description")},
++                    "changes": changes,
++                },
++            }
+         item = mcp_action_items.update_action_item(
+             uid,
+             action_item_id,
+@@ -256,7 +302,20 @@ def delete_action_item(
+     if not isinstance(action_item_id, str) or not action_item_id:
+         raise ToolExecutionError("action_item_id is required and must be a string", code=-32602)
+     try:
++        dry_run = parse_mcp_bool(arguments.get("dry_run"), "dry_run", default=False)
++        if dry_run:
++            existing = mcp_action_items._require_unlocked(uid, action_item_id)
++            return {
++                "dry_run": True,
++                "would_apply": {
++                    "operation": "delete_action_item",
++                    "action_item_id": action_item_id,
++                    "description": existing.get("description"),
++                },
++            }
+         mcp_action_items.delete_action_item(uid, action_item_id)
++    except ValueError as e:
++        raise ToolExecutionError(str(e), code=-32602)
+     except mcp_action_items.ActionItemNotFound:
+         raise ToolExecutionError("Action item not found", code=-32001)
+     except mcp_action_items.ActionItemLocked:
+diff --git a/backend/utils/mcp_server/handlers/memories.py b/backend/utils/mcp_server/handlers/memories.py
+index 4b30b221f2..3f88f24db5 100644
+--- a/backend/utils/mcp_server/handlers/memories.py
++++ b/backend/utils/mcp_server/handlers/memories.py
+@@ -480,9 +480,30 @@ def create_memory(
+     content = arguments.get("content")
+     if not isinstance(content, str) or not content:
+         raise ToolExecutionError("Content is required and must be a string")
++    try:
++        dry_run = parse_mcp_bool(arguments.get("dry_run"), "dry_run", default=False)
++    except ValueError as exc:
++        raise ToolExecutionError(str(exc), code=-32602) from exc
+ 
+     _require_memory_write_grant("create_memory", auth_context)
+ 
++    if dry_run:
++        raw_cat = arguments.get("category")
++        preview_cat = "auto"
++        if raw_cat:
++            try:
++                preview_cat = MemoryCategory(str(raw_cat)).value
++            except ValueError:
++                preview_cat = "auto"
++        return {
++            "dry_run": True,
++            "would_apply": {
++                "operation": "create_memory",
++                "content": content,
++                "category": preview_cat,
++            },
++        }
++
+     category = _resolve_memory_category(arguments.get("category"), content)
+     try:
+         memory_db = _create_one_memory(
+@@ -524,6 +545,39 @@ def create_memories(
+         )
+ 
+     _require_memory_write_grant("create_memories", auth_context)
++    try:
++        dry_run = parse_mcp_bool(arguments.get("dry_run"), "dry_run", default=False)
++    except ValueError as exc:
++        raise ToolExecutionError(str(exc), code=-32602) from exc
++
++    if dry_run:
++        preview_items: List[Dict[str, Any]] = []
++        seen_keys: set[Any] = set()
++        for index, item in enumerate(raw_items):
++            if not isinstance(item, dict) or not isinstance(item.get("content"), str) or not item.get("content"):
++                preview_items.append({"index": index, "status": "invalid"})
++                continue
++            dedupe_key = (item["content"], item.get("category") if isinstance(item.get("category"), str) else None)
++            if dedupe_key in seen_keys:
++                preview_items.append({"index": index, "status": "duplicate", "content": item["content"]})
++                continue
++            seen_keys.add(dedupe_key)
++            preview_items.append(
++                {
++                    "index": index,
++                    "status": "would_create",
++                    "content": item["content"],
++                    "category": item.get("category") or "auto",
++                }
++            )
++        return {
++            "dry_run": True,
++            "would_apply": {
++                "operation": "create_memories",
++                "item_count": len(raw_items),
++                "items": preview_items,
++            },
++        }
+ 
+     results: List[Dict[str, Any]] = []
+     first_created_id_by_key: Dict[Any, str] = {}
+@@ -600,16 +654,21 @@ def delete_memory(
+     memory_id = arguments.get("memory_id")
+     if not isinstance(memory_id, str) or not memory_id:
+         raise ToolExecutionError("memory_id is required and must be a string")
++    try:
++        dry_run = parse_mcp_bool(arguments.get("dry_run"), "dry_run", default=False)
++    except ValueError as exc:
++        raise ToolExecutionError(str(exc), code=-32602) from exc
+ 
+-    if auth_context is None:
+-        raise authorization_denied_error("Missing MCP API app/key identity for memory write authorization")
+-    write_grant = authorize_memory_external_default_memory_write(auth_context, db_client=db)
+-    if not write_grant.allowed:
+-        _log_grant_denial("delete_memory", write_grant)
+-        raise authorization_denied_error(
+-            "This credential is not permitted to write memories. Check that it has the "
+-            "memories.write permission, or reconnect the account."
+-        )
++    _require_memory_write_grant("delete_memory", auth_context)
++
++    if dry_run:
++        return {
++            "dry_run": True,
++            "would_apply": {
++                "operation": "delete_memory",
++                "memory_id": memory_id,
++            },
++        }
+ 
+     try:
+         MemoryService(db_client=db).delete_external_memory(
+@@ -634,19 +693,24 @@ def edit_memory(
+     content = arguments.get("content")
+     if not isinstance(memory_id, str) or not isinstance(content, str) or not memory_id or not content:
+         raise ToolExecutionError("memory_id and content are required and must be strings")
++    try:
++        dry_run = parse_mcp_bool(arguments.get("dry_run"), "dry_run", default=False)
++    except ValueError as exc:
++        raise ToolExecutionError(str(exc), code=-32602) from exc
+ 
+-    if auth_context is None:
+-        raise authorization_denied_error("Missing MCP API app/key identity for memory write authorization")
+-    write_grant = authorize_memory_external_default_memory_write(auth_context, db_client=db)
+-    if not write_grant.allowed:
+-        _log_grant_denial("edit_memory", write_grant)
+-        raise authorization_denied_error(
+-            "This credential is not permitted to write memories. Check that it has the "
+-            "memories.write permission, or reconnect the account."
+-        )
++    _require_memory_write_grant("edit_memory", auth_context)
+ 
+     if not content.strip():
+         raise ToolExecutionError("content must not be empty", code=-32602)
++    if dry_run:
++        return {
++            "dry_run": True,
++            "would_apply": {
++                "operation": "edit_memory",
++                "memory_id": memory_id,
++                "content": content,
++            },
++        }
+     try:
+         MemoryService(db_client=db).update_external_memory_content(
+             uid,
+diff --git a/backend/utils/mcp_server/handlers/other.py b/backend/utils/mcp_server/handlers/other.py
+index 06d8190392..2a2b146ef6 100644
+--- a/backend/utils/mcp_server/handlers/other.py
++++ b/backend/utils/mcp_server/handlers/other.py
+@@ -154,6 +154,23 @@ def rename_person(
+     normalized_name = normalized_person_alias(name)
+     if normalized_name is None:
+         raise ToolExecutionError("name must contain 1 to 128 characters", code=-32602)
++    try:
++        dry_run = parse_mcp_bool(arguments.get("dry_run"), "dry_run", default=False)
++    except ValueError as exc:
++        raise ToolExecutionError(str(exc), code=-32602) from exc
++    if dry_run:
++        existing = users_db.get_person(uid, person_id)
++        if not existing:
++            raise ToolExecutionError("Person not found", code=-32001, http_status=404)
++        return {
++            "dry_run": True,
++            "would_apply": {
++                "operation": "rename_person",
++                "person_id": person_id,
++                "previous_name": existing.get("name"),
++                "name": normalized_name,
++            },
++        }
+     updated = (
+         users_db.update_person(uid, person_id, normalized_name, expected_chat_state=expected_chat_state)
+         if expected_chat_state is not None
+@@ -173,6 +190,22 @@ def dismiss_person(
+ ) -> Dict[str, Any]:
+     """Soft-dismiss a false-positive person: preserved in storage and in exports."""
+     person_id = _required_person_id(arguments)
++    try:
++        dry_run = parse_mcp_bool(arguments.get("dry_run"), "dry_run", default=False)
++    except ValueError as exc:
++        raise ToolExecutionError(str(exc), code=-32602) from exc
++    if dry_run:
++        existing = users_db.get_person(uid, person_id)
++        if not existing:
++            raise ToolExecutionError("Person not found", code=-32001, http_status=404)
++        return {
++            "dry_run": True,
++            "would_apply": {
++                "operation": "dismiss_person",
++                "person_id": person_id,
++                "name": existing.get("name"),
++            },
++        }
+     if not users_db.dismiss_person(uid, person_id):
+         raise ToolExecutionError("Person not found", code=-32001, http_status=404)
+     return {"success": True, "person_id": person_id, "dismissed": True}
+diff --git a/backend/utils/mcp_server/handlers/triage.py b/backend/utils/mcp_server/handlers/triage.py
+new file mode 100644
+index 0000000000..22d69d3e92
+--- /dev/null
++++ b/backend/utils/mcp_server/handlers/triage.py
+@@ -0,0 +1,519 @@
++"""Speaker, person, conversation mutation, and review-triage MCP handlers."""
++
++import asyncio
++import inspect
++import logging
++import uuid
++from datetime import datetime, timedelta, timezone
++from typing import Any, Callable, Dict, List, Optional, Tuple
++
++import database.candidates as candidates_db
++import database.conversation_tombstones as conversation_tombstones
++import database.conversations as conversations_db
++import database.users as users_db
++from database.person_aliases import normalized_person_alias
++from database.vector_db import delete_transcript_chunk_vectors, delete_vector
++from models.candidate import CandidateAction, CandidateStatus, CandidateSubjectKind
++from utils.executors import postprocess_executor, submit_with_context
++from utils.mcp_memories import parse_mcp_bool, parse_mcp_int, parse_optional_mcp_bool
++from utils.mcp_server.errors import ToolExecutionError
++from utils.memory.product_authorization import ProductAuthorizationContext
++from utils.screen_frames.store import delete_conversation_screen_frames
++from utils.speaker_assignment_teaching import commit_manual_assignment
++
++logger = logging.getLogger(__name__)
++
++_REVIEW_KINDS = frozenset({"unassigned_speakers", "pending_tasks"})
++_MAX_TITLE_CHARS = 200
++_MAX_OVERVIEW_CHARS = 4000
++_MAX_EXCERPT_CHARS = 300
++
++
++class _McpBackgroundTasks:
++    """Collect follow-up tasks from sync MCP handlers and dispatch them asynchronously."""
++
++    def __init__(self) -> None:
++        self.calls: List[Tuple[Callable[..., Any], Tuple[Any, ...], Dict[str, Any]]] = []
++
++    def add_task(self, func: Callable[..., Any], *args: Any, **kwargs: Any) -> None:
++        self.calls.append((func, args, kwargs))
++
++    def dispatch(self) -> int:
++        scheduled = 0
++        for func, args, kwargs in self.calls:
++            try:
++                submit_with_context(postprocess_executor, _run_background_callable, func, args, kwargs)
++                scheduled += 1
++            except Exception as exc:  # noqa: BLE001 - best-effort post-commit follow-up
++                logger.warning("mcp background task dispatch failed error=%s", type(exc).__name__)
++        return scheduled
++
++
++def _run_background_callable(func: Callable[..., Any], args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> None:
++    try:
++        if inspect.iscoroutinefunction(func):
++            asyncio.run(func(*args, **kwargs))
++        else:
++            result = func(*args, **kwargs)
++            if inspect.isawaitable(result):
++                asyncio.run(result)
++    except Exception:
++        logger.exception("mcp background task failed func=%s", getattr(func, "__name__", repr(func)))
++
++
++def _iso(value: Any) -> Optional[str]:
++    if isinstance(value, datetime):
++        return value.isoformat()
++    if isinstance(value, str):
++        return value
++    return None
++
++
++def _one_line(text: Any, limit: int = _MAX_EXCERPT_CHARS) -> str:
++    if not isinstance(text, str):
++        return ""
++    return " ".join(text.split())[:limit]
++
++
++def _unassigned_speaker_clusters(conversation: Dict[str, Any]) -> List[Dict[str, Any]]:
++    segments = conversation.get("transcript_segments") or []
++    grouped: Dict[int, List[Dict[str, Any]]] = {}
++    for seg in segments:
++        if not isinstance(seg, dict):
++            continue
++        if seg.get("is_user") or seg.get("person_id"):
++            continue
++        raw_sid = seg.get("speaker_id")
++        if raw_sid is None:
++            continue
++        try:
++            sid = int(raw_sid)
++        except (TypeError, ValueError):
++            continue
++        grouped.setdefault(sid, []).append(seg)
++
++    title = ((conversation.get("structured") or {}).get("title") or "").strip()
++    started_at = _iso(conversation.get("started_at") or conversation.get("created_at"))
++    clusters: List[Dict[str, Any]] = []
++    for sid in sorted(grouped):
++        segs = grouped[sid]
++        seg_ids = [str(s["id"]) for s in segs if s.get("id")]
++        speech_seconds = 0.0
++        best_text = ""
++        for s in segs:
++            try:
++                start = float(s.get("start") or 0.0)
++                end = float(s.get("end") or start)
++                if end > start:
++                    speech_seconds += end - start
++            except (TypeError, ValueError):
++                pass
++            candidate_text = _one_line(s.get("text"))
++            if len(candidate_text) > len(best_text):
++                best_text = candidate_text
++        clusters.append(
++            {
++                "conversation_id": str(conversation.get("id") or ""),
++                "conversation_title": title,
++                "started_at": started_at,
++                "speaker_id": sid,
++                "speaker_label": f"Speaker {sid}",
++                "segment_ids": seg_ids,
++                "segment_count": len(segs),
++                "speech_seconds": round(speech_seconds, 1),
++                "sample_excerpt": best_text,
++            }
++        )
++    return clusters
++
++
++def get_review_items(
++    uid: str,
++    arguments: Dict[str, Any],
++    auth_context: Optional[ProductAuthorizationContext] = None,
++) -> Dict[str, Any]:
++    """Read-only triage queue of unassigned speakers and pending task candidates."""
++    raw_kinds = arguments.get("kinds")
++    if raw_kinds is None:
++        kinds = set(_REVIEW_KINDS)
++    elif isinstance(raw_kinds, list) and all(isinstance(k, str) and k in _REVIEW_KINDS for k in raw_kinds):
++        kinds = set(raw_kinds)
++    else:
++        raise ToolExecutionError(
++            "kinds must be an array containing 'unassigned_speakers' and/or 'pending_tasks'",
++            code=-32602,
++        )
++
++    try:
++        days = parse_mcp_int(arguments.get("days"), "days", default=7, minimum=1, maximum=30)
++        limit = parse_mcp_int(arguments.get("limit"), "limit", default=20, minimum=1, maximum=50)
++    except ValueError as exc:
++        raise ToolExecutionError(str(exc), code=-32602) from exc
++
++    unassigned_speakers: List[Dict[str, Any]] = []
++    scanned_conversations = 0
++    if "unassigned_speakers" in kinds:
++        since = datetime.now(timezone.utc) - timedelta(days=days)
++        convs = conversations_db.get_conversations(
++            uid,
++            limit=limit,
++            start_date=since,
++            include_discarded=False,
++        )
++        scanned_conversations = len(convs)
++        for conv in convs:
++            unassigned_speakers.extend(_unassigned_speaker_clusters(conv))
++
++    pending_tasks: List[Dict[str, Any]] = []
++    if "pending_tasks" in kinds:
++        try:
++            from database.task_intelligence_control import get_task_workflow_control
++
++            control = get_task_workflow_control(uid)
++            records = candidates_db.list_candidates(
++                uid,
++                status=CandidateStatus.pending,
++                account_generation=control.account_generation,
++                limit=limit,
++                offset=0,
++            )
++            now = datetime.now(timezone.utc)
++            for candidate in records:
++                if (
++                    candidate.subject_kind != CandidateSubjectKind.task
++                    or candidate.proposed_action != CandidateAction.create
++                    or candidate.task_change is None
++                    or candidates_db.candidate_has_lapsed(candidate, now=now)
++                ):
++                    continue
++                pending_tasks.append(
++                    {
++                        "candidate_id": candidate.candidate_id,
++                        "description": candidate.task_change.description,
++                        "due_at": _iso(candidate.task_change.due_at),
++                        "created_at": _iso(candidate.created_at),
++                    }
++                )
++        except Exception as exc:  # noqa: BLE001 - optional feature table may be absent on minimal installs
++            logger.debug("get_review_items pending_tasks skipped error=%s", type(exc).__name__)
++
++    return {
++        "unassigned_speakers": unassigned_speakers,
++        "pending_tasks": pending_tasks,
++        "window_days": days,
++        "scanned_conversations": scanned_conversations,
++    }
++
++
++def create_person(
++    uid: str,
++    arguments: Dict[str, Any],
++    auth_context: Optional[ProductAuthorizationContext] = None,
++) -> Dict[str, Any]:
++    """Create a saved person idempotently by normalized name."""
++    name = arguments.get("name")
++    if not isinstance(name, str):
++        raise ToolExecutionError("name is required and must be a string", code=-32602)
++    normalized_name = normalized_person_alias(name)
++    if normalized_name is None:
++        raise ToolExecutionError("name must contain 1 to 128 characters", code=-32602)
++    try:
++        dry_run = parse_mcp_bool(arguments.get("dry_run"), "dry_run", default=False)
++    except ValueError as exc:
++        raise ToolExecutionError(str(exc), code=-32602) from exc
++
++    existing = users_db.get_person_by_name(uid, normalized_name)
++    if existing is not None:
++        person_payload = {"id": str(existing["id"]), "name": str(existing.get("name") or normalized_name)}
++        if dry_run:
++            return {
++                "dry_run": True,
++                "would_apply": {
++                    "operation": "create_person",
++                    "name": normalized_name,
++                    "already_exists": True,
++                    "existing_person": person_payload,
++                },
++            }
++        return {"success": True, "created": False, "already_exists": True, "person": person_payload}
++
++    if dry_run:
++        return {
++            "dry_run": True,
++            "would_apply": {
++                "operation": "create_person",
++                "name": normalized_name,
++                "already_exists": False,
++            },
++        }
++
++    now = datetime.now(timezone.utc)
++    person_id = str(uuid.uuid4())
++    data = {
++        "id": person_id,
++        "name": normalized_name,
++        "created_at": now,
++        "updated_at": now,
++        "speech_samples": [],
++        "speech_samples_version": 2,
++    }
++    users_db.create_person(uid, data)
++    return {
++        "success": True,
++        "created": True,
++        "already_exists": False,
++        "person": {"id": person_id, "name": normalized_name},
++    }
++
++
++def assign_speaker(
++    uid: str,
++    arguments: Dict[str, Any],
++    auth_context: Optional[ProductAuthorizationContext] = None,
++) -> Dict[str, Any]:
++    """Assign a speaker cluster or explicit segment IDs to the owner or a saved person.
++
++    ``use_for_speech_training`` defaults to False so speaker tagging never enrolls
++    voiceprints unless explicitly requested and authorized by ``speakers.train``.
++    """
++    conversation_id = arguments.get("conversation_id")
++    if not isinstance(conversation_id, str) or not conversation_id.strip():
++        raise ToolExecutionError("conversation_id is required and must be a string", code=-32602)
++    conversation_id = conversation_id.strip()
++
++    raw_speaker_id = arguments.get("speaker_id")
++    speaker_id: Optional[int] = None
++    if raw_speaker_id is not None:
++        if isinstance(raw_speaker_id, bool) or not isinstance(raw_speaker_id, int):
++            raise ToolExecutionError("speaker_id must be an integer", code=-32602)
++        speaker_id = raw_speaker_id
++
++    raw_segment_ids = arguments.get("segment_ids")
++    segment_ids: Optional[List[str]] = None
++    if raw_segment_ids is not None:
++        if (
++            not isinstance(raw_segment_ids, list)
++            or not raw_segment_ids
++            or not all(isinstance(s, str) and s.strip() for s in raw_segment_ids)
++        ):
++            raise ToolExecutionError("segment_ids must be a non-empty array of strings", code=-32602)
++        segment_ids = [s.strip() for s in raw_segment_ids]
++
++    if speaker_id is None and segment_ids is None:
++        raise ToolExecutionError("Provide speaker_id or segment_ids", code=-32602)
++
++    try:
++        is_user = parse_mcp_bool(arguments.get("is_user"), "is_user", default=False)
++        use_for_speech_training = parse_mcp_bool(
++            arguments.get("use_for_speech_training"), "use_for_speech_training", default=False
++        )
++        dry_run = parse_mcp_bool(arguments.get("dry_run"), "dry_run", default=False)
++    except ValueError as exc:
++        raise ToolExecutionError(str(exc), code=-32602) from exc
++
++    person_id = arguments.get("person_id")
++    if person_id is not None:
++        if not isinstance(person_id, str) or not person_id.strip():
++            raise ToolExecutionError("person_id must be a non-empty string when provided", code=-32602)
++        person_id = person_id.strip()
++
++    if is_user and person_id:
++        raise ToolExecutionError("is_user=true and person_id are mutually exclusive", code=-32602)
++
++    conversation = conversations_db.get_conversation(uid, conversation_id)
++    if not conversation:
++        raise ToolExecutionError("Conversation not found", code=-32001, http_status=404)
++
++    person_name: Optional[str] = None
++    if person_id:
++        person = users_db.get_person(uid, person_id)
++        if not person:
++            raise ToolExecutionError("Person not found", code=-32001, http_status=404)
++        person_name = person.get("name")
++
++    segments = conversation.get("transcript_segments") or []
++    matched_ids: List[str] = []
++    if segment_ids is not None:
++        requested = set(segment_ids)
++        matched_ids = [str(seg["id"]) for seg in segments if isinstance(seg, dict) and seg.get("id") in requested]
++    elif speaker_id is not None:
++        for seg in segments:
++            if not isinstance(seg, dict):
++                continue
++            try:
++                seg_sid = int(seg.get("speaker_id")) if seg.get("speaker_id") is not None else None
++            except (TypeError, ValueError):
++                seg_sid = None
++            if seg_sid == speaker_id and seg.get("id"):
++                matched_ids.append(str(seg["id"]))
++
++    if not matched_ids:
++        raise ToolExecutionError("No matching transcript segments found", code=-32602)
++
++    if dry_run:
++        return {
++            "dry_run": True,
++            "would_apply": {
++                "operation": "assign_speaker",
++                "conversation_id": conversation_id,
++                "matched_segment_ids": matched_ids,
++                "matched_segment_count": len(matched_ids),
++                "is_user": is_user,
++                "person_id": person_id,
++                "person_name": person_name,
++                "use_for_speech_training": use_for_speech_training,
++            },
++        }
++
++    tasks = _McpBackgroundTasks()
++    _raw, resolved, _removed, _before = commit_manual_assignment(
++        uid,
++        conversation_id,
++        person_id=person_id,
++        is_user=is_user,
++        segment_ids=segment_ids,
++        speaker_id=speaker_id if segment_ids is None else None,
++        use_for_speech_training=use_for_speech_training,
++        background_tasks=tasks,
++    )
++    dispatched = tasks.dispatch()
++    return {
++        "success": True,
++        "conversation_id": conversation_id,
++        "assigned_segment_ids": list(resolved),
++        "assigned_count": len(resolved),
++        "is_user": is_user,
++        "person_id": person_id,
++        "use_for_speech_training": use_for_speech_training,
++        "learning_scheduled": bool(use_for_speech_training and resolved and dispatched > 0),
++    }
++
++
++def update_conversation(
++    uid: str,
++    arguments: Dict[str, Any],
++    auth_context: Optional[ProductAuthorizationContext] = None,
++) -> Dict[str, Any]:
++    """Update a conversation's title, overview, or discarded flag."""
++    conversation_id = arguments.get("conversation_id")
++    if not isinstance(conversation_id, str) or not conversation_id.strip():
++        raise ToolExecutionError("conversation_id is required and must be a string", code=-32602)
++    conversation_id = conversation_id.strip()
++
++    title = arguments.get("title")
++    overview = arguments.get("overview")
++    try:
++        discarded = parse_optional_mcp_bool(arguments.get("discarded"), "discarded")
++        dry_run = parse_mcp_bool(arguments.get("dry_run"), "dry_run", default=False)
++    except ValueError as exc:
++        raise ToolExecutionError(str(exc), code=-32602) from exc
++
++    changes: Dict[str, Any] = {}
++    if title is not None:
++        if not isinstance(title, str) or not title.strip():
++            raise ToolExecutionError("title must be a non-empty string", code=-32602)
++        cleaned_title = title.strip()
++        if len(cleaned_title) > _MAX_TITLE_CHARS:
++            raise ToolExecutionError(f"title is too long (max {_MAX_TITLE_CHARS} characters)", code=-32602)
++        changes["title"] = cleaned_title
++
++    if overview is not None:
++        if not isinstance(overview, str) or not overview.strip():
++            raise ToolExecutionError("overview must be a non-empty string", code=-32602)
++        cleaned_overview = overview.strip()
++        if len(cleaned_overview) > _MAX_OVERVIEW_CHARS:
++            raise ToolExecutionError(f"overview is too long (max {_MAX_OVERVIEW_CHARS} characters)", code=-32602)
++        changes["overview"] = cleaned_overview
++
++    if discarded is not None:
++        changes["discarded"] = discarded
++
++    if not changes:
++        raise ToolExecutionError("Provide at least one of title, overview, or discarded", code=-32602)
++
++    conversation = conversations_db.get_conversation(uid, conversation_id)
++    if not conversation:
++        raise ToolExecutionError("Conversation not found", code=-32001, http_status=404)
++
++    structured = conversation.get("structured") or {}
++    if dry_run:
++        return {
++            "dry_run": True,
++            "would_apply": {
++                "operation": "update_conversation",
++                "conversation_id": conversation_id,
++                "before": {
++                    "title": structured.get("title"),
++                    "overview": structured.get("overview"),
++                    "discarded": bool(conversation.get("discarded", False)),
++                },
++                "changes": changes,
++            },
++        }
++
++    updated_fields: List[str] = []
++    if "title" in changes:
++        conversations_db.update_conversation_title(uid, conversation_id, changes["title"])
++        updated_fields.append("title")
++    if "overview" in changes:
++        status = conversations_db.update_conversation_summary(uid, conversation_id, None, changes["overview"])
++        if status == "not_found":
++            raise ToolExecutionError("Conversation not found", code=-32001, http_status=404)
++        updated_fields.append("overview")
++    if "discarded" in changes:
++        conversations_db.update_conversation(uid, conversation_id, {"discarded": changes["discarded"]})
++        updated_fields.append("discarded")
++
++    return {
++        "success": True,
++        "conversation_id": conversation_id,
++        "updated_fields": updated_fields,
++    }
++
++
++def delete_conversation(
++    uid: str,
++    arguments: Dict[str, Any],
++    auth_context: Optional[ProductAuthorizationContext] = None,
++) -> Dict[str, Any]:
++    """Delete a conversation, recording its deletion tombstone and cleaning vectors."""
++    conversation_id = arguments.get("conversation_id")
++    if not isinstance(conversation_id, str) or not conversation_id.strip():
++        raise ToolExecutionError("conversation_id is required and must be a string", code=-32602)
++    conversation_id = conversation_id.strip()
++
++    try:
++        dry_run = parse_mcp_bool(arguments.get("dry_run"), "dry_run", default=False)
++    except ValueError as exc:
++        raise ToolExecutionError(str(exc), code=-32602) from exc
++
++    conversation = conversations_db.get_conversation(uid, conversation_id)
++    if not conversation:
++        raise ToolExecutionError("Conversation not found", code=-32001, http_status=404)
++
++    structured = conversation.get("structured") or {}
++    if dry_run:
++        return {
++            "dry_run": True,
++            "would_apply": {
++                "operation": "delete_conversation",
++                "conversation_id": conversation_id,
++                "title": structured.get("title"),
++                "started_at": _iso(conversation.get("started_at") or conversation.get("created_at")),
++                "segment_count": len(conversation.get("transcript_segments") or []),
++            },
++        }
++
++    conversation_tombstones.record_deletion(uid, conversation_id)
++    try:
++        delete_conversation_screen_frames(uid, conversation_id)
++    except Exception as exc:  # noqa: BLE001 - best-effort frame cleanup on minimal installs
++        logger.warning("mcp delete_conversation screen frame cleanup failed id=%s error=%s", conversation_id, type(exc).__name__)
++    conversations_db.delete_conversation(uid, conversation_id)
++    try:
++        delete_vector(uid, conversation_id)
++        delete_transcript_chunk_vectors(uid, conversation_id)
++    except Exception as exc:  # noqa: BLE001 - best-effort vector cleanup
++        logger.warning("mcp delete_conversation vector cleanup failed id=%s error=%s", conversation_id, type(exc).__name__)
++
++    return {"success": True, "conversation_id": conversation_id, "deleted": True}
+diff --git a/backend/utils/mcp_server/metadata.py b/backend/utils/mcp_server/metadata.py
+index 90c61531af..c8e661f42a 100644
+--- a/backend/utils/mcp_server/metadata.py
++++ b/backend/utils/mcp_server/metadata.py
+@@ -34,6 +34,23 @@ SCOPE_PERMISSION_TEXT = {
+     "people.cleanup": "Dismiss false-positive people from your Omi account",
+ }
+ 
++SCOPE_PERMISSION_TEXT.update(
++    {
++        "memories.create": "Create new memories",
++        "memories.update": "Edit existing memories",
++        "memories.delete": "Delete your memories",
++        "conversations.update": "Edit conversation titles, summaries, and discard status",
++        "conversations.delete": "Delete your conversations",
++        "action_items.create": "Create new action items",
++        "action_items.update": "Update and complete action items",
++        "action_items.delete": "Delete your action items",
++        "people.create": "Create new saved people",
++        "speakers.assign": "Assign speakers to transcript segments",
++        "speakers.train": "Enroll voice samples when assigning speakers",
++        "review.read": "Read pending speaker and task review queues",
++    }
++)
++
+ 
+ def protected_resource_metadata_url(path_kind: str) -> str:
+     """The well-known document URL a challenge on ``path_kind`` must advertise."""
+diff --git a/backend/utils/mcp_server/registry.py b/backend/utils/mcp_server/registry.py
+index 9c52fd79a8..cd481354e1 100644
+--- a/backend/utils/mcp_server/registry.py
++++ b/backend/utils/mcp_server/registry.py
+@@ -27,8 +27,9 @@ from utils.mcp_server.constants import (
+ )
+ from utils.mcp_server.errors import ToolExecutionError
+ from utils.mcp_server.helpers import CONVERSATION_KINDS
++from utils.mcp_scopes import has_mcp_scope
+ from utils.mcp_server import detail_views, search_views
+-from utils.mcp_server.handlers import action_items, conversations, memories, other, profile, sync, transcripts
++from utils.mcp_server.handlers import action_items, conversations, memories, other, profile, sync, transcripts, triage
+ 
+ ToolHandler = Callable[[str, Dict[str, Any], Optional[ProductAuthorizationContext]], Dict[str, Any]]
+ 
+@@ -50,10 +51,30 @@ TOOL_ERROR_OUTPUT_SCHEMA: Dict[str, Any] = {
+ }
+ 
+ 
++TOOL_DRY_RUN_OUTPUT_SCHEMA: Dict[str, Any] = {
++    "type": "object",
++    "required": ["dry_run", "would_apply"],
++    "properties": {
++        "dry_run": {"type": "boolean"},
++        "would_apply": {"type": "object"},
++    },
++}
++
++_DRY_RUN_INPUT: Dict[str, Any] = {
++    "type": "boolean",
++    "default": False,
++    "description": "When true, validate arguments and return a preview without modifying any data.",
++}
++
++
+ def _output_schema(success_schema: Dict[str, Any]) -> Dict[str, Any]:
+     return {"type": "object", "anyOf": [success_schema, TOOL_ERROR_OUTPUT_SCHEMA]}
+ 
+ 
++def _mutating_output_schema(success_schema: Dict[str, Any]) -> Dict[str, Any]:
++    return {"type": "object", "anyOf": [success_schema, TOOL_DRY_RUN_OUTPUT_SCHEMA, TOOL_ERROR_OUTPUT_SCHEMA]}
++
++
+ def _object_schema(required: List[str], **properties: Any) -> Dict[str, Any]:
+     return {"type": "object", "required": required, "properties": properties}
+ 
+@@ -207,8 +228,13 @@ GOALS_READ_SECURITY = [{"type": "oauth2", "scopes": ["goals.read"]}]
+ CHAT_READ_SECURITY = [{"type": "oauth2", "scopes": ["chat.read"]}]
+ SCREEN_ACTIVITY_READ_SECURITY = [{"type": "oauth2", "scopes": ["screen_activity.read"]}]
+ PEOPLE_READ_SECURITY = [{"type": "oauth2", "scopes": ["people.read"]}]
++PEOPLE_CREATE_SECURITY = [{"type": "oauth2", "scopes": ["people.create"]}]
+ PEOPLE_RENAME_SECURITY = [{"type": "oauth2", "scopes": ["people.rename"]}]
+ PEOPLE_CLEANUP_SECURITY = [{"type": "oauth2", "scopes": ["people.cleanup"]}]
++CONVERSATIONS_UPDATE_SECURITY = [{"type": "oauth2", "scopes": ["conversations.update"]}]
++CONVERSATIONS_DELETE_SECURITY = [{"type": "oauth2", "scopes": ["conversations.delete"]}]
++SPEAKERS_ASSIGN_SECURITY = [{"type": "oauth2", "scopes": ["speakers.assign"]}]
++REVIEW_READ_SECURITY = [{"type": "oauth2", "scopes": ["review.read"]}]
+ 
+ _SECURITY_BY_SCOPE = {
+     entry["scopes"][0]: [{"type": "oauth2", "scopes": list(entry["scopes"])}]
+@@ -216,14 +242,19 @@ _SECURITY_BY_SCOPE = {
+         MEMORIES_READ_SECURITY,
+         MEMORIES_WRITE_SECURITY,
+         CONVERSATIONS_READ_SECURITY,
++        CONVERSATIONS_UPDATE_SECURITY,
++        CONVERSATIONS_DELETE_SECURITY,
+         ACTION_ITEMS_READ_SECURITY,
+         ACTION_ITEMS_WRITE_SECURITY,
+         GOALS_READ_SECURITY,
+         CHAT_READ_SECURITY,
+         SCREEN_ACTIVITY_READ_SECURITY,
+         PEOPLE_READ_SECURITY,
++        PEOPLE_CREATE_SECURITY,
+         PEOPLE_RENAME_SECURITY,
+         PEOPLE_CLEANUP_SECURITY,
++        SPEAKERS_ASSIGN_SECURITY,
++        REVIEW_READ_SECURITY,
+     )
+     for entry in security
+ }
+@@ -242,6 +273,7 @@ class ToolSpec:
+     write_operation: str
+     rate_bucket: Optional[str]
+     handler: ToolHandler
++    granular_scope: Optional[str] = None
+ 
+     def list_entry(self) -> Dict[str, Any]:
+         input_schema = self.input_schema
+@@ -282,8 +314,12 @@ _ACTION_ITEM_CREATE = "action_item_create"
+ _ACTION_ITEM_COMPLETE = "action_item_complete"
+ _ACTION_ITEM_UPDATE = "action_item_update"
+ _ACTION_ITEM_DELETE = "action_item_delete"
++_PEOPLE_CREATE = "people_create"
+ _PEOPLE_RENAME = "people_rename"
+ _PEOPLE_DISMISS = "people_dismiss"
++_SPEAKER_ASSIGN = "speaker_assign"
++_CONVERSATION_UPDATE = "conversation_update"
++_CONVERSATION_DELETE = "conversation_delete"
+ 
+ TOOL_SPECS: Tuple[ToolSpec, ...] = (
+     ToolSpec(
+@@ -423,13 +459,15 @@ TOOL_SPECS: Tuple[ToolSpec, ...] = (
+                     "enum": _MEMORY_CATEGORY_ENUM,
+                     "description": "The category of the memory",
+                 },
++                "dry_run": _DRY_RUN_INPUT,
+             },
+             "required": ["content"],
+         },
+-        output_schema=_output_schema(
++        output_schema=_mutating_output_schema(
+             _object_schema(["memory"], success={"type": "boolean"}, memory={"type": "object"})
+         ),
+         scope="memories.write",
++        granular_scope="memories.create",
+         operation="other",
+         write_operation=_MEMORY_CREATE,
+         rate_bucket="memories:create",
+@@ -466,10 +504,11 @@ TOOL_SPECS: Tuple[ToolSpec, ...] = (
+                         "required": ["content"],
+                     },
+                 },
++                "dry_run": _DRY_RUN_INPUT,
+             },
+             "required": ["items"],
+         },
+-        output_schema=_output_schema(
++        output_schema=_mutating_output_schema(
+             _object_schema(
+                 ["results"],
+                 results={
+@@ -488,6 +527,7 @@ TOOL_SPECS: Tuple[ToolSpec, ...] = (
+             )
+         ),
+         scope="memories.write",
++        granular_scope="memories.create",
+         operation="memories_batch",
+         write_operation=_MEMORY_CREATE,
+         # No transport-level bucket: the handler charges ``memories:create``
+@@ -502,11 +542,15 @@ TOOL_SPECS: Tuple[ToolSpec, ...] = (
+         annotations=_delete_annotations("Delete memory"),
+         input_schema={
+             "type": "object",
+-            "properties": {"memory_id": {"type": "string", "description": "The ID of the memory to delete"}},
++            "properties": {
++                "memory_id": {"type": "string", "description": "The ID of the memory to delete"},
++                "dry_run": _DRY_RUN_INPUT,
++            },
+             "required": ["memory_id"],
+         },
+-        output_schema=_output_schema(_object_schema(["success"], success={"type": "boolean"})),
++        output_schema=_mutating_output_schema(_object_schema(["success"], success={"type": "boolean"})),
+         scope="memories.write",
++        granular_scope="memories.delete",
+         operation="other",
+         write_operation=_MEMORY_DELETE,
+         rate_bucket="memories:delete",
+@@ -522,11 +566,13 @@ TOOL_SPECS: Tuple[ToolSpec, ...] = (
+             "properties": {
+                 "memory_id": {"type": "string", "description": "The ID of the memory to edit"},
+                 "content": {"type": "string", "description": "The new content for the memory"},
++                "dry_run": _DRY_RUN_INPUT,
+             },
+             "required": ["memory_id", "content"],
+         },
+-        output_schema=_output_schema(_object_schema(["success"], success={"type": "boolean"})),
++        output_schema=_mutating_output_schema(_object_schema(["success"], success={"type": "boolean"})),
+         scope="memories.write",
++        granular_scope="memories.update",
+         operation="other",
+         write_operation=_MEMORY_UPDATE,
+         rate_bucket="memories:modify",
+@@ -1073,10 +1119,11 @@ TOOL_SPECS: Tuple[ToolSpec, ...] = (
+                     "description": "Create it already completed (default false)",
+                     "default": False,
+                 },
++                "dry_run": _DRY_RUN_INPUT,
+             },
+             "required": ["description"],
+         },
+-        output_schema=_output_schema(
++        output_schema=_mutating_output_schema(
+             _object_schema(
+                 ["action_item"],
+                 success={"type": "boolean"},
+@@ -1084,6 +1131,7 @@ TOOL_SPECS: Tuple[ToolSpec, ...] = (
+             )
+         ),
+         scope="action_items.write",
++        granular_scope="action_items.create",
+         operation="other",
+         write_operation=_ACTION_ITEM_CREATE,
+         rate_bucket="action_items:write",
+@@ -1103,10 +1151,11 @@ TOOL_SPECS: Tuple[ToolSpec, ...] = (
+                     "description": "True to complete (default), false to reopen",
+                     "default": True,
+                 },
++                "dry_run": _DRY_RUN_INPUT,
+             },
+             "required": ["action_item_id"],
+         },
+-        output_schema=_output_schema(
++        output_schema=_mutating_output_schema(
+             _object_schema(
+                 ["action_item"],
+                 success={"type": "boolean"},
+@@ -1114,6 +1163,7 @@ TOOL_SPECS: Tuple[ToolSpec, ...] = (
+             )
+         ),
+         scope="action_items.write",
++        granular_scope="action_items.update",
+         operation="other",
+         write_operation=_ACTION_ITEM_COMPLETE,
+         rate_bucket="action_items:write",
+@@ -1136,10 +1186,11 @@ TOOL_SPECS: Tuple[ToolSpec, ...] = (
+                     "type": "string",
+                     "description": "New due date/time, ISO 8601 (2026-07-01T17:00:00Z) or YYYY-MM-DD",
+                 },
++                "dry_run": _DRY_RUN_INPUT,
+             },
+             "required": ["action_item_id"],
+         },
+-        output_schema=_output_schema(
++        output_schema=_mutating_output_schema(
+             _object_schema(
+                 ["action_item"],
+                 success={"type": "boolean"},
+@@ -1147,6 +1198,7 @@ TOOL_SPECS: Tuple[ToolSpec, ...] = (
+             )
+         ),
+         scope="action_items.write",
++        granular_scope="action_items.update",
+         operation="other",
+         write_operation=_ACTION_ITEM_UPDATE,
+         rate_bucket="action_items:write",
+@@ -1161,11 +1213,13 @@ TOOL_SPECS: Tuple[ToolSpec, ...] = (
+             "type": "object",
+             "properties": {
+                 "action_item_id": {"type": "string", "description": "The ID of the action item to delete"},
++                "dry_run": _DRY_RUN_INPUT,
+             },
+             "required": ["action_item_id"],
+         },
+-        output_schema=_output_schema(_object_schema(["success"], success={"type": "boolean"})),
++        output_schema=_mutating_output_schema(_object_schema(["success"], success={"type": "boolean"})),
+         scope="action_items.write",
++        granular_scope="action_items.delete",
+         operation="other",
+         write_operation=_ACTION_ITEM_DELETE,
+         rate_bucket="action_items:write",
+@@ -1270,10 +1324,11 @@ TOOL_SPECS: Tuple[ToolSpec, ...] = (
+             "properties": {
+                 "person_id": {"type": "string", "description": "Id of the person to rename."},
+                 "name": {"type": "string", "description": "Corrected display name, 1 to 128 characters."},
++                "dry_run": _DRY_RUN_INPUT,
+             },
+             "required": ["person_id", "name"],
+         },
+-        output_schema=_output_schema(
++        output_schema=_mutating_output_schema(
+             _object_schema(["success", "person"], success={"type": "boolean"}, person={"type": "object"})
+         ),
+         scope="people.rename",
+@@ -1295,10 +1350,11 @@ TOOL_SPECS: Tuple[ToolSpec, ...] = (
+             "type": "object",
+             "properties": {
+                 "person_id": {"type": "string", "description": "Id of the person to dismiss."},
++                "dry_run": _DRY_RUN_INPUT,
+             },
+             "required": ["person_id"],
+         },
+-        output_schema=_output_schema(
++        output_schema=_mutating_output_schema(
+             _object_schema(
+                 ["success", "person_id", "dismissed"],
+                 success={"type": "boolean"},
+@@ -1463,6 +1519,197 @@ TOOL_SPECS: Tuple[ToolSpec, ...] = (
+         rate_bucket=None,
+         handler=other.process_recent_conversations,
+     ),
++    ToolSpec(
++        name="get_review_items",
++        title="Get review items",
++        description=(
++            "Read-only triage queue of recent conversations with unassigned speakers and pending task candidates. "
++            "Does not mutate review state or consume UI prompt cooldowns."
++        ),
++        annotations=_read_annotations("Get review items"),
++        input_schema={
++            "type": "object",
++            "properties": {
++                "kinds": {
++                    "type": "array",
++                    "items": {"type": "string", "enum": ["unassigned_speakers", "pending_tasks"]},
++                    "description": "Item kinds to include (default: both).",
++                },
++                "days": {
++                    "type": "integer",
++                    "default": 7,
++                    "minimum": 1,
++                    "maximum": 30,
++                    "description": "Lookback window in days for unassigned speakers.",
++                },
++                "limit": {
++                    "type": "integer",
++                    "default": 20,
++                    "minimum": 1,
++                    "maximum": 50,
++                    "description": "Maximum conversations/candidates to scan.",
++                },
++            },
++        },
++        output_schema=_output_schema(
++            _object_schema(
++                ["unassigned_speakers", "pending_tasks"],
++                unassigned_speakers=_ARRAY_OF_OBJECTS,
++                pending_tasks=_ARRAY_OF_OBJECTS,
++                window_days={"type": "integer"},
++                scanned_conversations={"type": "integer"},
++            )
++        ),
++        scope="review.read",
++        operation="review_list",
++        write_operation=_READ,
++        rate_bucket=None,
++        handler=triage.get_review_items,
++    ),
++    ToolSpec(
++        name="create_person",
++        title="Create person",
++        description=(
++            "Create a new saved person by display name. Idempotent: if an active person with that name "
++            "or alias already exists, returns the existing person without duplicating it."
++        ),
++        annotations=_create_annotations("Create person", idempotent=True),
++        input_schema={
++            "type": "object",
++            "properties": {
++                "name": {"type": "string", "description": "Display name for the person (1 to 128 characters)."},
++                "dry_run": _DRY_RUN_INPUT,
++            },
++            "required": ["name"],
++        },
++        output_schema=_mutating_output_schema(
++            _object_schema(
++                ["success", "person"],
++                success={"type": "boolean"},
++                created={"type": "boolean"},
++                already_exists={"type": "boolean"},
++                person={"type": "object"},
++            )
++        ),
++        scope="people.create",
++        operation="people_create",
++        write_operation=_PEOPLE_CREATE,
++        rate_bucket=None,
++        handler=triage.create_person,
++    ),
++    ToolSpec(
++        name="assign_speaker",
++        title="Assign speaker",
++        description=(
++            "Assign a conversation speaker cluster (by speaker_id) or explicit transcript segment_ids to the "
++            "account owner (is_user=true) or a saved person (person_id). Defaults to use_for_speech_training=false "
++            "so transcript labeling never alters voiceprints unless explicitly requested and authorized by speakers.train."
++        ),
++        annotations=_edit_annotations("Assign speaker"),
++        input_schema={
++            "type": "object",
++            "properties": {
++                "conversation_id": {"type": "string", "description": "Conversation ID containing the segments."},
++                "speaker_id": {"type": "integer", "description": "Numeric speaker cluster ID in the conversation."},
++                "segment_ids": {
++                    "type": "array",
++                    "items": {"type": "string"},
++                    "description": "Specific transcript segment IDs to assign.",
++                },
++                "is_user": {
++                    "type": "boolean",
++                    "default": False,
++                    "description": "True to assign segments to the account owner (mutually exclusive with person_id).",
++                },
++                "person_id": {
++                    "type": "string",
++                    "description": "Saved person ID to assign (mutually exclusive with is_user=true).",
++                },
++                "use_for_speech_training": {
++                    "type": "boolean",
++                    "default": False,
++                    "description": "When true, also enroll audio into the speaker's voiceprint (requires speakers.train scope).",
++                },
++                "dry_run": _DRY_RUN_INPUT,
++            },
++            "required": ["conversation_id"],
++        },
++        output_schema=_mutating_output_schema(
++            _object_schema(
++                ["success", "conversation_id", "assigned_segment_ids"],
++                success={"type": "boolean"},
++                conversation_id={"type": "string"},
++                assigned_segment_ids={"type": "array", "items": {"type": "string"}},
++                assigned_count={"type": "integer"},
++                is_user={"type": "boolean"},
++                person_id={"type": ["string", "null"]},
++                use_for_speech_training={"type": "boolean"},
++                learning_scheduled={"type": "boolean"},
++            )
++        ),
++        scope="speakers.assign",
++        operation="speaker_assign",
++        write_operation=_SPEAKER_ASSIGN,
++        rate_bucket=None,
++        handler=triage.assign_speaker,
++    ),
++    ToolSpec(
++        name="update_conversation",
++        title="Update conversation",
++        description="Update a conversation's title, summary overview, or discarded status.",
++        annotations=_edit_annotations("Update conversation"),
++        input_schema={
++            "type": "object",
++            "properties": {
++                "conversation_id": {"type": "string", "description": "Conversation ID to update."},
++                "title": {"type": "string", "description": "New conversation title (1 to 200 characters)."},
++                "overview": {"type": "string", "description": "New summary overview (1 to 4000 characters)."},
++                "discarded": {"type": "boolean", "description": "Hide or restore the conversation from main feeds."},
++                "dry_run": _DRY_RUN_INPUT,
++            },
++            "required": ["conversation_id"],
++        },
++        output_schema=_mutating_output_schema(
++            _object_schema(
++                ["success", "conversation_id", "updated_fields"],
++                success={"type": "boolean"},
++                conversation_id={"type": "string"},
++                updated_fields={"type": "array", "items": {"type": "string"}},
++            )
++        ),
++        scope="conversations.update",
++        operation="conversation_update",
++        write_operation=_CONVERSATION_UPDATE,
++        rate_bucket=None,
++        handler=triage.update_conversation,
++    ),
++    ToolSpec(
++        name="delete_conversation",
++        title="Delete conversation",
++        description="Permanently delete a conversation by ID and record its deletion tombstone.",
++        annotations=_delete_annotations("Delete conversation"),
++        input_schema={
++            "type": "object",
++            "properties": {
++                "conversation_id": {"type": "string", "description": "Conversation ID to delete."},
++                "dry_run": _DRY_RUN_INPUT,
++            },
++            "required": ["conversation_id"],
++        },
++        output_schema=_mutating_output_schema(
++            _object_schema(
++                ["success", "conversation_id", "deleted"],
++                success={"type": "boolean"},
++                conversation_id={"type": "string"},
++                deleted={"type": "boolean"},
++            )
++        ),
++        scope="conversations.delete",
++        operation="conversation_delete",
++        write_operation=_CONVERSATION_DELETE,
++        rate_bucket=None,
++        handler=triage.delete_conversation,
++    ),
+ )
+ 
+ TOOLS_BY_NAME: Dict[str, ToolSpec] = {spec.name: spec for spec in TOOL_SPECS}
+@@ -1480,6 +1727,10 @@ def spec_for_tool(tool_name: object) -> Optional[ToolSpec]:
+     return TOOLS_BY_NAME.get(tool_name) if isinstance(tool_name, str) else None
+ 
+ 
++def tool_allowed_for_scopes(spec: ToolSpec, scopes: List[str]) -> bool:
++    return has_mcp_scope(scopes, spec.scope, granular_scope=spec.granular_scope)
++
++
+ def execute_tool(
+     user_id: str,
+     tool_name: str,
+diff --git a/backend/utils/mcp_server/transport.py b/backend/utils/mcp_server/transport.py
+index 41c15c5a8d..21777ae52a 100644
+--- a/backend/utils/mcp_server/transport.py
++++ b/backend/utils/mcp_server/transport.py
+@@ -29,6 +29,7 @@ from utils.mcp_analytics import (
+     schedule_mcp_tool_use_succeeded,
+ )
+ from utils.mcp_context import MCP_SERVER_INSTRUCTIONS
++from utils.mcp_scopes import has_mcp_scope
+ from utils.mcp_server import tool_metrics
+ from utils.mcp_server.auth import MCPAuthContext, authenticate_mcp_request, invalid_mcp_auth_exception
+ from utils.mcp_server.constants import MCP_MAX_BATCH_MESSAGES
+@@ -45,6 +46,7 @@ from utils.mcp_server.registry import (
+     TOOL_REQUIRED_SCOPE,
+     execute_tool,
+     spec_for_tool,
++    tool_allowed_for_scopes,
+ )
+ from utils.mcp_server.versions import (
+     DEFAULT_PROTOCOL_VERSION,
+@@ -108,7 +110,6 @@ def _protocol_error_response(msg_id: Any, exc: JsonRpcProtocolError) -> Dict[str
+ 
+ 
+ def _tools_for_scopes(scopes: List[str]) -> List[Dict[str, Any]]:
+-    scope_set = set(scopes)
+     from config.demand_processing import tool_enabled
+ 
+     return [
+@@ -118,15 +119,42 @@ def _tools_for_scopes(scopes: List[str]) -> List[Dict[str, Any]]:
+             else tool
+         )
+         for tool in MCP_TOOLS
+-        if TOOL_REQUIRED_SCOPE.get(tool["name"]) in scope_set
++        if tool_allowed_for_scopes(TOOLS_BY_NAME[tool["name"]], scopes)
+         and (tool['name'] != 'process_recent_conversations' or tool_enabled())
+     ]
+ 
+ 
+-def require_tool_scope(auth_context: MCPAuthContext, tool_name: str) -> None:
+-    required_scope = TOOL_REQUIRED_SCOPE.get(tool_name)
+-    if required_scope and required_scope not in set(auth_context.scopes):
+-        raise ToolExecutionError(f"Insufficient scope: {required_scope}", code=-32003)
++def _is_truthy_flag(value: Any) -> bool:
++    if isinstance(value, bool):
++        return value
++    if isinstance(value, str):
++        return value.strip().lower() in {"true", "1", "yes"}
++    return False
++
++
++def require_tool_scope(
++    auth_context: MCPAuthContext,
++    tool_name: str,
++    arguments: Optional[Dict[str, Any]] = None,
++) -> None:
++    spec = spec_for_tool(tool_name)
++    if spec is None:
++        return
++    if not tool_allowed_for_scopes(spec, auth_context.scopes):
++        required = spec.granular_scope or spec.scope
++        challenge_scope = f"{spec.granular_scope} {spec.scope}" if spec.granular_scope else spec.scope
++        raise ToolExecutionError(f"Insufficient scope: {required}", code=-32003, required_scope=challenge_scope)
++    if (
++        tool_name == "assign_speaker"
++        and isinstance(arguments, dict)
++        and _is_truthy_flag(arguments.get("use_for_speech_training"))
++        and not has_mcp_scope(auth_context.scopes, "speakers.train")
++    ):
++        raise ToolExecutionError(
++            "Insufficient scope: speakers.train",
++            code=-32003,
++            required_scope="speakers.train",
++        )
+ 
+ 
+ _require_tool_scope = require_tool_scope
+@@ -223,7 +251,7 @@ def _handle_tool_call(
+     result: Optional[Dict[str, Any]] = None
+     daily: dict | None = None
+     try:
+-        require_tool_scope(auth_context, tool_name)
++        require_tool_scope(auth_context, tool_name, arguments)
+         # Hosted tool calls share the daily request count. They do not draw
+         # the monthly usage budget.
+         daily = enforce_daily_cap(auth_context.uid)
+@@ -300,7 +328,7 @@ def _handle_tool_call(
+                 result_count=0,
+                 effective_version=effective_version,
+             )
+-            required_scope = TOOL_REQUIRED_SCOPE.get(tool_name)
++            required_scope = tool_error.required_scope or TOOL_REQUIRED_SCOPE.get(tool_name)
+             return create_mcp_error(
+                 msg_id,
+                 tool_error.code,
+@@ -598,9 +626,18 @@ def _write_rate_policy(
+         # Dispatch answers invalid_arguments; this is not a dispatchable
+         # write and must not consume write quota.
+         return None
++    if isinstance(arguments, dict) and _is_truthy_flag(arguments.get("dry_run")):
++        return None
+     # A scope failure never reaches the handler; let the -32003 path answer
+     # without burning write quota.
+-    if spec.scope and spec.scope not in set(auth_context.scopes):
++    if not tool_allowed_for_scopes(spec, auth_context.scopes):
++        return None
++    if (
++        spec.name == "assign_speaker"
++        and isinstance(arguments, dict)
++        and _is_truthy_flag(arguments.get("use_for_speech_training"))
++        and not has_mcp_scope(auth_context.scopes, "speakers.train")
++    ):
+         return None
+     return spec.rate_bucket
+ 
+-- 
+2.54.0 (Apple Git-157)
+

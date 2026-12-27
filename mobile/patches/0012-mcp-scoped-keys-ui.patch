@@ -1,0 +1,492 @@
+From c8a8ba13c62dd4097f1deae6557421d302a3b72d Mon Sep 17 00:00:00 2001
+From: Ryan Gallop <9015722+rrgallop@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 17:22:06 -0800
+Subject: [PATCH] feat(mobile): add scoped MCP API key presets and granular
+ permission picker
+
+---
+ .../pages/settings/developer_mcp_section.dart |   5 +-
+ .../widgets/create_mcp_api_key_dialog.dart    | 161 +++++++++++++++---
+ .../widgets/mcp_api_key_list_item.dart        |   7 +
+ app/lib/providers/mcp_provider.dart           |   4 +-
+ app/lib/utils/mcp_scope_presets.dart          | 147 ++++++++++++++++
+ app/test/unit/mcp_scope_presets_test.dart     |  41 +++++
+ 6 files changed, 342 insertions(+), 23 deletions(-)
+ create mode 100644 app/lib/utils/mcp_scope_presets.dart
+ create mode 100644 app/test/unit/mcp_scope_presets_test.dart
+
+diff --git a/app/lib/pages/settings/developer_mcp_section.dart b/app/lib/pages/settings/developer_mcp_section.dart
+index f8b2885e63..477d867bd4 100644
+--- a/app/lib/pages/settings/developer_mcp_section.dart
++++ b/app/lib/pages/settings/developer_mcp_section.dart
+@@ -53,7 +53,10 @@ class DeveloperMcpSection extends StatelessWidget {
+           trailing: Row(
+             mainAxisSize: MainAxisSize.min,
+             children: [
+-              const DeveloperDocsButton(url: 'https://docs.omi.me/doc/developer/MCP', analyticsLabel: 'MCP'),
++              const DeveloperDocsButton(
++                url: 'https://github.com/ryanrgallop/reMIND/blob/main/docs/MCP.md',
++                analyticsLabel: 'MCP',
++              ),
+               const SizedBox(width: OmiSpacing.xs),
+               OmiButton.secondary(
+                 label: l10n.createKey,
+diff --git a/app/lib/pages/settings/widgets/create_mcp_api_key_dialog.dart b/app/lib/pages/settings/widgets/create_mcp_api_key_dialog.dart
+index b3bb17fb61..8e7e575cd7 100644
+--- a/app/lib/pages/settings/widgets/create_mcp_api_key_dialog.dart
++++ b/app/lib/pages/settings/widgets/create_mcp_api_key_dialog.dart
+@@ -6,8 +6,9 @@ import 'package:omi/pages/settings/widgets/mcp_api_key_created_dialog.dart';
+ import 'package:omi/providers/mcp_provider.dart';
+ import 'package:omi/ui/ui.dart';
+ import 'package:omi/utils/l10n_extensions.dart';
++import 'package:omi/utils/mcp_scope_presets.dart';
+ 
+-/// Names and creates an MCP key. Shown with `showDialog(builder: (_) => const CreateMcpApiKeyDialog())`.
++/// Names, scopes, and creates an MCP key. Shown with `showDialog(builder: (_) => const CreateMcpApiKeyDialog())`.
+ class CreateMcpApiKeyDialog extends StatefulWidget {
+   const CreateMcpApiKeyDialog({super.key});
+ 
+@@ -18,10 +19,14 @@ class CreateMcpApiKeyDialog extends StatefulWidget {
+ class _CreateMcpApiKeyDialogState extends State<CreateMcpApiKeyDialog> {
+   final _nameController = TextEditingController();
+   bool _isCreating = false;
++  McpScopePreset _preset = McpScopePreset.readOnly;
++  late Set<String> _selectedScopes;
++  bool _showCustomScopes = false;
+ 
+   @override
+   void initState() {
+     super.initState();
++    _selectedScopes = mcpScopesForPreset(_preset).toSet();
+     _nameController.addListener(_onNameChanged);
+   }
+ 
+@@ -34,16 +39,39 @@ class _CreateMcpApiKeyDialogState extends State<CreateMcpApiKeyDialog> {
+ 
+   void _onNameChanged() => setState(() {});
+ 
+-  bool get _canCreate => !_isCreating && _nameController.text.trim().isNotEmpty;
++  bool get _canCreate => !_isCreating && _nameController.text.trim().isNotEmpty && _selectedScopes.isNotEmpty;
++
++  void _selectPreset(McpScopePreset preset) {
++    setState(() {
++      _preset = preset;
++      if (preset == McpScopePreset.custom) {
++        _showCustomScopes = true;
++      } else {
++        _selectedScopes = mcpScopesForPreset(preset).toSet();
++      }
++    });
++  }
++
++  void _toggleScope(String scope, bool enabled) {
++    setState(() {
++      if (enabled) {
++        _selectedScopes.add(scope);
++      } else {
++        _selectedScopes.remove(scope);
++      }
++      _preset = detectMcpScopePreset(_selectedScopes);
++    });
++  }
+ 
+   Future<void> _createKey() async {
+     if (!_canCreate) return;
+     setState(() => _isCreating = true);
+     final provider = Provider.of<McpProvider>(context, listen: false);
+-    final newKey = await provider.createKey(_nameController.text.trim());
++    final scopes = _selectedScopes.toList()..sort();
++    final newKey = await provider.createKey(_nameController.text.trim(), scopes: scopes);
+ 
+     if (!mounted) return;
+-    Navigator.of(context).pop(); // Close this dialog
++    Navigator.of(context).pop();
+     if (newKey != null) {
+       showDialog(
+         context: context,
+@@ -61,26 +89,119 @@ class _CreateMcpApiKeyDialogState extends State<CreateMcpApiKeyDialog> {
+ 
+   @override
+   Widget build(BuildContext context) {
++    final grouped = <String, List<McpScopeOption>>{};
++    for (final option in kMcpScopeOptions) {
++      grouped.putIfAbsent(option.group, () => []).add(option);
++    }
++
+     return OmiAlertDialog(
+       title: context.l10n.createNewKey,
+-      // The Cupertino dialog has no Material ancestor; the text field needs one.
+       content: Material(
+         type: MaterialType.transparency,
+-        child: TextField(
+-          controller: _nameController,
+-          autofocus: true,
+-          enabled: !_isCreating,
+-          textInputAction: TextInputAction.done,
+-          onSubmitted: (_) => _createKey(),
+-          style: OmiType.body,
+-          decoration: InputDecoration(
+-            labelText: context.l10n.name,
+-            hintText: context.l10n.keyNameHint,
+-            hintStyle: OmiType.body.copyWith(color: OmiColors.textTertiary),
+-            filled: true,
+-            fillColor: OmiColors.surface2,
+-            isDense: true,
+-            border: const OutlineInputBorder(borderRadius: OmiRadius.smAll, borderSide: BorderSide.none),
++        child: SizedBox(
++          width: double.maxFinite,
++          child: ConstrainedBox(
++            constraints: const BoxConstraints(maxHeight: 420),
++            child: SingleChildScrollView(
++              child: Column(
++                mainAxisSize: MainAxisSize.min,
++                crossAxisAlignment: CrossAxisAlignment.start,
++                children: [
++                  TextField(
++                    controller: _nameController,
++                    autofocus: true,
++                    enabled: !_isCreating,
++                    textInputAction: TextInputAction.done,
++                    onSubmitted: (_) => _createKey(),
++                    style: OmiType.body,
++                    decoration: InputDecoration(
++                      labelText: context.l10n.name,
++                      hintText: context.l10n.keyNameHint,
++                      hintStyle: OmiType.body.copyWith(color: OmiColors.textTertiary),
++                      filled: true,
++                      fillColor: OmiColors.surface2,
++                      isDense: true,
++                      border: const OutlineInputBorder(borderRadius: OmiRadius.smAll, borderSide: BorderSide.none),
++                    ),
++                  ),
++                  const SizedBox(height: OmiSpacing.md),
++                  Text(
++                    'Permissions',
++                    style: OmiType.footnote.copyWith(color: OmiColors.textSecondary, fontWeight: FontWeight.w600),
++                  ),
++                  const SizedBox(height: OmiSpacing.xs),
++                  Wrap(
++                    spacing: OmiSpacing.xs,
++                    runSpacing: OmiSpacing.xs,
++                    children: [
++                      for (final preset in McpScopePreset.values)
++                        ChoiceChip(
++                          label: Text(mcpPresetLabel(preset), style: OmiType.caption),
++                          selected: _preset == preset,
++                          onSelected: _isCreating ? null : (_) => _selectPreset(preset),
++                        ),
++                    ],
++                  ),
++                  const SizedBox(height: OmiSpacing.xs),
++                  Text(
++                    mcpPresetDescription(_preset),
++                    style: OmiType.caption.copyWith(color: OmiColors.textTertiary),
++                  ),
++                  const SizedBox(height: OmiSpacing.sm),
++                  InkWell(
++                    borderRadius: OmiRadius.smAll,
++                    onTap: _isCreating ? null : () => setState(() => _showCustomScopes = !_showCustomScopes),
++                    child: Padding(
++                      padding: const EdgeInsets.symmetric(vertical: OmiSpacing.xs),
++                      child: Row(
++                        children: [
++                          Icon(
++                            _showCustomScopes ? Icons.expand_less : Icons.expand_more,
++                            size: 18,
++                            color: OmiColors.textSecondary,
++                          ),
++                          const SizedBox(width: OmiSpacing.xs),
++                          Text(
++                            '${_showCustomScopes ? 'Hide' : 'Customize'} permissions (${_selectedScopes.length})',
++                            style: OmiType.footnote.copyWith(color: OmiColors.textSecondary),
++                          ),
++                        ],
++                      ),
++                    ),
++                  ),
++                  if (_showCustomScopes) ...[
++                    const SizedBox(height: OmiSpacing.xs),
++                    for (final entry in grouped.entries) ...[
++                      Padding(
++                        padding: const EdgeInsets.only(top: OmiSpacing.xs, bottom: 2),
++                        child: Text(
++                          entry.key,
++                          style: OmiType.caption.copyWith(
++                            color: entry.key.contains('Destructive') ? OmiColors.warning : OmiColors.textSecondary,
++                            fontWeight: FontWeight.w600,
++                          ),
++                        ),
++                      ),
++                      for (final option in entry.value)
++                        CheckboxListTile(
++                          dense: true,
++                          contentPadding: EdgeInsets.zero,
++                          controlAffinity: ListTileControlAffinity.leading,
++                          visualDensity: const VisualDensity(horizontal: -4, vertical: -4),
++                          value: _selectedScopes.contains(option.scope),
++                          onChanged: _isCreating ? null : (val) => _toggleScope(option.scope, val ?? false),
++                          title: Text(
++                            option.label,
++                            style: OmiType.footnote.copyWith(
++                              color: option.sensitive ? OmiColors.warning : OmiColors.textPrimary,
++                            ),
++                          ),
++                        ),
++                    ],
++                  ],
++                ],
++              ),
++            ),
+           ),
+         ),
+       ),
+diff --git a/app/lib/pages/settings/widgets/mcp_api_key_list_item.dart b/app/lib/pages/settings/widgets/mcp_api_key_list_item.dart
+index 91b9935ab0..1d8ec8116b 100644
+--- a/app/lib/pages/settings/widgets/mcp_api_key_list_item.dart
++++ b/app/lib/pages/settings/widgets/mcp_api_key_list_item.dart
+@@ -7,6 +7,7 @@ import 'package:omi/backend/schema/mcp_api_key.dart';
+ import 'package:omi/providers/mcp_provider.dart';
+ import 'package:omi/ui/ui.dart';
+ import 'package:omi/utils/l10n_extensions.dart';
++import 'package:omi/utils/mcp_scope_presets.dart';
+ 
+ class McpApiKeyListItem extends StatelessWidget {
+   final McpApiKey apiKey;
+@@ -39,6 +40,12 @@ class McpApiKeyListItem extends StatelessWidget {
+                   apiKey.keyPrefix,
+                   style: OmiType.footnote.copyWith(color: OmiColors.textTertiary, fontFamily: 'monospace'),
+                 ),
++                const SizedBox(height: 2),
++                Text(
++                  mcpScopeSummary(apiKey.scopes),
++                  style: OmiType.caption.copyWith(color: OmiColors.textSecondary),
++                  overflow: TextOverflow.ellipsis,
++                ),
+               ],
+             ),
+           ),
+diff --git a/app/lib/providers/mcp_provider.dart b/app/lib/providers/mcp_provider.dart
+index 3b62808f4a..e76cc5a973 100644
+--- a/app/lib/providers/mcp_provider.dart
++++ b/app/lib/providers/mcp_provider.dart
+@@ -37,7 +37,7 @@ class McpProvider with ChangeNotifier {
+     }
+   }
+ 
+-  Future<McpApiKeyCreated?> createKey(String name) async {
++  Future<McpApiKeyCreated?> createKey(String name, {List<String>? scopes}) async {
+     final generation = _sessionGeneration;
+     // The dialog handles its own loading state. We don't set _isLoading here
+     // to avoid a loading indicator on the main list view while creating.
+@@ -45,7 +45,7 @@ class McpProvider with ChangeNotifier {
+ 
+     McpApiKeyCreated? newKey;
+     try {
+-      newKey = await McpApi.createMcpApiKey(name);
++      newKey = await McpApi.createMcpApiKey(name, scopes: scopes);
+       if (generation != _sessionGeneration) return null;
+       // Add the new key to the top of the list, as the API returns keys sorted by creation date.
+       _keys.insert(0, McpApiKey.fromJson(newKey.toJson()));
+diff --git a/app/lib/utils/mcp_scope_presets.dart b/app/lib/utils/mcp_scope_presets.dart
+new file mode 100644
+index 0000000000..65ae99fbc6
+--- /dev/null
++++ b/app/lib/utils/mcp_scope_presets.dart
+@@ -0,0 +1,147 @@
++enum McpScopePreset {
++  readOnly,
++  triage,
++  full,
++  custom,
++}
++
++class McpScopeOption {
++  const McpScopeOption({
++    required this.scope,
++    required this.label,
++    required this.group,
++    this.sensitive = false,
++  });
++
++  final String scope;
++  final String label;
++  final String group;
++  final bool sensitive;
++}
++
++const List<McpScopeOption> kMcpScopeOptions = [
++  McpScopeOption(scope: 'memories.read', label: 'Read memories', group: 'Read'),
++  McpScopeOption(scope: 'conversations.read', label: 'Read conversations', group: 'Read'),
++  McpScopeOption(scope: 'action_items.read', label: 'Read action items', group: 'Read'),
++  McpScopeOption(scope: 'goals.read', label: 'Read goals', group: 'Read'),
++  McpScopeOption(scope: 'chat.read', label: 'Read chat history', group: 'Read'),
++  McpScopeOption(scope: 'screen_activity.read', label: 'Read screen activity', group: 'Read'),
++  McpScopeOption(scope: 'people.read', label: 'Read people', group: 'Read'),
++  McpScopeOption(scope: 'review.read', label: 'Read review queue', group: 'Read'),
++  McpScopeOption(scope: 'memories.create', label: 'Create memories', group: 'Create & Edit'),
++  McpScopeOption(scope: 'memories.update', label: 'Edit memories', group: 'Create & Edit'),
++  McpScopeOption(scope: 'conversations.update', label: 'Edit conversations', group: 'Create & Edit'),
++  McpScopeOption(scope: 'action_items.create', label: 'Create action items', group: 'Create & Edit'),
++  McpScopeOption(scope: 'action_items.update', label: 'Update action items', group: 'Create & Edit'),
++  McpScopeOption(scope: 'people.create', label: 'Create people', group: 'Create & Edit'),
++  McpScopeOption(scope: 'people.rename', label: 'Rename people', group: 'Create & Edit'),
++  McpScopeOption(scope: 'speakers.assign', label: 'Assign speakers', group: 'Create & Edit'),
++  McpScopeOption(scope: 'memories.delete', label: 'Delete memories', group: 'Destructive & Voiceprints', sensitive: true),
++  McpScopeOption(
++    scope: 'conversations.delete',
++    label: 'Delete conversations',
++    group: 'Destructive & Voiceprints',
++    sensitive: true,
++  ),
++  McpScopeOption(
++    scope: 'action_items.delete',
++    label: 'Delete action items',
++    group: 'Destructive & Voiceprints',
++    sensitive: true,
++  ),
++  McpScopeOption(scope: 'people.cleanup', label: 'Dismiss people', group: 'Destructive & Voiceprints', sensitive: true),
++  McpScopeOption(
++    scope: 'speakers.train',
++    label: 'Enroll voiceprints',
++    group: 'Destructive & Voiceprints',
++    sensitive: true,
++  ),
++];
++
++const List<String> kMcpReadOnlyPresetScopes = [
++  'memories.read',
++  'conversations.read',
++  'action_items.read',
++  'goals.read',
++  'chat.read',
++  'screen_activity.read',
++  'people.read',
++  'review.read',
++];
++
++const List<String> kMcpTriagePresetScopes = [
++  ...kMcpReadOnlyPresetScopes,
++  'memories.create',
++  'memories.update',
++  'conversations.update',
++  'action_items.create',
++  'action_items.update',
++  'people.create',
++  'people.rename',
++  'speakers.assign',
++];
++
++const List<String> kMcpFullPresetScopes = [
++  ...kMcpTriagePresetScopes,
++  'memories.delete',
++  'conversations.delete',
++  'action_items.delete',
++  'people.cleanup',
++  'speakers.train',
++];
++
++List<String> mcpScopesForPreset(McpScopePreset preset) {
++  return switch (preset) {
++    McpScopePreset.readOnly => List<String>.from(kMcpReadOnlyPresetScopes),
++    McpScopePreset.triage => List<String>.from(kMcpTriagePresetScopes),
++    McpScopePreset.full => List<String>.from(kMcpFullPresetScopes),
++    McpScopePreset.custom => List<String>.from(kMcpReadOnlyPresetScopes),
++  };
++}
++
++String mcpPresetLabel(McpScopePreset preset) {
++  return switch (preset) {
++    McpScopePreset.readOnly => 'Read-only',
++    McpScopePreset.triage => 'Triage',
++    McpScopePreset.full => 'Full',
++    McpScopePreset.custom => 'Custom',
++  };
++}
++
++String mcpPresetDescription(McpScopePreset preset) {
++  return switch (preset) {
++    McpScopePreset.readOnly => 'Search and read transcripts, memories, tasks, people, and review queues.',
++    McpScopePreset.triage => 'Read plus create/edit tasks, memories, titles, people, and speaker labels. No deletes or voiceprint training.',
++    McpScopePreset.full => 'All permissions, including permanent deletes and voiceprint enrollment.',
++    McpScopePreset.custom => 'Choose individual permissions below.',
++  };
++}
++
++McpScopePreset detectMcpScopePreset(Iterable<String>? scopes) {
++  if (scopes == null) return McpScopePreset.custom;
++  final set = scopes.toSet();
++  if (set.length == kMcpReadOnlyPresetScopes.length && set.containsAll(kMcpReadOnlyPresetScopes)) {
++    return McpScopePreset.readOnly;
++  }
++  if (set.length == kMcpTriagePresetScopes.length && set.containsAll(kMcpTriagePresetScopes)) {
++    return McpScopePreset.triage;
++  }
++  if (set.length == kMcpFullPresetScopes.length && set.containsAll(kMcpFullPresetScopes)) {
++    return McpScopePreset.full;
++  }
++  return McpScopePreset.custom;
++}
++
++String mcpScopeSummary(Iterable<String>? scopes) {
++  if (scopes == null || scopes.isEmpty) return 'Legacy default scopes';
++  final unique = scopes.toSet();
++  final preset = detectMcpScopePreset(unique);
++  final label = switch (preset) {
++    McpScopePreset.readOnly => 'Read-only',
++    McpScopePreset.triage => 'Triage',
++    McpScopePreset.full => 'Full access',
++    McpScopePreset.custom => 'Custom',
++  };
++  final count = unique.length;
++  return '$label · $count ${count == 1 ? 'scope' : 'scopes'}';
++}
+diff --git a/app/test/unit/mcp_scope_presets_test.dart b/app/test/unit/mcp_scope_presets_test.dart
+new file mode 100644
+index 0000000000..023b351980
+--- /dev/null
++++ b/app/test/unit/mcp_scope_presets_test.dart
+@@ -0,0 +1,41 @@
++import 'package:flutter_test/flutter_test.dart';
++import 'package:omi/utils/mcp_scope_presets.dart';
++
++void main() {
++  group('MCP scope presets', () {
++    test('read-only and triage exclude destructive and voiceprint scopes', () {
++      const sensitive = [
++        'memories.delete',
++        'conversations.delete',
++        'action_items.delete',
++        'people.cleanup',
++        'speakers.train',
++      ];
++      for (final scope in sensitive) {
++        expect(kMcpReadOnlyPresetScopes, isNot(contains(scope)));
++        expect(kMcpTriagePresetScopes, isNot(contains(scope)));
++        expect(kMcpFullPresetScopes, contains(scope));
++      }
++    });
++
++    test('all preset scopes exist in kMcpScopeOptions', () {
++      final optionScopes = kMcpScopeOptions.map((o) => o.scope).toSet();
++      expect(optionScopes.containsAll(kMcpReadOnlyPresetScopes), isTrue);
++      expect(optionScopes.containsAll(kMcpTriagePresetScopes), isTrue);
++      expect(optionScopes.containsAll(kMcpFullPresetScopes), isTrue);
++    });
++
++    test('detectMcpScopePreset and mcpScopeSummary round-trip presets', () {
++      expect(detectMcpScopePreset(kMcpReadOnlyPresetScopes), McpScopePreset.readOnly);
++      expect(detectMcpScopePreset(kMcpTriagePresetScopes), McpScopePreset.triage);
++      expect(detectMcpScopePreset(kMcpFullPresetScopes), McpScopePreset.full);
++      expect(detectMcpScopePreset(['memories.read', 'conversations.read']), McpScopePreset.custom);
++
++      expect(mcpScopeSummary(kMcpReadOnlyPresetScopes), 'Read-only · 8 scopes');
++      expect(mcpScopeSummary(kMcpTriagePresetScopes), 'Triage · 16 scopes');
++      expect(mcpScopeSummary(kMcpFullPresetScopes), 'Full access · 21 scopes');
++      expect(mcpScopeSummary(['memories.read']), 'Custom · 1 scope');
++      expect(mcpScopeSummary(null), 'Legacy default scopes');
++    });
++  });
++}
+-- 
+2.54.0 (Apple Git-157)
+
