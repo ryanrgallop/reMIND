@@ -1,0 +1,1636 @@
+diff --git a/backend/app_roles.py b/backend/app_roles.py
+index 633d3121..76a88d09 100644
+--- a/backend/app_roles.py
++++ b/backend/app_roles.py
+@@ -52,6 +52,7 @@ from routers import (
+     speaker_labels,
+     people,
+     agents,
++    external_agents,
+     users,
+     support,
+     trends,
+@@ -224,6 +225,7 @@ ROUTER_MOUNTS: tuple[Mount, ...] = (
+     Mount(notifications),
+     Mount(integration),
+     Mount(agents),
++    Mount(external_agents),
+     Mount(users, roles=API_WORKERS),  # Cloud Tasks: account-deletion wipes + conversation batch purges
+     Mount(support),
+     Mount(referrals),
+diff --git a/backend/database/external_agents.py b/backend/database/external_agents.py
+new file mode 100644
+index 00000000..582cf278
+--- /dev/null
++++ b/backend/database/external_agents.py
+@@ -0,0 +1,313 @@
++from __future__ import annotations
++
++import base64
++from datetime import datetime, timezone
++import logging
++import os
++import re
++from typing import Any, Optional
++import uuid
++
++from cryptography.hazmat.primitives import hashes
++from cryptography.hazmat.primitives.ciphers.aead import AESGCM
++from cryptography.hazmat.primitives.kdf.hkdf import HKDF
++
++from database._client import get_firestore_client
++from models.external_agent import (
++    ExternalAgentCreate,
++    ExternalAgentRecord,
++    ExternalAgentUpdate,
++)
++
++logger = logging.getLogger(__name__)
++
++EXTERNAL_AGENTS_COLLECTION = 'external_agents'
++_ENC_PREFIX = 'enc:v1:'
++_HKDF_INFO = b'external-agent-auth-header-v1'
++_HEADER_NAME_RE = re.compile(r'^[A-Za-z][A-Za-z0-9_-]*$')
++
++
++class ExternalAgentCryptoError(RuntimeError):
++    """Raised when ENCRYPTION_SECRET is invalid or stored ciphertext fails authentication."""
++
++
++def _master_secret_bytes() -> bytes:
++    raw = os.getenv('ENCRYPTION_SECRET', '')
++    secret = raw.encode('utf-8')
++    if not secret or len(secret) < 32 or raw.strip().lower().startswith(('change-me', 'changeme')):
++        raise ExternalAgentCryptoError(
++            'ENCRYPTION_SECRET must be set to a non-placeholder secret of at least 32 bytes'
++        )
++    return secret
++
++
++def _derive_user_key(uid: str) -> bytes:
++    if not uid:
++        raise ExternalAgentCryptoError('uid is required to derive encryption key')
++    hkdf = HKDF(
++        algorithm=hashes.SHA256(),
++        length=32,
++        salt=uid.encode('utf-8'),
++        info=_HKDF_INFO,
++    )
++    return hkdf.derive(_master_secret_bytes())
++
++
++def encrypt_auth_header(plaintext: Optional[str], uid: str) -> Optional[str]:
++    if plaintext is None:
++        return None
++    cleaned = plaintext.strip()
++    if not cleaned:
++        return None
++    key = _derive_user_key(uid)
++    nonce = os.urandom(12)
++    ciphertext = AESGCM(key).encrypt(nonce, cleaned.encode('utf-8'), None)
++    token = base64.b64encode(nonce + ciphertext).decode('ascii')
++    return f'{_ENC_PREFIX}{token}'
++
++
++def decrypt_auth_header(encrypted_value: Optional[str], uid: str) -> Optional[str]:
++    if not encrypted_value:
++        return None
++    if not encrypted_value.startswith(_ENC_PREFIX):
++        raise ExternalAgentCryptoError('Stored external agent auth header has an unsupported format')
++    encoded = encrypted_value[len(_ENC_PREFIX) :]
++    try:
++        payload = base64.b64decode(encoded.encode('ascii'), validate=True)
++        if len(payload) <= 12:
++            raise ValueError('ciphertext payload too short')
++        nonce = payload[:12]
++        ciphertext = payload[12:]
++        plaintext = AESGCM(_derive_user_key(uid)).decrypt(nonce, ciphertext, None)
++        return plaintext.decode('utf-8')
++    except ExternalAgentCryptoError:
++        raise
++    except Exception as exc:
++        raise ExternalAgentCryptoError('Failed to decrypt external agent auth header') from exc
++
++
++def parse_auth_header(raw_header: Optional[str]) -> dict[str, str]:
++    """Parse a decrypted auth header into an outbound HTTP headers dict."""
++    if not raw_header:
++        return {}
++    cleaned = raw_header.strip()
++    if not cleaned:
++        return {}
++    if '\r' in cleaned or '\n' in cleaned:
++        raise ExternalAgentCryptoError('Decrypted auth header contains invalid control characters')
++    if ':' in cleaned:
++        name, value = cleaned.split(':', 1)
++        name = name.strip()
++        value = value.strip()
++        if _HEADER_NAME_RE.match(name) and value:
++            return {name: value}
++    return {'Authorization': cleaned}
++
++
++def get_decrypted_auth_headers(uid: str, record: ExternalAgentRecord) -> dict[str, str]:
++    if not record.auth_header_encrypted:
++        return {}
++    raw = decrypt_auth_header(record.auth_header_encrypted, uid)
++    return parse_auth_header(raw)
++
++
++def _collection(uid: str, firestore_client: Any = None) -> Any:
++    client = firestore_client or get_firestore_client()
++    return client.collection('users').document(uid).collection(EXTERNAL_AGENTS_COLLECTION)
++
++
++def _coerce_datetime(value: Any) -> datetime:
++    if isinstance(value, datetime):
++        if value.tzinfo is None:
++            return value.replace(tzinfo=timezone.utc)
++        return value
++    if isinstance(value, str):
++        parsed = datetime.fromisoformat(value.replace('Z', '+00:00'))
++        if parsed.tzinfo is None:
++            return parsed.replace(tzinfo=timezone.utc)
++        return parsed
++    return datetime.now(timezone.utc)
++
++
++def _doc_to_record(doc_id: str, data: dict[str, Any]) -> ExternalAgentRecord:
++    return ExternalAgentRecord(
++        id=str(data.get('id') or doc_id),
++        name=str(data['name']),
++        adapter=data.get('adapter', 'openai'),
++        endpoint_url=str(data['endpoint_url']),
++        auth_header_encrypted=data.get('auth_header_encrypted'),
++        model=data.get('model'),
++        is_default=bool(data.get('is_default', False)),
++        thread_mode=data.get('thread_mode', 'main'),
++        avatar_override_url=data.get('avatar_override_url'),
++        voice_override_id=data.get('voice_override_id'),
++        created_at=_coerce_datetime(data.get('created_at')),
++        updated_at=_coerce_datetime(data.get('updated_at')),
++    )
++
++
++def _record_to_doc(record: ExternalAgentRecord) -> dict[str, Any]:
++    return {
++        'id': record.id,
++        'name': record.name,
++        'adapter': record.adapter,
++        'endpoint_url': record.endpoint_url,
++        'auth_header_encrypted': record.auth_header_encrypted,
++        'model': record.model,
++        'is_default': record.is_default,
++        'thread_mode': record.thread_mode,
++        'avatar_override_url': record.avatar_override_url,
++        'voice_override_id': record.voice_override_id,
++        'created_at': record.created_at,
++        'updated_at': record.updated_at,
++    }
++
++
++def _iter_docs(collection: Any) -> list[tuple[str, dict[str, Any]]]:
++    docs: list[tuple[str, dict[str, Any]]] = []
++    if hasattr(collection, 'stream'):
++        for snap in collection.stream():
++            if getattr(snap, 'exists', True):
++                data = snap.to_dict()
++                if isinstance(data, dict):
++                    docs.append((snap.id, data))
++        return docs
++    for doc_ref in collection.list_documents():
++        snap = doc_ref.get()
++        if getattr(snap, 'exists', False):
++            data = snap.to_dict()
++            if isinstance(data, dict):
++                docs.append((snap.id, data))
++    return docs
++
++
++def _clear_other_defaults(
++    uid: str,
++    *,
++    keep_agent_id: str,
++    now: datetime,
++    firestore_client: Any = None,
++) -> None:
++    col = _collection(uid, firestore_client)
++    for doc_id, data in _iter_docs(col):
++        if doc_id == keep_agent_id:
++            continue
++        if data.get('is_default'):
++            col.document(doc_id).set({'is_default': False, 'updated_at': now}, merge=True)
++
++
++def list_external_agents(uid: str, *, firestore_client: Any = None) -> list[ExternalAgentRecord]:
++    col = _collection(uid, firestore_client)
++    records = [_doc_to_record(doc_id, data) for doc_id, data in _iter_docs(col)]
++    records.sort(key=lambda item: (item.created_at, item.id))
++    return records
++
++
++def get_external_agent(uid: str, agent_id: str, *, firestore_client: Any = None) -> Optional[ExternalAgentRecord]:
++    snap = _collection(uid, firestore_client).document(agent_id).get()
++    if not getattr(snap, 'exists', False):
++        return None
++    data = snap.to_dict()
++    if not isinstance(data, dict):
++        return None
++    return _doc_to_record(snap.id, data)
++
++
++def get_default_external_agent(uid: str, *, firestore_client: Any = None) -> Optional[ExternalAgentRecord]:
++    for record in list_external_agents(uid, firestore_client=firestore_client):
++        if record.is_default:
++            return record
++    return None
++
++
++def create_external_agent(
++    uid: str,
++    payload: ExternalAgentCreate,
++    *,
++    firestore_client: Any = None,
++) -> ExternalAgentRecord:
++    now = datetime.now(timezone.utc)
++    agent_id = str(uuid.uuid4())
++    encrypted_header = encrypt_auth_header(payload.auth_header, uid) if payload.auth_header else None
++    record = ExternalAgentRecord(
++        id=agent_id,
++        name=payload.name,
++        adapter=payload.adapter,
++        endpoint_url=payload.endpoint_url,
++        auth_header_encrypted=encrypted_header,
++        model=payload.model,
++        is_default=payload.is_default,
++        thread_mode=payload.thread_mode,
++        avatar_override_url=payload.avatar_override_url,
++        voice_override_id=payload.voice_override_id,
++        created_at=now,
++        updated_at=now,
++    )
++    if record.is_default:
++        _clear_other_defaults(uid, keep_agent_id=agent_id, now=now, firestore_client=firestore_client)
++    _collection(uid, firestore_client).document(agent_id).set(_record_to_doc(record))
++    return record
++
++
++def update_external_agent(
++    uid: str,
++    agent_id: str,
++    payload: ExternalAgentUpdate,
++    *,
++    firestore_client: Any = None,
++) -> Optional[ExternalAgentRecord]:
++    existing = get_external_agent(uid, agent_id, firestore_client=firestore_client)
++    if existing is None:
++        return None
++
++    fields_set = payload.model_fields_set
++    now = datetime.now(timezone.utc)
++
++    auth_header_encrypted = existing.auth_header_encrypted
++    if payload.clear_auth_header:
++        auth_header_encrypted = None
++    elif 'auth_header' in fields_set:
++        if payload.auth_header is None or payload.auth_header == '':
++            auth_header_encrypted = None
++        else:
++            auth_header_encrypted = encrypt_auth_header(payload.auth_header, uid)
++
++    updated = ExternalAgentRecord(
++        id=existing.id,
++        name=payload.name if ('name' in fields_set and payload.name is not None) else existing.name,
++        adapter=payload.adapter if ('adapter' in fields_set and payload.adapter is not None) else existing.adapter,
++        endpoint_url=(
++            payload.endpoint_url
++            if ('endpoint_url' in fields_set and payload.endpoint_url is not None)
++            else existing.endpoint_url
++        ),
++        auth_header_encrypted=auth_header_encrypted,
++        model=payload.model if 'model' in fields_set else existing.model,
++        is_default=payload.is_default if ('is_default' in fields_set and payload.is_default is not None) else existing.is_default,
++        thread_mode=(
++            payload.thread_mode
++            if ('thread_mode' in fields_set and payload.thread_mode is not None)
++            else existing.thread_mode
++        ),
++        avatar_override_url=(
++            payload.avatar_override_url if 'avatar_override_url' in fields_set else existing.avatar_override_url
++        ),
++        voice_override_id=payload.voice_override_id if 'voice_override_id' in fields_set else existing.voice_override_id,
++        created_at=existing.created_at,
++        updated_at=now,
++    )
++
++    if updated.is_default:
++        _clear_other_defaults(uid, keep_agent_id=agent_id, now=now, firestore_client=firestore_client)
++
++    _collection(uid, firestore_client).document(agent_id).set(_record_to_doc(updated))
++    return updated
++
++
++def delete_external_agent(uid: str, agent_id: str, *, firestore_client: Any = None) -> bool:
++    doc_ref = _collection(uid, firestore_client).document(agent_id)
++    snap = doc_ref.get()
++    if not getattr(snap, 'exists', False):
++        return False
++    doc_ref.delete()
++    return True
+diff --git a/backend/models/external_agent.py b/backend/models/external_agent.py
+new file mode 100644
+index 00000000..33776d34
+--- /dev/null
++++ b/backend/models/external_agent.py
+@@ -0,0 +1,228 @@
++from __future__ import annotations
++
++from datetime import datetime
++from typing import Literal, Optional
++from urllib.parse import urlparse
++
++from pydantic import BaseModel, Field, field_validator
++
++ExternalAgentAdapterKind = Literal['openai', 'remind_agent']
++ExternalAgentThreadMode = Literal['main', 'dedicated', 'new']
++
++_ALLOWED_URL_SCHEMES = {'http', 'https'}
++
++
++def validate_external_agent_url(value: str, *, field_name: str = 'endpoint_url', strip_trailing_slash: bool = True) -> str:
++    url = value.strip()
++    if not url:
++        raise ValueError(f'{field_name} cannot be empty')
++    parsed = urlparse(url)
++    scheme = (parsed.scheme or '').lower()
++    if scheme not in _ALLOWED_URL_SCHEMES:
++        raise ValueError(f'{field_name} must use http or https')
++    if not parsed.hostname:
++        raise ValueError(f'{field_name} must include a hostname')
++    if parsed.username is not None or parsed.password is not None:
++        raise ValueError(f'{field_name} must not contain embedded credentials; use auth_header instead')
++    if strip_trailing_slash and url.endswith('/'):
++        url = url.rstrip('/')
++    return url
++
++
++def normalize_adapter_kind(value: str) -> str:
++    if isinstance(value, str):
++        return value.strip().lower().replace('-', '_')
++    return value
++
++
++class ExternalAgentDiscoveredMetadata(BaseModel):
++    chat: bool = True
++    streaming: bool = True
++    native_tts: bool = False
++    threads: bool = False
++    approvals: bool = False
++    display_name: Optional[str] = None
++    avatar_url: Optional[str] = None
++    voice_id: Optional[str] = None
++    features: list[str] = Field(default_factory=lambda: ['chat'])
++    source: Literal['manifest', 'default', 'fallback'] = 'default'
++    reachable: Optional[bool] = None
++    discovered_at: Optional[datetime] = None
++    error: Optional[str] = None
++
++
++class ExternalAgentCreate(BaseModel):
++    name: str
++    adapter: ExternalAgentAdapterKind = 'openai'
++    endpoint_url: str
++    auth_header: Optional[str] = None
++    model: Optional[str] = None
++    is_default: bool = False
++    thread_mode: ExternalAgentThreadMode = 'main'
++    avatar_override_url: Optional[str] = None
++    voice_override_id: Optional[str] = None
++
++    @field_validator('name')
++    @classmethod
++    def _validate_name(cls, value: str) -> str:
++        cleaned = value.strip()
++        if not cleaned:
++            raise ValueError('name cannot be empty')
++        if len(cleaned) > 120:
++            raise ValueError('name must be at most 120 characters')
++        return cleaned
++
++    @field_validator('adapter', mode='before')
++    @classmethod
++    def _normalize_adapter(cls, value: str) -> str:
++        return normalize_adapter_kind(value)
++
++    @field_validator('endpoint_url')
++    @classmethod
++    def _validate_endpoint_url(cls, value: str) -> str:
++        return validate_external_agent_url(value, field_name='endpoint_url', strip_trailing_slash=True)
++
++    @field_validator('auth_header')
++    @classmethod
++    def _validate_auth_header(cls, value: Optional[str]) -> Optional[str]:
++        if value is None:
++            return None
++        cleaned = value.strip()
++        if not cleaned:
++            return None
++        if '\r' in cleaned or '\n' in cleaned:
++            raise ValueError('auth_header must not contain newline characters')
++        return cleaned
++
++    @field_validator('model', 'voice_override_id')
++    @classmethod
++    def _clean_optional_str(cls, value: Optional[str]) -> Optional[str]:
++        if value is None:
++            return None
++        cleaned = value.strip()
++        return cleaned or None
++
++    @field_validator('avatar_override_url')
++    @classmethod
++    def _validate_avatar_override_url(cls, value: Optional[str]) -> Optional[str]:
++        if value is None:
++            return None
++        cleaned = value.strip()
++        if not cleaned:
++            return None
++        return validate_external_agent_url(cleaned, field_name='avatar_override_url', strip_trailing_slash=False)
++
++
++class ExternalAgentUpdate(BaseModel):
++    name: Optional[str] = None
++    adapter: Optional[ExternalAgentAdapterKind] = None
++    endpoint_url: Optional[str] = None
++    auth_header: Optional[str] = None
++    clear_auth_header: bool = False
++    model: Optional[str] = None
++    is_default: Optional[bool] = None
++    thread_mode: Optional[ExternalAgentThreadMode] = None
++    avatar_override_url: Optional[str] = None
++    voice_override_id: Optional[str] = None
++
++    @field_validator('name')
++    @classmethod
++    def _validate_name(cls, value: Optional[str]) -> Optional[str]:
++        if value is None:
++            return None
++        cleaned = value.strip()
++        if not cleaned:
++            raise ValueError('name cannot be empty')
++        if len(cleaned) > 120:
++            raise ValueError('name must be at most 120 characters')
++        return cleaned
++
++    @field_validator('adapter', mode='before')
++    @classmethod
++    def _normalize_adapter(cls, value: Optional[str]) -> Optional[str]:
++        if value is None:
++            return None
++        return normalize_adapter_kind(value)
++
++    @field_validator('endpoint_url')
++    @classmethod
++    def _validate_endpoint_url(cls, value: Optional[str]) -> Optional[str]:
++        if value is None:
++            return None
++        return validate_external_agent_url(value, field_name='endpoint_url', strip_trailing_slash=True)
++
++    @field_validator('auth_header')
++    @classmethod
++    def _validate_auth_header(cls, value: Optional[str]) -> Optional[str]:
++        if value is None:
++            return None
++        cleaned = value.strip()
++        if '\r' in cleaned or '\n' in cleaned:
++            raise ValueError('auth_header must not contain newline characters')
++        return cleaned
++
++    @field_validator('model', 'voice_override_id')
++    @classmethod
++    def _clean_optional_str(cls, value: Optional[str]) -> Optional[str]:
++        if value is None:
++            return None
++        cleaned = value.strip()
++        return cleaned or None
++
++    @field_validator('avatar_override_url')
++    @classmethod
++    def _validate_avatar_override_url(cls, value: Optional[str]) -> Optional[str]:
++        if value is None:
++            return None
++        cleaned = value.strip()
++        if not cleaned:
++            return None
++        return validate_external_agent_url(cleaned, field_name='avatar_override_url', strip_trailing_slash=False)
++
++
++class ExternalAgentRecord(BaseModel):
++    """Server-side Firestore document model; never serialize directly to HTTP responses."""
++
++    id: str
++    name: str
++    adapter: ExternalAgentAdapterKind
++    endpoint_url: str
++    auth_header_encrypted: Optional[str] = None
++    model: Optional[str] = None
++    is_default: bool = False
++    thread_mode: ExternalAgentThreadMode = 'main'
++    avatar_override_url: Optional[str] = None
++    voice_override_id: Optional[str] = None
++    created_at: datetime
++    updated_at: datetime
++
++
++class ExternalAgentResponse(BaseModel):
++    id: str
++    name: str
++    adapter: ExternalAgentAdapterKind
++    endpoint_url: str
++    has_auth_header: bool = False
++    model: Optional[str] = None
++    is_default: bool = False
++    thread_mode: ExternalAgentThreadMode = 'main'
++    avatar_override_url: Optional[str] = None
++    voice_override_id: Optional[str] = None
++    effective_avatar_url: Optional[str] = None
++    avatar_thumbnail_path: Optional[str] = None
++    effective_voice_id: Optional[str] = None
++    discovered: ExternalAgentDiscoveredMetadata
++    created_at: datetime
++    updated_at: datetime
++
++
++class ExternalAgentTestResult(BaseModel):
++    agent_id: str
++    adapter: ExternalAgentAdapterKind
++    ok: bool
++    status_code: Optional[int] = None
++    latency_ms: int
++    probe_url: str
++    discovered: ExternalAgentDiscoveredMetadata
++    features: list[str]
++    error: Optional[str] = None
+diff --git a/backend/routers/external_agents.py b/backend/routers/external_agents.py
+new file mode 100644
+index 00000000..9e2e6264
+--- /dev/null
++++ b/backend/routers/external_agents.py
+@@ -0,0 +1,560 @@
++from __future__ import annotations
++
++import asyncio
++from datetime import datetime, timezone
++import hashlib
++from io import BytesIO
++import logging
++import os
++import threading
++import time
++from typing import Any, Optional
++from urllib.parse import urljoin, urlparse
++
++from cachetools import TTLCache
++from fastapi import APIRouter, Depends, HTTPException, Response
++import httpx
++from PIL import Image, ImageOps
++
++import database.external_agents as external_agents_db
++from database.external_agents import ExternalAgentCryptoError
++from dependencies import get_current_user_id
++from models.external_agent import (
++    ExternalAgentCreate,
++    ExternalAgentDiscoveredMetadata,
++    ExternalAgentRecord,
++    ExternalAgentResponse,
++    ExternalAgentTestResult,
++    ExternalAgentUpdate,
++    validate_external_agent_url,
++)
++from utils.executors import db_executor, run_blocking
++
++logger = logging.getLogger(__name__)
++
++router = APIRouter()
++
++_DEFAULT_DISCOVERY_TTL_SECONDS = 60.0
++_DEFAULT_DISCOVERY_ERROR_TTL_SECONDS = 10.0
++_DEFAULT_AVATAR_TTL_SECONDS = 300.0
++_DISCOVERY_TIMEOUT_SECONDS = 4.0
++_PROBE_TIMEOUT_SECONDS = 5.0
++_AVATAR_TIMEOUT_SECONDS = 5.0
++_MAX_MANIFEST_BYTES = 256 * 1024
++_MAX_AVATAR_BYTES = 5 * 1024 * 1024
++_AVATAR_SIZE = (240, 240)
++
++
++def _float_env(name: str, default: float, *, minimum: float = 1.0) -> float:
++    raw = os.getenv(name, '').strip()
++    if not raw:
++        return default
++    try:
++        return max(minimum, float(raw))
++    except ValueError:
++        return default
++
++
++_DISCOVERY_CACHE_LOCK = threading.Lock()
++_DISCOVERY_CACHE: TTLCache[tuple[str, str, str, str, str], tuple[float, ExternalAgentDiscoveredMetadata]] = TTLCache(
++    maxsize=1024,
++    ttl=_float_env('EXTERNAL_AGENT_DISCOVERY_TTL_SECONDS', _DEFAULT_DISCOVERY_TTL_SECONDS),
++)
++
++_AVATAR_CACHE_LOCK = threading.Lock()
++_AVATAR_CACHE: TTLCache[tuple[str, str, str], bytes] = TTLCache(
++    maxsize=256,
++    ttl=_float_env('EXTERNAL_AGENT_AVATAR_TTL_SECONDS', _DEFAULT_AVATAR_TTL_SECONDS),
++)
++
++
++def clear_external_agent_caches() -> None:
++    with _DISCOVERY_CACHE_LOCK:
++        _DISCOVERY_CACHE.clear()
++    with _AVATAR_CACHE_LOCK:
++        _AVATAR_CACHE.clear()
++
++
++def invalidate_agent_caches(uid: str, agent_id: str) -> None:
++    with _DISCOVERY_CACHE_LOCK:
++        for key in [k for k in _DISCOVERY_CACHE.keys() if k[0] == uid and k[1] == agent_id]:
++            _DISCOVERY_CACHE.pop(key, None)
++    with _AVATAR_CACHE_LOCK:
++        for key in [k for k in _AVATAR_CACHE.keys() if k[0] == uid and k[1] == agent_id]:
++            _AVATAR_CACHE.pop(key, None)
++
++
++def _auth_fingerprint(encrypted_header: Optional[str]) -> str:
++    if not encrypted_header:
++        return ''
++    return hashlib.sha256(encrypted_header.encode('utf-8')).hexdigest()[:16]
++
++
++def _discovery_cache_key(uid: str, record: ExternalAgentRecord) -> tuple[str, str, str, str, str]:
++    return (
++        uid,
++        record.id,
++        record.adapter,
++        record.endpoint_url,
++        _auth_fingerprint(record.auth_header_encrypted),
++    )
++
++
++def _openai_baseline_metadata(*, reachable: Optional[bool] = None, error: Optional[str] = None) -> ExternalAgentDiscoveredMetadata:
++    return ExternalAgentDiscoveredMetadata(
++        chat=True,
++        streaming=True,
++        native_tts=False,
++        threads=False,
++        approvals=False,
++        display_name=None,
++        avatar_url=None,
++        voice_id=None,
++        features=['chat'],
++        source='default',
++        reachable=reachable,
++        discovered_at=datetime.now(timezone.utc),
++        error=error,
++    )
++
++
++def _remind_fallback_metadata(error: str) -> ExternalAgentDiscoveredMetadata:
++    return ExternalAgentDiscoveredMetadata(
++        chat=True,
++        streaming=False,
++        native_tts=False,
++        threads=False,
++        approvals=False,
++        display_name=None,
++        avatar_url=None,
++        voice_id=None,
++        features=['chat'],
++        source='fallback',
++        reachable=False,
++        discovered_at=datetime.now(timezone.utc),
++        error=error,
++    )
++
++
++def _resolve_manifest_avatar_url(endpoint_url: str, raw_avatar_url: Any) -> Optional[str]:
++    if not isinstance(raw_avatar_url, str) or not raw_avatar_url.strip():
++        return None
++    candidate = raw_avatar_url.strip()
++    if candidate.startswith(('http://', 'https://')):
++        resolved = candidate
++    else:
++        resolved = urljoin(endpoint_url.rstrip('/') + '/', candidate)
++    try:
++        return validate_external_agent_url(resolved, field_name='avatar_url', strip_trailing_slash=False)
++    except ValueError:
++        return None
++
++
++def _extract_feature_flag(payload: dict[str, Any], capabilities: Any, name: str, default: bool = False) -> bool:
++    if isinstance(payload.get(name), bool):
++        return bool(payload[name])
++    if isinstance(capabilities, dict) and isinstance(capabilities.get(name), bool):
++        return bool(capabilities[name])
++    if isinstance(capabilities, list):
++        return name in capabilities
++    return default
++
++
++def _parse_agent_manifest(endpoint_url: str, payload: Any) -> ExternalAgentDiscoveredMetadata:
++    if not isinstance(payload, dict):
++        raise ValueError('agent.json must be a JSON object')
++
++    capabilities = payload.get('capabilities')
++    streaming = _extract_feature_flag(payload, capabilities, 'streaming', default=True)
++    native_tts = _extract_feature_flag(payload, capabilities, 'native_tts', default=False)
++    threads = _extract_feature_flag(payload, capabilities, 'threads', default=False)
++    approvals = _extract_feature_flag(payload, capabilities, 'approvals', default=False)
++
++    features = ['chat']
++    for feature_name, enabled in (
++        ('streaming', streaming),
++        ('native_tts', native_tts),
++        ('threads', threads),
++        ('approvals', approvals),
++    ):
++        if enabled:
++            features.append(feature_name)
++
++    raw_display_name = payload.get('display_name') or payload.get('name')
++    display_name = raw_display_name.strip() if isinstance(raw_display_name, str) and raw_display_name.strip() else None
++
++    raw_voice_id = payload.get('voice_id')
++    voice_id = raw_voice_id.strip() if isinstance(raw_voice_id, str) and raw_voice_id.strip() else None
++
++    avatar_url = _resolve_manifest_avatar_url(endpoint_url, payload.get('avatar_url'))
++
++    return ExternalAgentDiscoveredMetadata(
++        chat=True,
++        streaming=streaming,
++        native_tts=native_tts,
++        threads=threads,
++        approvals=approvals,
++        display_name=display_name,
++        avatar_url=avatar_url,
++        voice_id=voice_id,
++        features=features,
++        source='manifest',
++        reachable=True,
++        discovered_at=datetime.now(timezone.utc),
++        error=None,
++    )
++
++
++def _manifest_url(endpoint_url: str) -> str:
++    return f"{endpoint_url.rstrip('/')}/agent.json"
++
++
++def _openai_probe_url(endpoint_url: str) -> str:
++    base = endpoint_url.rstrip('/')
++    if base.endswith('/chat/completions'):
++        return base[: -len('/chat/completions')] + '/models'
++    if base.endswith('/v1'):
++        return f'{base}/models'
++    return f'{base}/v1/models'
++
++
++def _same_origin(url_a: str, url_b: str) -> bool:
++    a = urlparse(url_a)
++    b = urlparse(url_b)
++    port_a = a.port or (443 if a.scheme == 'https' else 80)
++    port_b = b.port or (443 if b.scheme == 'https' else 80)
++    return a.scheme.lower() == b.scheme.lower() and (a.hostname or '').lower() == (b.hostname or '').lower() and port_a == port_b
++
++
++def _safe_http_error_summary(exc: Exception) -> str:
++    if isinstance(exc, httpx.TimeoutException):
++        return 'Connection timed out'
++    if isinstance(exc, httpx.ConnectError):
++        return 'Failed to connect to endpoint'
++    if isinstance(exc, httpx.HTTPError):
++        return f'HTTP transport error ({exc.__class__.__name__})'
++    if isinstance(exc, ExternalAgentCryptoError):
++        return 'Stored agent credentials could not be decrypted'
++    return 'Agent discovery failed'
++
++
++def _make_http_client(timeout: float) -> httpx.AsyncClient:
++    return httpx.AsyncClient(timeout=timeout, follow_redirects=False)
++
++
++async def _fetch_agent_manifest(
++    uid: str,
++    record: ExternalAgentRecord,
++    *,
++    timeout: float,
++) -> tuple[ExternalAgentDiscoveredMetadata, Optional[int], Optional[str]]:
++    probe_url = _manifest_url(record.endpoint_url)
++    try:
++        headers = {'Accept': 'application/json'}
++        headers.update(external_agents_db.get_decrypted_auth_headers(uid, record))
++    except ExternalAgentCryptoError as exc:
++        err = _safe_http_error_summary(exc)
++        return _remind_fallback_metadata(err), None, err
++
++    try:
++        async with _make_http_client(timeout) as client:
++            resp = await client.get(probe_url, headers=headers)
++    except Exception as exc:
++        err = _safe_http_error_summary(exc)
++        return _remind_fallback_metadata(err), None, err
++
++    if resp.status_code != 200:
++        err = f'Manifest returned HTTP {resp.status_code}'
++        return _remind_fallback_metadata(err), resp.status_code, err
++
++    if len(resp.content) > _MAX_MANIFEST_BYTES:
++        err = 'Manifest response exceeds maximum allowed size'
++        return _remind_fallback_metadata(err), resp.status_code, err
++
++    try:
++        payload = resp.json()
++        discovered = _parse_agent_manifest(record.endpoint_url, payload)
++        return discovered, resp.status_code, None
++    except Exception:
++        err = 'Invalid agent.json manifest payload'
++        return _remind_fallback_metadata(err), resp.status_code, err
++
++
++async def discover_agent_metadata(
++    uid: str,
++    record: ExternalAgentRecord,
++    *,
++    force_refresh: bool = False,
++    timeout: float = _DISCOVERY_TIMEOUT_SECONDS,
++) -> ExternalAgentDiscoveredMetadata:
++    if record.adapter == 'openai':
++        return _openai_baseline_metadata()
++
++    cache_key = _discovery_cache_key(uid, record)
++    now_mono = time.monotonic()
++    if not force_refresh:
++        with _DISCOVERY_CACHE_LOCK:
++            cached = _DISCOVERY_CACHE.get(cache_key)
++        if cached is not None:
++            expires_at, metadata = cached
++            if now_mono < expires_at:
++                return metadata
++
++    discovered, _status_code, _err = await _fetch_agent_manifest(uid, record, timeout=timeout)
++    ttl = (
++        _float_env('EXTERNAL_AGENT_DISCOVERY_TTL_SECONDS', _DEFAULT_DISCOVERY_TTL_SECONDS)
++        if discovered.source == 'manifest'
++        else _DEFAULT_DISCOVERY_ERROR_TTL_SECONDS
++    )
++    with _DISCOVERY_CACHE_LOCK:
++        _DISCOVERY_CACHE[cache_key] = (time.monotonic() + ttl, discovered)
++    return discovered
++
++
++def _to_response(record: ExternalAgentRecord, discovered: ExternalAgentDiscoveredMetadata) -> ExternalAgentResponse:
++    effective_avatar_url = record.avatar_override_url or discovered.avatar_url
++    effective_voice_id = record.voice_override_id or discovered.voice_id
++    return ExternalAgentResponse(
++        id=record.id,
++        name=record.name,
++        adapter=record.adapter,
++        endpoint_url=record.endpoint_url,
++        has_auth_header=bool(record.auth_header_encrypted),
++        model=record.model,
++        is_default=record.is_default,
++        thread_mode=record.thread_mode,
++        avatar_override_url=record.avatar_override_url,
++        voice_override_id=record.voice_override_id,
++        effective_avatar_url=effective_avatar_url,
++        avatar_thumbnail_path=f'/v1/external-agents/{record.id}/avatar' if effective_avatar_url else None,
++        effective_voice_id=effective_voice_id,
++        discovered=discovered,
++        created_at=record.created_at,
++        updated_at=record.updated_at,
++    )
++
++
++def _render_watch_safe_thumbnail(image_bytes: bytes) -> bytes:
++    with Image.open(BytesIO(image_bytes)) as img:
++        img = ImageOps.exif_transpose(img)
++        if img.mode not in ('RGB', 'RGBA'):
++            img = img.convert('RGBA')
++        fitted = ImageOps.fit(img, _AVATAR_SIZE, method=Image.Resampling.LANCZOS)
++        out = BytesIO()
++        fitted.save(out, format='PNG', optimize=True)
++        return out.getvalue()
++
++
++@router.get('/v1/external-agents', response_model=list[ExternalAgentResponse], tags=['external-agents'])
++async def list_external_agents_endpoint(
++    refresh: bool = False,
++    uid: str = Depends(get_current_user_id),
++) -> list[ExternalAgentResponse]:
++    records = await run_blocking(db_executor, external_agents_db.list_external_agents, uid)
++    if not records:
++        return []
++    discovered_list = await asyncio.gather(
++        *(discover_agent_metadata(uid, record, force_refresh=refresh) for record in records)
++    )
++    return [_to_response(record, discovered) for record, discovered in zip(records, discovered_list)]
++
++
++@router.get('/v1/external-agents/{agent_id}', response_model=ExternalAgentResponse, tags=['external-agents'])
++async def get_external_agent_endpoint(
++    agent_id: str,
++    refresh: bool = False,
++    uid: str = Depends(get_current_user_id),
++) -> ExternalAgentResponse:
++    record = await run_blocking(db_executor, external_agents_db.get_external_agent, uid, agent_id)
++    if record is None:
++        raise HTTPException(status_code=404, detail='External agent not found')
++    discovered = await discover_agent_metadata(uid, record, force_refresh=refresh)
++    return _to_response(record, discovered)
++
++
++@router.post('/v1/external-agents', response_model=ExternalAgentResponse, status_code=201, tags=['external-agents'])
++async def create_external_agent_endpoint(
++    body: ExternalAgentCreate,
++    uid: str = Depends(get_current_user_id),
++) -> ExternalAgentResponse:
++    try:
++        record = await run_blocking(db_executor, external_agents_db.create_external_agent, uid, body)
++    except ExternalAgentCryptoError as exc:
++        logger.error('Failed to encrypt external agent secret for uid=%s: %s', uid, exc)
++        raise HTTPException(status_code=500, detail='Server encryption configuration error') from exc
++    discovered = await discover_agent_metadata(uid, record, force_refresh=True)
++    return _to_response(record, discovered)
++
++
++@router.patch('/v1/external-agents/{agent_id}', response_model=ExternalAgentResponse, tags=['external-agents'])
++async def update_external_agent_endpoint(
++    agent_id: str,
++    body: ExternalAgentUpdate,
++    uid: str = Depends(get_current_user_id),
++) -> ExternalAgentResponse:
++    try:
++        record = await run_blocking(db_executor, external_agents_db.update_external_agent, uid, agent_id, body)
++    except ExternalAgentCryptoError as exc:
++        logger.error('Failed to encrypt external agent secret for uid=%s: %s', uid, exc)
++        raise HTTPException(status_code=500, detail='Server encryption configuration error') from exc
++    if record is None:
++        raise HTTPException(status_code=404, detail='External agent not found')
++    invalidate_agent_caches(uid, agent_id)
++    discovered = await discover_agent_metadata(uid, record, force_refresh=True)
++    return _to_response(record, discovered)
++
++
++@router.delete('/v1/external-agents/{agent_id}', status_code=204, tags=['external-agents'])
++async def delete_external_agent_endpoint(
++    agent_id: str,
++    uid: str = Depends(get_current_user_id),
++) -> Response:
++    deleted = await run_blocking(db_executor, external_agents_db.delete_external_agent, uid, agent_id)
++    if not deleted:
++        raise HTTPException(status_code=404, detail='External agent not found')
++    invalidate_agent_caches(uid, agent_id)
++    return Response(status_code=204)
++
++
++@router.post('/v1/external-agents/{agent_id}/test', response_model=ExternalAgentTestResult, tags=['external-agents'])
++async def test_external_agent_endpoint(
++    agent_id: str,
++    uid: str = Depends(get_current_user_id),
++) -> ExternalAgentTestResult:
++    record = await run_blocking(db_executor, external_agents_db.get_external_agent, uid, agent_id)
++    if record is None:
++        raise HTTPException(status_code=404, detail='External agent not found')
++
++    invalidate_agent_caches(uid, agent_id)
++    started = time.perf_counter()
++
++    if record.adapter == 'remind_agent':
++        probe_url = _manifest_url(record.endpoint_url)
++        discovered, status_code, error = await _fetch_agent_manifest(uid, record, timeout=_PROBE_TIMEOUT_SECONDS)
++        latency_ms = max(0, int(round((time.perf_counter() - started) * 1000)))
++        if discovered.source == 'manifest':
++            ttl = _float_env('EXTERNAL_AGENT_DISCOVERY_TTL_SECONDS', _DEFAULT_DISCOVERY_TTL_SECONDS)
++            with _DISCOVERY_CACHE_LOCK:
++                _DISCOVERY_CACHE[_discovery_cache_key(uid, record)] = (time.monotonic() + ttl, discovered)
++        return ExternalAgentTestResult(
++            agent_id=record.id,
++            adapter=record.adapter,
++            ok=discovered.source == 'manifest',
++            status_code=status_code,
++            latency_ms=latency_ms,
++            probe_url=probe_url,
++            discovered=discovered,
++            features=discovered.features,
++            error=error,
++        )
++
++    probe_url = _openai_probe_url(record.endpoint_url)
++    try:
++        headers = {'Accept': 'application/json'}
++        headers.update(external_agents_db.get_decrypted_auth_headers(uid, record))
++    except ExternalAgentCryptoError as exc:
++        latency_ms = max(0, int(round((time.perf_counter() - started) * 1000)))
++        err = _safe_http_error_summary(exc)
++        discovered = _openai_baseline_metadata(reachable=False, error=err)
++        return ExternalAgentTestResult(
++            agent_id=record.id,
++            adapter=record.adapter,
++            ok=False,
++            status_code=None,
++            latency_ms=latency_ms,
++            probe_url=probe_url,
++            discovered=discovered,
++            features=discovered.features,
++            error=err,
++        )
++
++    status_code: Optional[int] = None
++    error: Optional[str] = None
++    ok = False
++    try:
++        async with _make_http_client(_PROBE_TIMEOUT_SECONDS) as client:
++            resp = await client.get(probe_url, headers=headers)
++        status_code = resp.status_code
++        if 200 <= status_code < 300:
++            ok = True
++        else:
++            error = f'Endpoint returned HTTP {status_code}'
++    except Exception as exc:
++        error = _safe_http_error_summary(exc)
++
++    latency_ms = max(0, int(round((time.perf_counter() - started) * 1000)))
++    discovered = _openai_baseline_metadata(reachable=ok, error=error)
++    return ExternalAgentTestResult(
++        agent_id=record.id,
++        adapter=record.adapter,
++        ok=ok,
++        status_code=status_code,
++        latency_ms=latency_ms,
++        probe_url=probe_url,
++        discovered=discovered,
++        features=discovered.features,
++        error=error,
++    )
++
++
++@router.get('/v1/external-agents/{agent_id}/avatar', tags=['external-agents'])
++async def get_external_agent_avatar_endpoint(
++    agent_id: str,
++    uid: str = Depends(get_current_user_id),
++) -> Response:
++    record = await run_blocking(db_executor, external_agents_db.get_external_agent, uid, agent_id)
++    if record is None:
++        raise HTTPException(status_code=404, detail='External agent not found')
++
++    source_url = record.avatar_override_url
++    if not source_url:
++        discovered = await discover_agent_metadata(uid, record)
++        source_url = discovered.avatar_url
++    if not source_url:
++        raise HTTPException(status_code=404, detail='No avatar configured for external agent')
++
++    cache_key = (uid, record.id, source_url)
++    with _AVATAR_CACHE_LOCK:
++        cached_png = _AVATAR_CACHE.get(cache_key)
++    if cached_png is not None:
++        return Response(
++            content=cached_png,
++            media_type='image/png',
++            headers={'Cache-Control': 'private, max-age=300'},
++        )
++
++    headers: dict[str, str] = {'Accept': 'image/*'}
++    same_origin = _same_origin(source_url, record.endpoint_url)
++    # Only attach the agent's auth credentials when fetching from the agent's own origin.
++    if record.auth_header_encrypted and same_origin:
++        try:
++            headers.update(external_agents_db.get_decrypted_auth_headers(uid, record))
++        except ExternalAgentCryptoError as exc:
++            raise HTTPException(status_code=500, detail='Stored agent credentials could not be decrypted') from exc
++
++    try:
++        async with httpx.AsyncClient(timeout=_AVATAR_TIMEOUT_SECONDS, follow_redirects=not same_origin) as client:
++            resp = await client.get(source_url, headers=headers)
++    except Exception as exc:
++        raise HTTPException(status_code=502, detail=_safe_http_error_summary(exc)) from exc
++
++    if resp.status_code == 404:
++        raise HTTPException(status_code=404, detail='Upstream avatar not found')
++    if resp.status_code != 200:
++        raise HTTPException(status_code=502, detail=f'Upstream avatar returned HTTP {resp.status_code}')
++    if len(resp.content) > _MAX_AVATAR_BYTES:
++        raise HTTPException(status_code=502, detail='Upstream avatar exceeds maximum allowed size')
++
++    try:
++        png_bytes = _render_watch_safe_thumbnail(resp.content)
++    except Exception as exc:
++        raise HTTPException(status_code=502, detail='Upstream avatar is not a valid image') from exc
++
++    with _AVATAR_CACHE_LOCK:
++        _AVATAR_CACHE[cache_key] = png_bytes
++
++    return Response(
++        content=png_bytes,
++        media_type='image/png',
++        headers={'Cache-Control': 'private, max-age=300'},
++    )
+diff --git a/backend/tests/unit/test_selfhost_external_agents.py b/backend/tests/unit/test_selfhost_external_agents.py
+new file mode 100644
+index 00000000..d83ebcf1
+--- /dev/null
++++ b/backend/tests/unit/test_selfhost_external_agents.py
+@@ -0,0 +1,491 @@
++"""Unit tests for External Agent registry, encryption-at-rest, discovery, probe, and avatar cache."""
++
++from __future__ import annotations
++
++from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
++from io import BytesIO
++import json
++import threading
++from typing import Any
++
++from fastapi import FastAPI
++from fastapi.testclient import TestClient
++from PIL import Image
++import pytest
++
++import app_roles
++from app_roles import AppRole
++import database.external_agents as external_agents_db
++from database.external_agents import (
++    ExternalAgentCryptoError,
++    decrypt_auth_header,
++    encrypt_auth_header,
++    parse_auth_header,
++)
++from dependencies import get_current_user_id
++from routers import external_agents as external_agents_router
++
++
++class _FakeSnap:
++    def __init__(self, doc_id: str, data: dict[str, Any] | None):
++        self.id = doc_id
++        self._data = dict(data) if data is not None else None
++        self.exists = data is not None
++
++    def to_dict(self) -> dict[str, Any] | None:
++        return dict(self._data) if self._data is not None else None
++
++
++class _FakeDocRef:
++    def __init__(self, store: dict[tuple[str, ...], dict[str, Any]], path: tuple[str, ...]):
++        self._store = store
++        self._path = path
++        self.id = path[-1]
++
++    def get(self) -> _FakeSnap:
++        return _FakeSnap(self.id, self._store.get(self._path))
++
++    def set(self, data: dict[str, Any], merge: bool = False) -> None:
++        if merge and self._path in self._store:
++            self._store[self._path] = {**self._store[self._path], **data}
++        else:
++            self._store[self._path] = dict(data)
++
++    def delete(self) -> None:
++        self._store.pop(self._path, None)
++
++    def collection(self, name: str) -> '_FakeCollection':
++        return _FakeCollection(self._store, self._path + (name,))
++
++
++class _FakeCollection:
++    def __init__(self, store: dict[tuple[str, ...], dict[str, Any]], prefix: tuple[str, ...]):
++        self._store = store
++        self._prefix = prefix
++
++    def document(self, doc_id: str) -> _FakeDocRef:
++        return _FakeDocRef(self._store, self._prefix + (doc_id,))
++
++    def stream(self) -> list[_FakeSnap]:
++        depth = len(self._prefix) + 1
++        return [
++            _FakeSnap(path[-1], data)
++            for path, data in list(self._store.items())
++            if len(path) == depth and path[:-1] == self._prefix
++        ]
++
++
++class _FakeFirestore:
++    def __init__(self) -> None:
++        self._store: dict[tuple[str, ...], dict[str, Any]] = {}
++
++    def collection(self, name: str) -> _FakeCollection:
++        return _FakeCollection(self._store, (name,))
++
++
++def _make_sample_png_bytes(width: int = 640, height: int = 400, color: tuple[int, int, int] = (20, 120, 220)) -> bytes:
++    img = Image.new('RGB', (width, height), color=color)
++    buf = BytesIO()
++    img.save(buf, format='PNG')
++    return buf.getvalue()
++
++
++class _LocalMockServer:
++    def __init__(self, routes: dict[str, Any]):
++        self.routes = routes
++        self.requests: list[dict[str, Any]] = []
++        parent = self
++
++        class Handler(BaseHTTPRequestHandler):
++            def do_GET(self) -> None:  # noqa: N802
++                parent.requests.append(
++                    {
++                        'path': self.path,
++                        'headers': {k.lower(): v for k, v in self.headers.items()},
++                    }
++                )
++                entry = parent.routes.get(self.path)
++                if entry is None:
++                    self.send_response(404)
++                    self.end_headers()
++                    return
++                if callable(entry):
++                    status, content_type, body = entry(self.headers)
++                else:
++                    status, content_type, body = entry
++                if isinstance(body, (dict, list)):
++                    raw = json.dumps(body).encode('utf-8')
++                elif isinstance(body, str):
++                    raw = body.encode('utf-8')
++                else:
++                    raw = body
++                self.send_response(status)
++                self.send_header('Content-Type', content_type)
++                self.send_header('Content-Length', str(len(raw)))
++                self.end_headers()
++                self.wfile.write(raw)
++
++            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
++                return
++
++        self._server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
++        self.base_url = f'http://127.0.0.1:{self._server.server_port}'
++        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
++
++    def __enter__(self) -> '_LocalMockServer':
++        self._thread.start()
++        return self
++
++    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
++        self._server.shutdown()
++        self._server.server_close()
++        self._thread.join(timeout=2)
++
++
++@pytest.fixture
++def fake_db(monkeypatch: pytest.MonkeyPatch) -> _FakeFirestore:
++    monkeypatch.setenv('ENCRYPTION_SECRET', 'test_external_agents_encryption_secret_at_least_48_chars')
++    db = _FakeFirestore()
++    monkeypatch.setattr(external_agents_db, 'get_firestore_client', lambda: db)
++    external_agents_router.clear_external_agent_caches()
++    return db
++
++
++@pytest.fixture
++def client_factory(fake_db: _FakeFirestore):
++    def _make(uid: str = 'uid-owner-1') -> TestClient:
++        app = FastAPI()
++        app.include_router(external_agents_router.router)
++        app.dependency_overrides[get_current_user_id] = lambda: uid
++        return TestClient(app)
++
++    return _make
++
++
++def test_auth_header_encryption_at_rest_and_fail_closed(monkeypatch: pytest.MonkeyPatch):
++    monkeypatch.setenv('ENCRYPTION_SECRET', 'test_external_agents_encryption_secret_at_least_48_chars')
++    secret = 'Bearer super-secret-agent-token-999'
++
++    ct1 = encrypt_auth_header(secret, 'uid-a')
++    ct2 = encrypt_auth_header(secret, 'uid-a')
++    assert ct1 is not None and ct2 is not None
++    assert ct1.startswith('enc:v1:')
++    assert ct1 != ct2
++    assert secret not in ct1
++    assert 'super-secret' not in ct1
++    assert decrypt_auth_header(ct1, 'uid-a') == secret
++    assert decrypt_auth_header(ct2, 'uid-a') == secret
++
++    # Cross-user decryption fails closed.
++    with pytest.raises(ExternalAgentCryptoError):
++        decrypt_auth_header(ct1, 'uid-b')
++
++    # Tampered ciphertext fails closed.
++    tampered = ct1[:-2] + ('AA' if not ct1.endswith('AA') else 'BB')
++    with pytest.raises(ExternalAgentCryptoError):
++        decrypt_auth_header(tampered, 'uid-a')
++
++    # Placeholder secret is rejected.
++    monkeypatch.setenv('ENCRYPTION_SECRET', 'change-me-to-at-least-48-random-characters-for-encryption')
++    with pytest.raises(ExternalAgentCryptoError):
++        encrypt_auth_header(secret, 'uid-a')
++
++    assert parse_auth_header('Bearer abc123') == {'Authorization': 'Bearer abc123'}
++    assert parse_auth_header('X-API-Key: key-456') == {'X-API-Key': 'key-456'}
++
++
++def test_crud_secret_isolation_and_single_default(fake_db: _FakeFirestore, client_factory):
++    client = client_factory('uid-1')
++    secret_val = 'Bearer top-secret-openai-key-xyz'
++
++    create_resp = client.post(
++        '/v1/external-agents',
++        json={
++            'name': 'Local OpenAI',
++            'adapter': 'openai',
++            'endpoint_url': 'http://127.0.0.1:11434/',
++            'auth_header': secret_val,
++            'model': 'qwen2.5:14b',
++            'is_default': True,
++            'thread_mode': 'dedicated',
++            'voice_override_id': 'af_heart',
++        },
++    )
++    assert create_resp.status_code == 201, create_resp.text
++    created = create_resp.json()
++    agent_id = created['id']
++
++    # Response never leaks plaintext or encrypted secret, and has zero MCP permission fields.
++    assert secret_val not in create_resp.text
++    assert 'auth_header' not in created
++    assert 'auth_header_encrypted' not in created
++    assert 'scopes' not in created
++    assert created['has_auth_header'] is True
++    assert created['endpoint_url'] == 'http://127.0.0.1:11434'
++    assert created['adapter'] == 'openai'
++    assert created['model'] == 'qwen2.5:14b'
++    assert created['is_default'] is True
++    assert created['thread_mode'] == 'dedicated'
++    assert created['effective_voice_id'] == 'af_heart'
++    assert created['discovered']['source'] == 'default'
++    assert created['discovered']['features'] == ['chat']
++    assert created['discovered']['native_tts'] is False
++    assert created['discovered']['threads'] is False
++    assert created['discovered']['approvals'] is False
++
++    # Verify raw Firestore doc stores encrypted ciphertext, never plaintext.
++    raw_doc = fake_db._store[('users', 'uid-1', 'external_agents', agent_id)]
++    assert raw_doc['auth_header_encrypted'].startswith('enc:v1:')
++    assert secret_val not in json.dumps(raw_doc, default=str)
++    assert decrypt_auth_header(raw_doc['auth_header_encrypted'], 'uid-1') == secret_val
++
++    # Creating a second default agent clears is_default on the first.
++    second_resp = client.post(
++        '/v1/external-agents',
++        json={
++            'name': 'Second OpenAI',
++            'adapter': 'openai',
++            'endpoint_url': 'http://127.0.0.1:11435',
++            'is_default': True,
++        },
++    )
++    assert second_resp.status_code == 201
++    second_id = second_resp.json()['id']
++
++    listed = client.get('/v1/external-agents')
++    assert listed.status_code == 200
++    assert secret_val not in listed.text
++    by_id = {item['id']: item for item in listed.json()}
++    assert by_id[agent_id]['is_default'] is False
++    assert by_id[second_id]['is_default'] is True
++
++    # PATCH without auth_header preserves stored secret.
++    patch_resp = client.patch(
++        f'/v1/external-agents/{agent_id}',
++        json={'name': 'Renamed OpenAI', 'thread_mode': 'new', 'is_default': True},
++    )
++    assert patch_resp.status_code == 200
++    patched = patch_resp.json()
++    assert patched['name'] == 'Renamed OpenAI'
++    assert patched['thread_mode'] == 'new'
++    assert patched['is_default'] is True
++    assert patched['has_auth_header'] is True
++    assert secret_val not in patch_resp.text
++    assert decrypt_auth_header(fake_db._store[('users', 'uid-1', 'external_agents', agent_id)]['auth_header_encrypted'], 'uid-1') == secret_val
++
++    # PATCH with clear_auth_header clears secret.
++    clear_resp = client.patch(f'/v1/external-agents/{agent_id}', json={'clear_auth_header': True})
++    assert clear_resp.status_code == 200
++    assert clear_resp.json()['has_auth_header'] is False
++    assert fake_db._store[('users', 'uid-1', 'external_agents', agent_id)]['auth_header_encrypted'] is None
++
++    # Another user cannot see or delete uid-1's agents.
++    other_client = client_factory('uid-2')
++    assert other_client.get('/v1/external-agents').json() == []
++    assert other_client.get(f'/v1/external-agents/{agent_id}').status_code == 404
++    assert other_client.delete(f'/v1/external-agents/{agent_id}').status_code == 404
++
++    # Owner can delete; second delete returns 404.
++    assert client.delete(f'/v1/external-agents/{agent_id}').status_code == 204
++    assert client.delete(f'/v1/external-agents/{agent_id}').status_code == 404
++
++
++def test_url_validation_rejects_bad_schemes_and_embedded_credentials(client_factory):
++    client = client_factory('uid-1')
++    for bad_url in (
++        'file:///etc/passwd',
++        'ftp://example.com/agent',
++        'http://user:pass@127.0.0.1:9000',
++        'not-a-url',
++    ):
++        resp = client.post(
++            '/v1/external-agents',
++            json={'name': 'Bad', 'adapter': 'openai', 'endpoint_url': bad_url},
++        )
++        assert resp.status_code == 422, bad_url
++
++
++def test_remind_agent_live_discovery_caching_overrides_and_test_probe(client_factory):
++    expected_secret = 'Bearer agent-contract-token-42'
++    avatar_png = _make_sample_png_bytes(640, 400)
++
++    def _manifest_handler(headers):
++        if headers.get('Authorization') != expected_secret:
++            return 401, 'application/json', {'error': 'unauthorized'}
++        return (
++            200,
++            'application/json',
++            {
++                'display_name': 'Atlas',
++                'avatar_url': '/portrait.png',
++                'voice_id': 'am_michael',
++                'capabilities': {
++                    'streaming': True,
++                    'native_tts': True,
++                    'threads': True,
++                    'approvals': False,
++                },
++            },
++        )
++
++    def _avatar_handler(headers):
++        if headers.get('Authorization') != expected_secret:
++            return 401, 'text/plain', 'unauthorized'
++        return 200, 'image/png', avatar_png
++
++    with _LocalMockServer({'/agent.json': _manifest_handler, '/portrait.png': _avatar_handler}) as mock_srv:
++        client = client_factory('uid-1')
++        create_resp = client.post(
++            '/v1/external-agents',
++            json={
++                'name': 'Atlas',
++                'adapter': 'remind-agent',  # hyphen alias normalizes to remind_agent
++                'endpoint_url': mock_srv.base_url,
++                'auth_header': expected_secret,
++            },
++        )
++        assert create_resp.status_code == 201, create_resp.text
++        created = create_resp.json()
++        agent_id = created['id']
++        assert created['adapter'] == 'remind_agent'
++        assert expected_secret not in create_resp.text
++        assert created['discovered']['source'] == 'manifest'
++        assert created['discovered']['reachable'] is True
++        assert created['discovered']['streaming'] is True
++        assert created['discovered']['native_tts'] is True
++        assert created['discovered']['threads'] is True
++        assert created['discovered']['approvals'] is False
++        assert created['discovered']['features'] == ['chat', 'streaming', 'native_tts', 'threads']
++        assert created['effective_voice_id'] == 'am_michael'
++        assert created['effective_avatar_url'] == f'{mock_srv.base_url}/portrait.png'
++        assert created['avatar_thumbnail_path'] == f'/v1/external-agents/{agent_id}/avatar'
++
++        manifest_hits_after_create = sum(1 for req in mock_srv.requests if req['path'] == '/agent.json')
++        assert manifest_hits_after_create == 1
++
++        # Second GET uses TTL cache (no new manifest hit).
++        list_resp = client.get('/v1/external-agents')
++        assert list_resp.status_code == 200
++        assert sum(1 for req in mock_srv.requests if req['path'] == '/agent.json') == 1
++
++        # ?refresh=true bypasses cache and fetches again.
++        refresh_resp = client.get('/v1/external-agents?refresh=true')
++        assert refresh_resp.status_code == 200
++        assert sum(1 for req in mock_srv.requests if req['path'] == '/agent.json') == 2
++
++        # /test probes live, returns ok, status_code, latency_ms, and discovered features.
++        test_resp = client.post(f'/v1/external-agents/{agent_id}/test')
++        assert test_resp.status_code == 200
++        test_body = test_resp.json()
++        assert expected_secret not in test_resp.text
++        assert test_body['ok'] is True
++        assert test_body['status_code'] == 200
++        assert test_body['latency_ms'] >= 0
++        assert test_body['probe_url'] == f'{mock_srv.base_url}/agent.json'
++        assert test_body['features'] == ['chat', 'streaming', 'native_tts', 'threads']
++        assert sum(1 for req in mock_srv.requests if req['path'] == '/agent.json') == 3
++
++        # /avatar fetches, resizes to watch-safe 240x240 PNG, and caches.
++        avatar_resp = client.get(f'/v1/external-agents/{agent_id}/avatar')
++        assert avatar_resp.status_code == 200
++        assert avatar_resp.headers['content-type'].startswith('image/png')
++        with Image.open(BytesIO(avatar_resp.content)) as rendered:
++            assert rendered.size == (240, 240)
++            assert rendered.format == 'PNG'
++        assert sum(1 for req in mock_srv.requests if req['path'] == '/portrait.png') == 1
++
++        # Second avatar request served from cache.
++        avatar_resp2 = client.get(f'/v1/external-agents/{agent_id}/avatar')
++        assert avatar_resp2.status_code == 200
++        assert sum(1 for req in mock_srv.requests if req['path'] == '/portrait.png') == 1
++
++        # Voice and avatar overrides take precedence; cross-origin avatar fetch does NOT send agent auth header.
++        with _LocalMockServer({'/cdn/custom.png': (200, 'image/png', _make_sample_png_bytes(500, 500, (10, 200, 40)))}) as cdn_srv:
++            override_resp = client.patch(
++                f'/v1/external-agents/{agent_id}',
++                json={
++                    'voice_override_id': 'bf_emma',
++                    'avatar_override_url': f'{cdn_srv.base_url}/cdn/custom.png',
++                },
++            )
++            assert override_resp.status_code == 200
++            overridden = override_resp.json()
++            assert overridden['effective_voice_id'] == 'bf_emma'
++            assert overridden['effective_avatar_url'] == f'{cdn_srv.base_url}/cdn/custom.png'
++
++            cdn_avatar_resp = client.get(f'/v1/external-agents/{agent_id}/avatar')
++            assert cdn_avatar_resp.status_code == 200
++            assert len(cdn_srv.requests) == 1
++            assert 'authorization' not in cdn_srv.requests[0]['headers']
++
++
++def test_remind_agent_discovery_fallback_and_failed_probe(client_factory):
++    secret = 'Bearer fail-case-secret-77'
++    with _LocalMockServer({'/agent.json': (500, 'text/plain', 'upstream boom')}) as broken_srv:
++        client = client_factory('uid-1')
++        create_resp = client.post(
++            '/v1/external-agents',
++            json={
++                'name': 'Broken Agent',
++                'adapter': 'remind_agent',
++                'endpoint_url': broken_srv.base_url,
++                'auth_header': secret,
++            },
++        )
++        assert create_resp.status_code == 201
++        body = create_resp.json()
++        agent_id = body['id']
++        assert body['discovered']['source'] == 'fallback'
++        assert body['discovered']['reachable'] is False
++        assert body['discovered']['features'] == ['chat']
++        assert 'HTTP 500' in (body['discovered']['error'] or '')
++        assert secret not in create_resp.text
++
++        test_resp = client.post(f'/v1/external-agents/{agent_id}/test')
++        assert test_resp.status_code == 200
++        result = test_resp.json()
++        assert result['ok'] is False
++        assert result['status_code'] == 500
++        assert result['features'] == ['chat']
++        assert secret not in test_resp.text
++
++        # Avatar returns 404 when neither override nor discovered avatar exists.
++        assert client.get(f'/v1/external-agents/{agent_id}/avatar').status_code == 404
++
++
++def test_openai_test_probe_forwards_custom_auth_header(client_factory):
++    def _models_handler(headers):
++        if headers.get('X-API-Key') != 'my-custom-key':
++            return 401, 'application/json', {'error': 'bad key'}
++        return 200, 'application/json', {'data': [{'id': 'gpt-local'}]}
++
++    with _LocalMockServer({'/v1/models': _models_handler}) as openai_srv:
++        client = client_factory('uid-1')
++        create_resp = client.post(
++            '/v1/external-agents',
++            json={
++                'name': 'OpenAI Server',
++                'adapter': 'openai',
++                'endpoint_url': f'{openai_srv.base_url}/v1/chat/completions',
++                'auth_header': 'X-API-Key: my-custom-key',
++                'model': 'gpt-local',
++            },
++        )
++        assert create_resp.status_code == 201
++        agent_id = create_resp.json()['id']
++
++        probe_resp = client.post(f'/v1/external-agents/{agent_id}/test')
++        assert probe_resp.status_code == 200
++        probe = probe_resp.json()
++        assert probe['ok'] is True
++        assert probe['status_code'] == 200
++        assert probe['probe_url'] == f'{openai_srv.base_url}/v1/models'
++        assert probe['features'] == ['chat']
++        assert 'my-custom-key' not in probe_resp.text
++
++
++def test_external_agents_router_mounted_in_app_roles():
++    api_keys = {m.key for m in app_roles.mounts_for(AppRole.API)}
++    all_keys = {m.key for m in app_roles.mounts_for(AppRole.ALL)}
++    assert 'external_agents.router' in api_keys
++    assert 'external_agents.router' in all_keys
