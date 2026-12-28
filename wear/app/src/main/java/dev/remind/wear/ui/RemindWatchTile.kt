@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.wear.protolayout.ActionBuilders
 import androidx.wear.protolayout.ColorBuilders.argb
 import androidx.wear.protolayout.DimensionBuilders.dp
+import androidx.wear.protolayout.DimensionBuilders.sp
 import androidx.wear.protolayout.LayoutElementBuilders
 import androidx.wear.protolayout.ModifiersBuilders
 import androidx.wear.protolayout.ResourceBuilders
@@ -14,11 +15,14 @@ import androidx.wear.tiles.TileService
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
 import dev.remind.wear.WearStore
+import dev.remind.wear.sync.WearCodecStore
 
 class RemindWatchTile : TileService() {
     override fun onTileRequest(requestParams: RequestBuilders.TileRequest): ListenableFuture<TileBuilders.Tile> {
         val state = WearStore.state.value
-        val openAction = ActionBuilders.LaunchAction.Builder()
+        val activeAgent = WearCodecStore.state.value.activeAgent
+
+        val recordAction = ActionBuilders.LaunchAction.Builder()
             .setAndroidActivity(
                 ActionBuilders.AndroidActivity.Builder()
                     .setPackageName(packageName)
@@ -31,8 +35,98 @@ class RemindWatchTile : TileService() {
             )
             .build()
 
-        val label = if (state.isRecording) "Recording · Tap to open" else "Tap to record"
-        val accent = if (state.isRecording) 0xFF38E8FF.toInt() else 0xFFEA6A2A.toInt()
+        val codecAction = ActionBuilders.LaunchAction.Builder()
+            .setAndroidActivity(
+                ActionBuilders.AndroidActivity.Builder()
+                    .setPackageName(packageName)
+                    .setClassName(MainActivity::class.java.name)
+                    .addKeyToExtraMapping(
+                        MainActivity.EXTRA_OPEN_CODEC,
+                        ActionBuilders.booleanExtra(true),
+                    )
+                    .build(),
+            )
+            .build()
+
+        val recordLabel = if (state.isRecording) "Recording" else "Record"
+        val recordAccent = if (state.isRecording) 0xFF38E8FF.toInt() else 0xFFEA6A2A.toInt()
+        val codecLabel = activeAgent?.label?.take(12)?.ifBlank { null } ?: "Codec"
+
+        val recordButton = LayoutElementBuilders.Box.Builder()
+            .setModifiers(
+                ModifiersBuilders.Modifiers.Builder()
+                    .setBackground(
+                        ModifiersBuilders.Background.Builder()
+                            .setColor(argb(0xFF161133.toInt()))
+                            .setCorner(ModifiersBuilders.Corner.Builder().setRadius(dp(18f)).build())
+                            .build(),
+                    )
+                    .setPadding(
+                        ModifiersBuilders.Padding.Builder()
+                            .setStart(dp(14f))
+                            .setEnd(dp(14f))
+                            .setTop(dp(8f))
+                            .setBottom(dp(8f))
+                            .build(),
+                    )
+                    .setClickable(
+                        ModifiersBuilders.Clickable.Builder()
+                            .setId("toggle_record")
+                            .setOnClick(recordAction)
+                            .build(),
+                    )
+                    .build(),
+            )
+            .addContent(
+                LayoutElementBuilders.Text.Builder()
+                    .setText(recordLabel)
+                    .setFontStyle(
+                        LayoutElementBuilders.FontStyle.Builder()
+                            .setColor(argb(recordAccent))
+                            .setSize(sp(13f))
+                            .build(),
+                    )
+                    .build(),
+            )
+            .build()
+
+        val codecButton = LayoutElementBuilders.Box.Builder()
+            .setModifiers(
+                ModifiersBuilders.Modifiers.Builder()
+                    .setBackground(
+                        ModifiersBuilders.Background.Builder()
+                            .setColor(argb(0xFF081A13.toInt()))
+                            .setCorner(ModifiersBuilders.Corner.Builder().setRadius(dp(18f)).build())
+                            .build(),
+                    )
+                    .setPadding(
+                        ModifiersBuilders.Padding.Builder()
+                            .setStart(dp(14f))
+                            .setEnd(dp(14f))
+                            .setTop(dp(8f))
+                            .setBottom(dp(8f))
+                            .build(),
+                    )
+                    .setClickable(
+                        ModifiersBuilders.Clickable.Builder()
+                            .setId("open_codec")
+                            .setOnClick(codecAction)
+                            .build(),
+                    )
+                    .build(),
+            )
+            .addContent(
+                LayoutElementBuilders.Text.Builder()
+                    .setText("CODEC · $codecLabel")
+                    .setFontStyle(
+                        LayoutElementBuilders.FontStyle.Builder()
+                            .setColor(argb(0xFF28F5A0.toInt()))
+                            .setSize(sp(12f))
+                            .build(),
+                    )
+                    .build(),
+            )
+            .build()
 
         val layout = LayoutElementBuilders.Box.Builder()
             .setModifiers(
@@ -40,12 +134,6 @@ class RemindWatchTile : TileService() {
                     .setBackground(
                         ModifiersBuilders.Background.Builder()
                             .setColor(argb(0xFF0A071D.toInt()))
-                            .build(),
-                    )
-                    .setClickable(
-                        ModifiersBuilders.Clickable.Builder()
-                            .setId("toggle_record")
-                            .setOnClick(openAction)
                             .build(),
                     )
                     .build(),
@@ -58,7 +146,7 @@ class RemindWatchTile : TileService() {
                             .setFontStyle(
                                 LayoutElementBuilders.FontStyle.Builder()
                                     .setColor(argb(0xFFF5F1EC.toInt()))
-                                    .setSize(androidx.wear.protolayout.DimensionBuilders.sp(18f))
+                                    .setSize(sp(16f))
                                     .build(),
                             )
                             .build(),
@@ -66,17 +154,11 @@ class RemindWatchTile : TileService() {
                     .addContent(
                         LayoutElementBuilders.Spacer.Builder().setHeight(dp(8f)).build(),
                     )
+                    .addContent(recordButton)
                     .addContent(
-                        LayoutElementBuilders.Text.Builder()
-                            .setText(label)
-                            .setFontStyle(
-                                LayoutElementBuilders.FontStyle.Builder()
-                                    .setColor(argb(accent))
-                                    .setSize(androidx.wear.protolayout.DimensionBuilders.sp(13f))
-                                    .build(),
-                            )
-                            .build(),
+                        LayoutElementBuilders.Spacer.Builder().setHeight(dp(8f)).build(),
                     )
+                    .addContent(codecButton)
                     .build(),
             )
             .build()

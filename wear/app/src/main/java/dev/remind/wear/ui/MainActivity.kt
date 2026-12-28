@@ -28,6 +28,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -58,9 +59,10 @@ import dev.remind.wear.WearStore
 import dev.remind.wear.WearUiState
 import dev.remind.wear.audio.WearRecorderService
 import dev.remind.wear.sync.WearChunkQueue
+import dev.remind.wear.sync.WearCodecBridge
+import dev.remind.wear.sync.WearCodecStore
 import dev.remind.wear.sync.WearSyncManager
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 
 private val Surface0 = Color(0xFF0A071D)
 private val Surface1 = Color(0xFF161133)
@@ -70,17 +72,29 @@ private val CyberCyan = Color(0xFF38E8FF)
 private val DuskMagenta = Color(0xFFE04F9E)
 private val TextPrimary = Color(0xFFF5F1EC)
 private val TextSecondary = Color(0xFFB3A9C9)
+private val CodecGreen = Color(0xFF28F5A0)
 
 class MainActivity : ComponentActivity() {
     private var startAfterPermission = false
+    private var startCodecPttAfterPermission = false
+    private val showCodecScreen = mutableStateOf(false)
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
     ) { grants ->
         val micGranted = grants[Manifest.permission.RECORD_AUDIO] == true || hasMicPermission()
-        if (micGranted && startAfterPermission) {
+        if (micGranted) {
+            if (startAfterPermission) {
+                startAfterPermission = false
+                WearRecorderService.start(this)
+            }
+            if (startCodecPttAfterPermission) {
+                startCodecPttAfterPermission = false
+                WearCodecBridge.startPushToTalk(applicationContext)
+            }
+        } else {
             startAfterPermission = false
-            WearRecorderService.start(this)
+            startCodecPttAfterPermission = false
         }
     }
 
@@ -88,48 +102,85 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         WearStore.refreshBattery(this)
         WearChunkQueue.refreshState(this)
+        WearCodecStore.init(this)
 
-        if (intent?.getBooleanExtra(EXTRA_AUTO_START, false) == true) {
+        if (intent?.getBooleanExtra(EXTRA_OPEN_CODEC, false) == true) {
+            showCodecScreen.value = true
+        } else if (intent?.getBooleanExtra(EXTRA_AUTO_START, false) == true) {
             ensureMicAndStart()
         }
 
         setContent {
             MaterialTheme {
                 val state by WearStore.state.collectAsStateWithLifecycle()
+                val codecState by WearCodecStore.state.collectAsStateWithLifecycle()
+                val codecOpen by showCodecScreen
 
                 LaunchedEffect(Unit) {
                     WearSyncManager.launchBroadcastState(applicationContext)
                     WearSyncManager.launchDrain(applicationContext)
+                    WearCodecBridge.launchSyncAgents(applicationContext)
                 }
 
-                RemindWatchScreen(
-                    state = state,
-                    onToggleRecord = {
-                        if (state.isRecording) {
-                            WearRecorderService.stop(this@MainActivity)
-                        } else {
-                            ensureMicAndStart()
-                        }
-                    },
-                    onToggleChargingOnly = { enabled ->
-                        WearStore.setUploadOnlyOnCharger(this@MainActivity, enabled)
-                        WearSyncManager.launchSyncConfig(applicationContext)
-                        WearSyncManager.launchBroadcastState(applicationContext)
-                        if (enabled) {
-                            WearSyncManager.schedulePendingDrainWork(applicationContext)
-                        } else {
-                            WearSyncManager.launchDrain(applicationContext)
-                        }
-                    },
-                    onToggleVad = { enabled ->
-                        WearStore.setVadEnabled(this@MainActivity, enabled)
-                        WearSyncManager.launchSyncConfig(applicationContext)
-                        WearSyncManager.launchBroadcastState(applicationContext)
-                    },
-                    onSyncNow = {
-                        WearSyncManager.launchDrain(applicationContext, force = true)
-                    },
-                )
+                if (codecOpen) {
+                    CodecScreen(
+                        state = codecState,
+                        phoneConnected = state.phoneConnected,
+                        onStepAgent = { delta ->
+                            WearCodecStore.stepAgent(applicationContext, delta)
+                        },
+                        onStartPushToTalk = {
+                            ensureMicAndStartCodecPtt()
+                        },
+                        onFinishPushToTalk = {
+                            WearCodecBridge.finishPushToTalk(applicationContext)
+                        },
+                        onCancelTurn = {
+                            WearCodecBridge.cancelActiveTurn(applicationContext)
+                        },
+                        onRefreshAgents = {
+                            WearCodecBridge.launchSyncAgents(applicationContext)
+                        },
+                        onBack = {
+                            WearCodecBridge.onCodecScreenClosed(applicationContext)
+                            showCodecScreen.value = false
+                        },
+                    )
+                } else {
+                    RemindWatchScreen(
+                        state = state,
+                        activeAgentName = codecState.activeAgent?.label,
+                        onOpenCodec = {
+                            WearCodecBridge.launchSyncAgents(applicationContext)
+                            showCodecScreen.value = true
+                        },
+                        onToggleRecord = {
+                            if (state.isRecording) {
+                                WearRecorderService.stop(this@MainActivity)
+                            } else {
+                                ensureMicAndStart()
+                            }
+                        },
+                        onToggleChargingOnly = { enabled ->
+                            WearStore.setUploadOnlyOnCharger(this@MainActivity, enabled)
+                            WearSyncManager.launchSyncConfig(applicationContext)
+                            WearSyncManager.launchBroadcastState(applicationContext)
+                            if (enabled) {
+                                WearSyncManager.schedulePendingDrainWork(applicationContext)
+                            } else {
+                                WearSyncManager.launchDrain(applicationContext)
+                            }
+                        },
+                        onToggleVad = { enabled ->
+                            WearStore.setVadEnabled(this@MainActivity, enabled)
+                            WearSyncManager.launchSyncConfig(applicationContext)
+                            WearSyncManager.launchBroadcastState(applicationContext)
+                        },
+                        onSyncNow = {
+                            WearSyncManager.launchDrain(applicationContext, force = true)
+                        },
+                    )
+                }
             }
         }
     }
@@ -140,11 +191,25 @@ class MainActivity : ComponentActivity() {
         WearChunkQueue.refreshState(this)
         WearSyncManager.launchBroadcastState(applicationContext)
         WearSyncManager.launchDrain(applicationContext)
+        if (showCodecScreen.value) {
+            WearCodecBridge.launchSyncAgents(applicationContext)
+        }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        if (showCodecScreen.value) {
+            WearCodecBridge.onCodecScreenClosed(applicationContext)
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        if (intent.getBooleanExtra(EXTRA_AUTO_START, false)) {
+        if (intent.getBooleanExtra(EXTRA_OPEN_CODEC, false)) {
+            showCodecScreen.value = true
+            WearCodecBridge.launchSyncAgents(applicationContext)
+        } else if (intent.getBooleanExtra(EXTRA_AUTO_START, false)) {
+            showCodecScreen.value = false
             ensureMicAndStart()
         }
     }
@@ -170,14 +235,26 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun ensureMicAndStartCodecPtt() {
+        if (hasMicPermission()) {
+            WearCodecBridge.startPushToTalk(applicationContext)
+        } else {
+            startCodecPttAfterPermission = true
+            permissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
+        }
+    }
+
     companion object {
         const val EXTRA_AUTO_START = "dev.remind.wear.EXTRA_AUTO_START"
+        const val EXTRA_OPEN_CODEC = "dev.remind.wear.EXTRA_OPEN_CODEC"
     }
 }
 
 @Composable
 private fun RemindWatchScreen(
     state: WearUiState,
+    activeAgentName: String?,
+    onOpenCodec: () -> Unit,
     onToggleRecord: () -> Unit,
     onToggleChargingOnly: (Boolean) -> Unit,
     onToggleVad: (Boolean) -> Unit,
@@ -260,6 +337,33 @@ private fun RemindWatchScreen(
                     fontFamily = FontFamily.Monospace,
                     textAlign = TextAlign.Center,
                     modifier = Modifier.padding(horizontal = 12.dp),
+                )
+            }
+
+            item {
+                Chip(
+                    onClick = onOpenCodec,
+                    label = {
+                        Text(
+                            text = "CODEC",
+                            color = CodecGreen,
+                            fontSize = 12.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 1.sp,
+                        )
+                    },
+                    secondaryLabel = {
+                        Text(
+                            text = activeAgentName?.ifBlank { null } ?: "Ask Agent",
+                            color = TextSecondary,
+                            fontSize = 10.sp,
+                        )
+                    },
+                    colors = ChipDefaults.chipColors(backgroundColor = Color(0xFF081A13)),
+                    modifier = Modifier
+                        .fillMaxWidth(0.88f)
+                        .border(1.dp, CodecGreen.copy(alpha = 0.65f), RoundedCornerShape(24.dp)),
                 )
             }
 

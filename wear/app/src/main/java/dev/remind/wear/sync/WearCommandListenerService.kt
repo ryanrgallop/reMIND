@@ -1,6 +1,7 @@
 package dev.remind.wear.sync
 
 import android.util.Log
+import com.google.android.gms.wearable.ChannelClient
 import com.google.android.gms.wearable.DataEvent
 import com.google.android.gms.wearable.DataEventBuffer
 import com.google.android.gms.wearable.DataMapItem
@@ -35,6 +36,11 @@ class WearCommandListenerService : WearableListenerService() {
                         WearSyncManager.launchDrain(applicationContext)
                         WearSyncManager.schedulePendingDrainWork(applicationContext)
                     }
+                } else if (path == WearCodecBridge.PATH_CODEC_AGENTS_DATA ||
+                    path.startsWith(WearCodecBridge.PATH_CODEC_AVATAR_DATA_PREFIX)
+                ) {
+                    val dataMap = DataMapItem.fromDataItem(event.dataItem).dataMap
+                    WearCodecBridge.launchHandleDataMap(applicationContext, path, dataMap)
                 }
             }
         } finally {
@@ -93,7 +99,25 @@ class WearCommandListenerService : WearableListenerService() {
                 val filename = path.removePrefix(WearSyncManager.PATH_AUDIO_REJECT_PREFIX)
                 WearSyncManager.onAckReceived(applicationContext, filename, accepted = false)
             }
+            path == WearCodecBridge.PATH_CODEC_TURN_EVENT -> {
+                WearCodecBridge.handleIncomingTurnEvent(
+                    applicationContext,
+                    String(event.data, Charsets.UTF_8),
+                )
+            }
         }
+    }
+
+    override fun onChannelOpened(channel: ChannelClient.Channel) {
+        WearCodecBridge.onReplyChannelOpened(applicationContext, channel)
+    }
+
+    override fun onInputClosed(channel: ChannelClient.Channel, closeReason: Int, appSpecificErrorCode: Int) {
+        WearCodecBridge.onReplyInputClosed(applicationContext, channel, closeReason)
+    }
+
+    override fun onChannelClosed(channel: ChannelClient.Channel, closeReason: Int, appSpecificErrorCode: Int) {
+        WearCodecBridge.onReplyChannelClosed(channel)
     }
 
     companion object {

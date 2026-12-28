@@ -73,8 +73,30 @@ class WearRecorderService : Service() {
     }
 
     override fun onDestroy() {
+        if (activeInstance === this) {
+            activeInstance = null
+        }
         stopCapture()
         super.onDestroy()
+    }
+
+    private fun releaseRecorderInstance(instance: AudioRecord?) {
+        if (instance == null) return
+        try {
+            instance.stop()
+        } catch (_: Throwable) {
+        }
+        try {
+            instance.release()
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun interruptActiveMicForCodec() {
+        try {
+            audioRecord?.stop()
+        } catch (_: Throwable) {
+        }
     }
 
     private fun promoteForeground(): Boolean {
@@ -173,9 +195,11 @@ class WearRecorderService : Service() {
 
         audioRecord = recorder
         running.set(true)
+        passiveGate.markPassiveMicAcquired()
         WearStore.setShouldBeRecording(this, true)
         acquirePartialWakeLock()
 
+        activeInstance = this
         val startedAt = System.currentTimeMillis()
         WearStore.refreshBattery(this)
         WearStore.update {
@@ -195,6 +219,7 @@ class WearRecorderService : Service() {
 
     private fun stopCapture() {
         if (!running.getAndSet(false)) return
+        passiveGate.wakeWaiters()
         try {
             audioRecord?.stop()
         } catch (_: Throwable) {
@@ -224,7 +249,7 @@ class WearRecorderService : Service() {
         val dir = WearChunkQueue.pendingDir(this)
         val pieces = PiecesStateMachine()
         val gate = SpeechGate(assets)
-        var recorder: AudioRecord = initialRecorder
+        var recorder: AudioRecord? = initialRecorder
         var writer: OpusBinWriter? = null
         var chunksSinceBatteryCheck = 0
         var consecutiveReadErrors = 0
@@ -232,13 +257,42 @@ class WearRecorderService : Service() {
         try {
             val readBuf = ByteArray(CHUNK_BYTES)
             while (running.get()) {
-                val read = recorder.read(readBuf, 0, readBuf.size)
+                if (passiveGate.isGated) {
+                    finishPiece(writer)
+                    writer = null
+                    pieces.reset()
+                    WearStore.update { it.copy(voiceDetected = false, pieceActive = false) }
+                    releaseRecorderInstance(recorder)
+                    recorder = null
+                    audioRecord = null
+                    passiveGate.markPassiveMicReleased()
+                    passiveGate.awaitWhileGated { running.get() }
+                    if (!running.get()) break
+                    val resumed = createStartedAudioRecord()
+                    if (resumed == null) {
+                        val err = "Watch mic unavailable after Codec turn — tap Start to resume"
+                        WearStore.setShouldBeRecording(this, false)
+                        WearStore.update { it.copy(lastError = err) }
+                        postStartPromptNotification(applicationContext, title = "reMIND mic paused", body = "Tap to resume recording")
+                        running.set(false)
+                        break
+                    }
+                    recorder = resumed
+                    audioRecord = resumed
+                    passiveGate.markPassiveMicAcquired()
+                    consecutiveReadErrors = 0
+                    continue
+                }
+
+                val activeRecorder = recorder ?: break
+                val read = activeRecorder.read(readBuf, 0, readBuf.size)
                 if (read <= 0) {
                     if (!running.get()) break
+                    if (passiveGate.isGated) continue
                     consecutiveReadErrors++
                     Log.w(TAG, "AudioRecord.read returned $read (streak=$consecutiveReadErrors)")
                     if (consecutiveReadErrors >= MAX_READ_ERROR_STREAK) {
-                        val recovered = recoverRecorder(recorder)
+                        val recovered = recoverRecorder(activeRecorder)
                         if (recovered != null) {
                             recorder = recovered
                             audioRecord = recovered
@@ -339,17 +393,11 @@ class WearRecorderService : Service() {
         } finally {
             finishPiece(writer)
             gate.close()
-            try {
-                recorder.stop()
-            } catch (_: Throwable) {
-            }
-            try {
-                recorder.release()
-            } catch (_: Throwable) {
-            }
-            if (audioRecord === recorder) {
+            releaseRecorderInstance(recorder)
+            if (recorder != null && audioRecord === recorder) {
                 audioRecord = null
             }
+            passiveGate.markPassiveMicReleased()
             running.set(false)
             releaseWakeLock()
             WearStore.update {
@@ -448,6 +496,23 @@ class WearRecorderService : Service() {
 
         const val ACTION_START = "dev.remind.wear.ACTION_START"
         const val ACTION_STOP = "dev.remind.wear.ACTION_STOP"
+
+        private val passiveGate = PassiveRecordingGate()
+        @Volatile
+        private var activeInstance: WearRecorderService? = null
+
+        fun pauseForCodec(timeoutMs: Long = 1_500L): Boolean =
+            passiveGate.acquire(timeoutMs = timeoutMs) {
+                activeInstance?.interruptActiveMicForCodec()
+            }
+
+        fun resumeAfterCodec() {
+            passiveGate.release()
+        }
+
+        fun releaseAllCodecHolds() {
+            passiveGate.releaseAll()
+        }
 
         private fun ensureNotificationChannel(context: Context) {
             val nm = context.getSystemService(NotificationManager::class.java)

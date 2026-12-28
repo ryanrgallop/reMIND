@@ -1,0 +1,233 @@
+package dev.remind.wear
+
+import dev.remind.wear.audio.CodecPcmUtils
+import dev.remind.wear.audio.PassiveRecordingGate
+import dev.remind.wear.sync.CodecAgent
+import dev.remind.wear.sync.CodecRosterParser
+import dev.remind.wear.sync.CodecTurnEvent
+import dev.remind.wear.sync.CodecTurnReducer
+import dev.remind.wear.sync.CodecTurnState
+import dev.remind.wear.sync.CodecUiState
+import dev.remind.wear.sync.WearCodecBridge
+import dev.remind.wear.sync.WearPortraitCache
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.file.Files
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+
+class WearCodecTests {
+    @Test
+    fun rosterParserSortsDefaultFirstRejectsBadIdsAndStepsCircularly() {
+        val raw = """
+            [
+              {"id":"agent_beta","name":"Beta","displayName":"Beta Bot","adapter":"openai","isDefault":false,"hasAvatar":true,"avatarHash":"abc123"},
+              {"id":"../evil","name":"Bad","adapter":"openai","isDefault":false},
+              {"id":"agent_alpha","name":"Alpha","displayName":"Colonel","adapter":"remind_agent","isDefault":true,"hasAvatar":true,"nativeTts":true}
+            ]
+        """.trimIndent()
+
+        val parsed = CodecRosterParser.parseAgentsJson(raw)
+        assertEquals(2, parsed.size)
+        assertEquals("agent_alpha", parsed[0].id)
+        assertEquals("Colonel", parsed[0].label)
+        assertEquals("agent_beta", parsed[1].id)
+        assertEquals("Beta Bot", parsed[1].label)
+
+        assertEquals(0, CodecRosterParser.resolveSelectedAgentIndex(parsed, null))
+        assertEquals(1, CodecRosterParser.resolveSelectedAgentIndex(parsed, "agent_beta"))
+        assertEquals(0, CodecRosterParser.resolveSelectedAgentIndex(parsed, "missing"))
+
+        assertEquals(1, CodecRosterParser.stepAgentIndex(0, 1, 2))
+        assertEquals(0, CodecRosterParser.stepAgentIndex(1, 1, 2))
+        assertEquals(1, CodecRosterParser.stepAgentIndex(0, -1, 2))
+
+        val roundTripped = CodecRosterParser.parseAgentsJson(CodecRosterParser.toAgentsJson(parsed))
+        assertEquals(parsed, roundTripped)
+        assertEquals("140.85", CodecRosterParser.frequencyForIndex(0))
+        assertEquals("141.12", CodecRosterParser.frequencyForIndex(1))
+    }
+
+    @Test
+    fun turnReducerDrivesLifecycleAndIgnoresStaleTurns() {
+        val agent = CodecAgent(id = "agent_1", name = "Agent One", isDefault = true)
+        var state = CodecUiState(
+            agents = listOf(agent),
+            selectedAgentId = agent.id,
+            turnState = CodecTurnState.LISTENING,
+            activeTurnId = "turn_1",
+        )
+
+        state = CodecTurnReducer.applyTurnEvent(
+            state,
+            CodecTurnEvent(turnId = "turn_stale", agentId = agent.id, event = "error", error = "stale"),
+        )
+        assertEquals(CodecTurnState.LISTENING, state.turnState)
+
+        state = CodecTurnReducer.applyTurnEvent(
+            state,
+            CodecTurnEvent(turnId = "turn_1", agentId = agent.id, event = "connecting"),
+        )
+        assertEquals(CodecTurnState.CONNECTING, state.turnState)
+        assertEquals(1, state.staticBurstNonce)
+
+        state = CodecTurnReducer.applyTurnEvent(
+            state,
+            CodecTurnEvent(turnId = "turn_1", agentId = agent.id, event = "transcript", transcript = "Check schedule"),
+        )
+        assertEquals(CodecTurnState.THINKING, state.turnState)
+        assertEquals("Check schedule", state.transcript)
+
+        state = CodecTurnReducer.applyTurnEvent(
+            state,
+            CodecTurnEvent(turnId = "turn_1", agentId = agent.id, event = "status", statusText = "Checking calendar..."),
+        )
+        assertEquals("Checking calendar...", state.statusText)
+
+        state = CodecTurnReducer.applyTurnEvent(
+            state,
+            CodecTurnEvent(
+                turnId = "turn_1",
+                agentId = agent.id,
+                event = "done",
+                replyText = "You have a meeting at 3 PM.",
+                hasAudio = true,
+                ttsSource = "adapter_native",
+            ),
+        )
+        assertEquals("turn_1", state.awaitingAudioTurnId)
+        assertEquals("You have a meeting at 3 PM.", state.captionText)
+        assertEquals("adapter_native", state.ttsSource)
+
+        val textOnly = CodecTurnReducer.applyTurnEvent(
+            state.copy(activeTurnId = "turn_2", awaitingAudioTurnId = null),
+            CodecTurnEvent(
+                turnId = "turn_2",
+                agentId = agent.id,
+                event = "done",
+                replyText = "Text fallback reply",
+                hasAudio = false,
+                ttsError = "TTS offline",
+            ),
+        )
+        assertEquals(CodecTurnState.IDLE, textOnly.turnState)
+        assertNull(textOnly.activeTurnId)
+        assertEquals("Text fallback reply", textOnly.captionText)
+
+        val history = CodecTurnReducer.pushAmplitude(List(CodecUiState.AMPLITUDE_HISTORY_SIZE) { 0f }, 1.5f)
+        assertEquals(CodecUiState.AMPLITUDE_HISTORY_SIZE, history.size)
+        assertEquals(1f, history.last(), 0.001f)
+    }
+
+    @Test
+    fun portraitCacheSavesHashesPrunesAndBlocksTraversal() {
+        val dir = Files.createTempDirectory("remind-portrait-cache").toFile()
+        try {
+            val pngBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3)
+            assertFalse(WearPortraitCache.save(dir, "../escape", pngBytes, "h1"))
+            assertTrue(WearPortraitCache.save(dir, "agent_a", pngBytes, "hash_a"))
+            assertTrue(WearPortraitCache.save(dir, "agent_b", pngBytes, "hash_b"))
+            assertArrayEquals(pngBytes, WearPortraitCache.readBytes(dir, "agent_a"))
+            assertEquals("hash_a", WearPortraitCache.readHash(dir, "agent_a"))
+
+            val pruned = WearPortraitCache.prune(dir, setOf("agent_a"))
+            assertEquals(2, pruned) // .png + .sha256 for agent_b
+            assertNotNull(WearPortraitCache.readBytes(dir, "agent_a"))
+            assertNull(WearPortraitCache.readBytes(dir, "agent_b"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun passiveRecordingGatePausesAndResumesPassiveCaptureCleanly() {
+        val gate = PassiveRecordingGate()
+        assertFalse(gate.acquire(timeoutMs = 100L))
+        gate.release()
+
+        val passiveRunning = AtomicBoolean(true)
+        val pausedConfirmed = CountDownLatch(1)
+        val resumedConfirmed = CountDownLatch(1)
+        val interrupted = AtomicBoolean(false)
+
+        gate.markPassiveMicAcquired()
+        val passiveThread = Thread {
+            while (passiveRunning.get()) {
+                if (gate.isGated) {
+                    gate.markPassiveMicReleased()
+                    pausedConfirmed.countDown()
+                    gate.awaitWhileGated { passiveRunning.get() }
+                    if (passiveRunning.get()) {
+                        gate.markPassiveMicAcquired()
+                        resumedConfirmed.countDown()
+                    }
+                    break
+                }
+                Thread.sleep(10L)
+            }
+        }
+        passiveThread.start()
+
+        val wasPaused = gate.acquire(timeoutMs = 1_000L) { interrupted.set(true) }
+        assertTrue(wasPaused)
+        assertTrue(interrupted.get())
+        assertTrue(pausedConfirmed.await(1, TimeUnit.SECONDS))
+        assertFalse(gate.isMicHeldByPassive)
+
+        gate.release()
+        assertTrue(resumedConfirmed.await(1, TimeUnit.SECONDS))
+        assertTrue(gate.isMicHeldByPassive)
+        passiveRunning.set(false)
+        passiveThread.join(1_000L)
+    }
+
+    @Test
+    fun pcmUtilsComputesRmsAndWritesValidWavHeader() {
+        val silence = ByteArray(640)
+        assertEquals(0f, CodecPcmUtils.computeRmsAmplitude(silence), 0.0001f)
+
+        val loud = ByteArray(640)
+        val bb = ByteBuffer.wrap(loud).order(ByteOrder.LITTLE_ENDIAN)
+        for (i in 0 until 320) {
+            bb.putShort(if (i % 2 == 0) 12000 else -12000)
+        }
+        assertTrue(CodecPcmUtils.computeRmsAmplitude(loud) > 0.5f)
+
+        val dir = Files.createTempDirectory("remind-wav-test").toFile()
+        try {
+            val pcm = File(dir, "clip.pcm").apply { writeBytes(loud) }
+            val wav = File(dir, "clip.wav")
+            assertTrue(CodecPcmUtils.writeWavFromPcm(pcm, wav, sampleRate = 16_000, channels = 1))
+            val bytes = wav.readBytes()
+            assertEquals(44 + loud.size, bytes.size)
+            assertEquals("RIFF", String(bytes, 0, 4, Charsets.US_ASCII))
+            assertEquals("WAVE", String(bytes, 8, 4, Charsets.US_ASCII))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun replyAndTurnChannelPathParsingValidatesSegments() {
+        val ok = WearCodecBridge.parseReplyAudioPath("/remind/codec/reply-audio/turn_123/mp3")
+        assertNotNull(ok)
+        assertEquals("turn_123", ok?.turnId)
+        assertEquals("mp3", ok?.ext)
+
+        assertNull(WearCodecBridge.parseReplyAudioPath("/remind/codec/reply-audio/../mp3"))
+        assertNull(WearCodecBridge.parseReplyAudioPath("/remind/codec/reply-audio/turn_123/exe"))
+        assertEquals(
+            "/remind/codec/turn-audio/turn_1/agent_1/ogg",
+            WearCodecBridge.buildTurnAudioPath("turn_1", "agent_1", "ogg"),
+        )
+    }
+}

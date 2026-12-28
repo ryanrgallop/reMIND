@@ -1,0 +1,1140 @@
+diff --git a/app/android/app/src/main/kotlin/com/friend/ios/wear/WearAudioSyncService.kt b/app/android/app/src/main/kotlin/com/friend/ios/wear/WearAudioSyncService.kt
+index 84ba0eb6f0..198fcda2ea 100644
+--- a/app/android/app/src/main/kotlin/com/friend/ios/wear/WearAudioSyncService.kt
++++ b/app/android/app/src/main/kotlin/com/friend/ios/wear/WearAudioSyncService.kt
+@@ -35,14 +35,25 @@ class WearAudioSyncService : WearableListenerService() {
+     }
+ 
+     override fun onMessageReceived(event: MessageEvent) {
+-        if (event.path == WearBridgeStore.PATH_STATE) {
+-            val json = String(event.data, Charsets.UTF_8)
+-            WearBridgeStore.saveWatchState(applicationContext, event.sourceNodeId, json)
++        when (event.path) {
++            WearBridgeStore.PATH_STATE -> {
++                val json = String(event.data, Charsets.UTF_8)
++                WearBridgeStore.saveWatchState(applicationContext, event.sourceNodeId, json)
++            }
++            WearBridgeStore.PATH_CODEC_SYNC_REQUEST -> {
++                WearCodecBridge.enqueueAgentSync(applicationContext)
++            }
++            WearBridgeStore.PATH_CODEC_TURN_CANCEL -> {
++                WearCodecBridge.cancelTurnFromJson(String(event.data, Charsets.UTF_8))
++            }
+         }
+     }
+ 
+     override fun onChannelOpened(channel: ChannelClient.Channel) {
+         val path = channel.path
++        if (WearCodecBridge.onChannelOpened(applicationContext, channel)) {
++            return
++        }
+         if (!path.startsWith(WearBridgeStore.PATH_AUDIO_CHUNK_PREFIX)) {
+             return
+         }
+@@ -71,6 +82,9 @@ class WearAudioSyncService : WearableListenerService() {
+ 
+     override fun onInputClosed(channel: ChannelClient.Channel, closeReason: Int, appSpecificErrorCode: Int) {
+         val appContext = applicationContext
++        if (WearCodecBridge.onInputClosed(appContext, channel, closeReason)) {
++            return
++        }
+         val pending = WearBridgeStore.takePendingReceive(channel)
+         Wearable.getChannelClient(appContext).close(channel)
+         if (pending == null) {
+@@ -97,6 +111,9 @@ class WearAudioSyncService : WearableListenerService() {
+     }
+ 
+     override fun onChannelClosed(channel: ChannelClient.Channel, closeReason: Int, appSpecificErrorCode: Int) {
++        if (WearCodecBridge.onChannelClosed(channel)) {
++            return
++        }
+         val pending = WearBridgeStore.takePendingReceive(channel) ?: return
+         Log.w(
+             TAG,
+diff --git a/app/android/app/src/main/kotlin/com/friend/ios/wear/WearBridgeStore.kt b/app/android/app/src/main/kotlin/com/friend/ios/wear/WearBridgeStore.kt
+index 631d6377a8..0d65d5c981 100644
+--- a/app/android/app/src/main/kotlin/com/friend/ios/wear/WearBridgeStore.kt
++++ b/app/android/app/src/main/kotlin/com/friend/ios/wear/WearBridgeStore.kt
+@@ -37,6 +37,13 @@ object WearBridgeStore {
+     const val PATH_CMD_SYNC = "/remind/cmd/sync"
+     const val PATH_CMD_CONFIG = "/remind/cmd/config"
+     const val PATH_CMD_PING = "/remind/cmd/ping"
++    const val PATH_CODEC_AGENTS_DATA = "/remind/codec/agents"
++    const val PATH_CODEC_AVATAR_DATA_PREFIX = "/remind/codec/avatar/"
++    const val PATH_CODEC_SYNC_REQUEST = "/remind/codec/sync-request"
++    const val PATH_CODEC_TURN_AUDIO_PREFIX = "/remind/codec/turn-audio/"
++    const val PATH_CODEC_TURN_EVENT = "/remind/codec/turn-event"
++    const val PATH_CODEC_TURN_CANCEL = "/remind/codec/turn-cancel"
++    const val PATH_CODEC_REPLY_AUDIO_PREFIX = "/remind/codec/reply-audio/"
+ 
+     private val BIN_PATTERN = Regex("""^audio_wear_[a-z0-9_]+_\d+\.bin$""")
+     private val OCTET_STREAM = "application/octet-stream".toMediaType()
+@@ -68,6 +75,62 @@ object WearBridgeStore {
+             .build()
+     }
+ 
++    internal val codecHttpClient: OkHttpClient by lazy {
++        OkHttpClient.Builder()
++            .connectTimeout(15, TimeUnit.SECONDS)
++            .readTimeout(90, TimeUnit.SECONDS)
++            .writeTimeout(60, TimeUnit.SECONDS)
++            .build()
++    }
++
++    internal data class AuthContext(
++        val baseUrl: String,
++        val accessToken: String,
++    )
++
++    internal fun resolveAuthContext(context: Context, forceRefresh: Boolean = false): AuthContext? {
++        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
++        val baseUrl = prefs.getString(KEY_BASE_URL, "").orEmpty().trim()
++        var token = prefs.getString(KEY_ACCESS_TOKEN, "").orEmpty().trim()
++        val refreshToken = prefs.getString(KEY_REFRESH_TOKEN, "").orEmpty().trim()
++        if (baseUrl.isEmpty() || (token.isEmpty() && refreshToken.isEmpty())) {
++            emitEvent(
++                mapOf(
++                    "type" to "authNeeded",
++                    "pendingInboxCount" to pendingInboxFiles(context).size,
++                ),
++            )
++            return null
++        }
++        if ((forceRefresh || token.isEmpty()) && refreshToken.isNotEmpty()) {
++            when (val r = refreshCompanionToken(context, baseUrl, refreshToken)) {
++                is RefreshResult.Refreshed -> token = r.accessToken
++                RefreshResult.Terminal -> {
++                    clearStoredCompanionCredentials(context)
++                    emitEvent(
++                        mapOf(
++                            "type" to "authNeeded",
++                            "pendingInboxCount" to pendingInboxFiles(context).size,
++                        ),
++                    )
++                    return null
++                }
++                RefreshResult.Transient -> return null
++            }
++        }
++        if (token.isEmpty()) return null
++        return AuthContext(baseUrl = baseUrl, accessToken = token)
++    }
++
++    internal fun notifyAuthNeeded(context: Context) {
++        emitEvent(
++            mapOf(
++                "type" to "authNeeded",
++                "pendingInboxCount" to pendingInboxFiles(context).size,
++            ),
++        )
++    }
++
+     private val eventListener = AtomicReference<((Map<String, Any?>) -> Unit)?>(null)
+     private val pendingReceives = ConcurrentHashMap<String, PendingReceive>()
+     private val uploadLock = Any()
+diff --git a/app/android/app/src/main/kotlin/com/friend/ios/wear/WearCodecBridge.kt b/app/android/app/src/main/kotlin/com/friend/ios/wear/WearCodecBridge.kt
+new file mode 100644
+index 0000000000..ca3b500550
+--- /dev/null
++++ b/app/android/app/src/main/kotlin/com/friend/ios/wear/WearCodecBridge.kt
+@@ -0,0 +1,786 @@
++package com.friend.ios.wear
++
++import android.content.Context
++import android.net.Uri
++import android.util.Log
++import com.google.android.gms.tasks.Tasks
++import com.google.android.gms.wearable.Asset
++import com.google.android.gms.wearable.ChannelClient
++import com.google.android.gms.wearable.PutDataMapRequest
++import com.google.android.gms.wearable.Wearable
++import okhttp3.Call
++import okhttp3.MediaType.Companion.toMediaType
++import okhttp3.MultipartBody
++import okhttp3.Request
++import okhttp3.RequestBody.Companion.asRequestBody
++import okhttp3.Response
++import org.json.JSONArray
++import org.json.JSONObject
++import java.io.BufferedReader
++import java.io.File
++import java.io.FileInputStream
++import java.io.FileOutputStream
++import java.io.InputStreamReader
++import java.security.MessageDigest
++import java.util.concurrent.ConcurrentHashMap
++import java.util.concurrent.Executors
++import java.util.concurrent.TimeUnit
++
++object WearCodecBridge {
++    private const val TAG = "RemindWearCodecBridge"
++    private const val PREFS_AVATAR_HASHES = "remind_wear_codec_avatar_hashes"
++    private const val MAX_AVATAR_BYTES = 512 * 1024
++    private const val DELTA_THROTTLE_MS = 350L
++
++    private val VALID_ID_REGEX = Regex("""^[a-zA-Z0-9_-]{1,80}$""")
++    private val syncExecutor = Executors.newSingleThreadExecutor()
++    private val turnExecutor = Executors.newCachedThreadPool()
++
++    private val pendingTurnReceives = ConcurrentHashMap<String, PendingTurnReceive>()
++    private val activeCalls = ConcurrentHashMap<String, Call>()
++    private val cancelledTurns = ConcurrentHashMap.newKeySet<String>()
++
++    data class TurnAudioMeta(
++        val turnId: String,
++        val agentId: String,
++        val ext: String,
++    )
++
++    private data class PendingTurnReceive(
++        val nodeId: String,
++        val meta: TurnAudioMeta,
++        val partFile: File,
++    )
++
++    fun parseTurnAudioPath(path: String): TurnAudioMeta? {
++        if (!path.startsWith(WearBridgeStore.PATH_CODEC_TURN_AUDIO_PREFIX)) return null
++        val tail = path.removePrefix(WearBridgeStore.PATH_CODEC_TURN_AUDIO_PREFIX)
++        val parts = tail.split('/')
++        if (parts.size != 3) return null
++        val turnId = parts[0].trim()
++        val agentId = parts[1].trim()
++        val ext = parts[2].trim().lowercase()
++        if (!VALID_ID_REGEX.matches(turnId) || !VALID_ID_REGEX.matches(agentId)) return null
++        if (ext != "ogg" && ext != "wav") return null
++        return TurnAudioMeta(turnId = turnId, agentId = agentId, ext = ext)
++    }
++
++    fun enqueueAgentSync(context: Context) {
++        val appContext = context.applicationContext
++        syncExecutor.execute {
++            try {
++                syncAgentsToWatch(appContext)
++            } catch (t: Throwable) {
++                Log.w(TAG, "Codec agent sync failed: ${t.message}")
++            }
++        }
++    }
++
++    fun onChannelOpened(context: Context, channel: ChannelClient.Channel): Boolean {
++        val meta = parseTurnAudioPath(channel.path) ?: return false
++        val appContext = context.applicationContext
++        val channelClient = Wearable.getChannelClient(appContext)
++        val partFile = File(
++            WearBridgeStore.stagingDir(appContext),
++            "codec_${meta.turnId}_${System.nanoTime()}.${meta.ext}",
++        )
++        val key = "${channel.nodeId}|${channel.path}"
++        pendingTurnReceives.put(key, PendingTurnReceive(channel.nodeId, meta, partFile))?.partFile?.delete()
++
++        channelClient.receiveFile(channel, Uri.fromFile(partFile), false)
++            .addOnFailureListener { e ->
++                Log.e(TAG, "Codec turn receiveFile failed (${meta.turnId}): ${e.message}")
++                pendingTurnReceives.remove(key)?.partFile?.delete()
++                partFile.delete()
++                channelClient.close(channel)
++                sendTurnEvent(
++                    appContext,
++                    channel.nodeId,
++                    turnId = meta.turnId,
++                    agentId = meta.agentId,
++                    event = "error",
++                    error = "Audio transfer failed",
++                )
++            }
++        return true
++    }
++
++    fun onInputClosed(context: Context, channel: ChannelClient.Channel, closeReason: Int): Boolean {
++        val key = "${channel.nodeId}|${channel.path}"
++        val pending = pendingTurnReceives.remove(key) ?: return false
++        val appContext = context.applicationContext
++        Wearable.getChannelClient(appContext).close(channel)
++
++        if (closeReason != ChannelClient.ChannelCallback.CLOSE_REASON_NORMAL ||
++            !pending.partFile.isFile ||
++            pending.partFile.length() <= 0L
++        ) {
++            pending.partFile.delete()
++            sendTurnEvent(
++                appContext,
++                pending.nodeId,
++                turnId = pending.meta.turnId,
++                agentId = pending.meta.agentId,
++                event = "error",
++                error = "Voice clip transfer interrupted",
++            )
++            return true
++        }
++
++        turnExecutor.execute {
++            processVoiceTurn(appContext, pending.nodeId, pending.meta, pending.partFile)
++        }
++        return true
++    }
++
++    fun onChannelClosed(channel: ChannelClient.Channel): Boolean {
++        val key = "${channel.nodeId}|${channel.path}"
++        val pending = pendingTurnReceives.remove(key) ?: return false
++        pending.partFile.delete()
++        return true
++    }
++
++    fun cancelTurnFromJson(rawJson: String) {
++        val turnId = try {
++            JSONObject(rawJson).optString("turnId", "").trim()
++        } catch (_: Throwable) {
++            ""
++        }
++        if (turnId.isEmpty()) return
++        cancelledTurns.add(turnId)
++        activeCalls.remove(turnId)?.cancel()
++    }
++
++    private fun syncAgentsToWatch(context: Context) {
++        val responseBody = executeGetString(context, "v1/external-agents") ?: return
++        val agentsArray = try {
++            JSONArray(responseBody)
++        } catch (t: Throwable) {
++            Log.w(TAG, "Invalid /v1/external-agents JSON: ${t.message}")
++            return
++        }
++
++        val hashPrefs = context.getSharedPreferences(PREFS_AVATAR_HASHES, Context.MODE_PRIVATE)
++        val previousAgentIds = hashPrefs.all.keys.toSet()
++        val activeAgentIds = mutableSetOf<String>()
++        val watchRoster = JSONArray()
++        val dataClient = Wearable.getDataClient(context)
++        val nowMs = System.currentTimeMillis()
++
++        for (i in 0 until agentsArray.length()) {
++            val obj = agentsArray.optJSONObject(i) ?: continue
++            val id = obj.optString("id", "").trim()
++            if (!VALID_ID_REGEX.matches(id)) continue
++            activeAgentIds += id
++
++            val discovered = obj.optJSONObject("discovered")
++            val caps = discovered?.optJSONObject("capabilities")
++            val name = obj.optString("name", "").trim()
++            val displayName = discovered?.optString("display_name", "").orEmpty().trim()
++            val effectiveAvatar = obj.optString("effective_avatar_url", "").trim()
++            val avatarPath = obj.optString("avatar_thumbnail_path", "").trim()
++            val effectiveVoice = obj.optString("effective_voice_id", "").trim()
++            val nativeTts = discovered?.optBoolean("native_tts", false) == true ||
++                caps?.optBoolean("native_tts", false) == true
++
++            var avatarHash = ""
++            var hasAvatar = false
++            if (effectiveAvatar.isNotEmpty() || avatarPath.isNotEmpty()) {
++                val relPath = (if (avatarPath.isNotEmpty()) avatarPath else "v1/external-agents/$id/avatar")
++                    .trimStart('/')
++                val pngBytes = executeGetBytes(context, relPath, MAX_AVATAR_BYTES)
++                if (pngBytes != null && pngBytes.isNotEmpty()) {
++                    hasAvatar = true
++                    avatarHash = sha256Short(pngBytes)
++                    val prevHash = hashPrefs.getString(id, "")
++                    if (prevHash != avatarHash) {
++                        val avatarReq = PutDataMapRequest.create("${WearBridgeStore.PATH_CODEC_AVATAR_DATA_PREFIX}$id").apply {
++                            dataMap.putString("agentId", id)
++                            dataMap.putString("avatarHash", avatarHash)
++                            dataMap.putAsset("avatarAsset", Asset.createFromBytes(pngBytes))
++                            dataMap.putLong("updatedAtMs", nowMs)
++                        }.asPutDataRequest().setUrgent()
++                        try {
++                            Tasks.await(dataClient.putDataItem(avatarReq), 15, TimeUnit.SECONDS)
++                            hashPrefs.edit().putString(id, avatarHash).apply()
++                        } catch (t: Throwable) {
++                            Log.w(TAG, "Failed pushing avatar DataItem for $id: ${t.message}")
++                        }
++                    }
++                }
++            }
++
++            watchRoster.put(
++                JSONObject()
++                    .put("id", id)
++                    .put("name", name)
++                    .put("displayName", displayName)
++                    .put("adapter", obj.optString("adapter", "openai"))
++                    .put("isDefault", obj.optBoolean("is_default", false))
++                    .put("threadMode", obj.optString("thread_mode", "main"))
++                    .put("hasAvatar", hasAvatar)
++                    .put("avatarHash", avatarHash)
++                    .put("voiceId", effectiveVoice)
++                    .put("nativeTts", nativeTts),
++            )
++        }
++
++        val removedIds = previousAgentIds - activeAgentIds
++        if (removedIds.isNotEmpty()) {
++            val editor = hashPrefs.edit()
++            for (removed in removedIds) {
++                editor.remove(removed)
++                try {
++                    val uri = Uri.Builder()
++                        .scheme("wear")
++                        .path("${WearBridgeStore.PATH_CODEC_AVATAR_DATA_PREFIX}$removed")
++                        .build()
++                    Tasks.await(dataClient.deleteDataItems(uri), 10, TimeUnit.SECONDS)
++                } catch (_: Throwable) {
++                }
++            }
++            editor.apply()
++        }
++
++        val rosterReq = PutDataMapRequest.create(WearBridgeStore.PATH_CODEC_AGENTS_DATA).apply {
++            dataMap.putString("agentsJson", watchRoster.toString())
++            dataMap.putLong("updatedAtMs", nowMs)
++        }.asPutDataRequest().setUrgent()
++        try {
++            Tasks.await(dataClient.putDataItem(rosterReq), 15, TimeUnit.SECONDS)
++            Log.i(TAG, "Synced ${watchRoster.length()} Codec agent(s) to Wear DataLayer")
++        } catch (t: Throwable) {
++            Log.w(TAG, "Failed pushing Codec roster DataItem: ${t.message}")
++        }
++    }
++
++    private fun processVoiceTurn(
++        context: Context,
++        nodeId: String,
++        meta: TurnAudioMeta,
++        audioFile: File,
++    ) {
++        var downloadedReplyAudio: File? = null
++        try {
++            if (cancelledTurns.remove(meta.turnId)) return
++
++            sendTurnEvent(
++                context,
++                nodeId,
++                turnId = meta.turnId,
++                agentId = meta.agentId,
++                event = "connecting",
++                statusText = "Connecting...",
++            )
++
++            var auth = WearBridgeStore.resolveAuthContext(context, forceRefresh = false)
++            if (auth == null) {
++                sendTurnEvent(
++                    context,
++                    nodeId,
++                    turnId = meta.turnId,
++                    agentId = meta.agentId,
++                    event = "error",
++                    error = "Sign in on phone to use Codec",
++                )
++                return
++            }
++
++            var response = executeVoiceTurnCall(auth, meta, audioFile)
++            if (response != null && response.code == 401) {
++                response.close()
++                auth = WearBridgeStore.resolveAuthContext(context, forceRefresh = true)
++                if (auth == null) {
++                    sendTurnEvent(
++                        context,
++                        nodeId,
++                        turnId = meta.turnId,
++                        agentId = meta.agentId,
++                        event = "error",
++                        error = "Phone session expired",
++                    )
++                    return
++                }
++                response = executeVoiceTurnCall(auth, meta, audioFile)
++            }
++
++            if (response == null) {
++                if (!cancelledTurns.remove(meta.turnId)) {
++                    sendTurnEvent(
++                        context,
++                        nodeId,
++                        turnId = meta.turnId,
++                        agentId = meta.agentId,
++                        event = "error",
++                        error = "Unable to reach server",
++                    )
++                }
++                return
++            }
++
++            response.use { resp ->
++                if (!resp.isSuccessful) {
++                    val detail = extractErrorDetail(resp.body?.string().orEmpty(), resp.code)
++                    if (resp.code == 401) {
++                        WearBridgeStore.notifyAuthNeeded(context)
++                    }
++                    sendTurnEvent(
++                        context,
++                        nodeId,
++                        turnId = meta.turnId,
++                        agentId = meta.agentId,
++                        event = "error",
++                        error = detail,
++                    )
++                    return
++                }
++
++                val contentType = resp.header("Content-Type").orEmpty().lowercase()
++                if (contentType.contains("text/event-stream")) {
++                    downloadedReplyAudio = handleSseResponse(context, nodeId, meta, resp)
++                } else {
++                    downloadedReplyAudio = handleJsonResponse(context, nodeId, meta, resp.body?.string().orEmpty())
++                }
++            }
++        } catch (t: Throwable) {
++            if (!cancelledTurns.remove(meta.turnId)) {
++                Log.w(TAG, "Voice turn ${meta.turnId} failed: ${t.message}")
++                sendTurnEvent(
++                    context,
++                    nodeId,
++                    turnId = meta.turnId,
++                    agentId = meta.agentId,
++                    event = "error",
++                    error = t.message?.take(80) ?: "Voice turn error",
++                )
++            }
++        } finally {
++            activeCalls.remove(meta.turnId)
++            cancelledTurns.remove(meta.turnId)
++            audioFile.delete()
++            downloadedReplyAudio?.delete()
++        }
++    }
++
++    private fun executeVoiceTurnCall(
++        auth: WearBridgeStore.AuthContext,
++        meta: TurnAudioMeta,
++        audioFile: File,
++    ): Response? {
++        val mediaType = if (meta.ext == "ogg") "audio/ogg".toMediaType() else "audio/wav".toMediaType()
++        val body = MultipartBody.Builder()
++            .setType(MultipartBody.FORM)
++            .addFormDataPart("file", "${meta.turnId}.${meta.ext}", audioFile.asRequestBody(mediaType))
++            .build()
++        val url = "${auth.baseUrl}v1/external-agents/${meta.agentId}/voice-turn" +
++            "?stream=true&include_audio=false&response_format=mp3"
++        val req = Request.Builder()
++            .url(url)
++            .header("Authorization", "Bearer ${auth.accessToken}")
++            .header("Accept", "text/event-stream, application/json")
++            .header("X-App-Platform", "android")
++            .header("X-Omi-Device-Model", "WearOS")
++            .post(body)
++            .build()
++        val call = WearBridgeStore.codecHttpClient.newCall(req)
++        activeCalls[meta.turnId] = call
++        return try {
++            call.execute()
++        } catch (t: Throwable) {
++            if (cancelledTurns.contains(meta.turnId)) null else throw t
++        }
++    }
++
++    private fun handleSseResponse(
++        context: Context,
++        nodeId: String,
++        meta: TurnAudioMeta,
++        resp: Response,
++    ): File? {
++        val stream = resp.body?.byteStream() ?: return null
++        val reader = BufferedReader(InputStreamReader(stream, Charsets.UTF_8))
++
++        var currentEvent = "message"
++        val dataLines = StringBuilder()
++        val deltaAccum = StringBuilder()
++        var lastDeltaSentAt = 0L
++        var replyAudioFile: File? = null
++        var replyAudioExt = "mp3"
++        var doneSent = false
++
++        fun flushFrame() {
++            if (dataLines.isEmpty()) return
++            val rawData = dataLines.toString().trim()
++            dataLines.setLength(0)
++            val eventType = currentEvent
++            currentEvent = "message"
++            if (rawData.isEmpty() || cancelledTurns.contains(meta.turnId)) return
++            val json = try {
++                JSONObject(rawData)
++            } catch (_: Throwable) {
++                return
++            }
++
++            when (eventType) {
++                "transcript" -> {
++                    val transcript = json.optString("transcript", "").trim()
++                    sendTurnEvent(
++                        context,
++                        nodeId,
++                        turnId = meta.turnId,
++                        agentId = meta.agentId,
++                        event = "transcript",
++                        transcript = transcript,
++                        statusText = "Thinking...",
++                    )
++                }
++                "status" -> {
++                    val text = json.optString("text", "").trim()
++                    if (text.isNotEmpty()) {
++                        sendTurnEvent(
++                            context,
++                            nodeId,
++                            turnId = meta.turnId,
++                            agentId = meta.agentId,
++                            event = "status",
++                            statusText = text.take(120),
++                        )
++                    }
++                }
++                "tool" -> {
++                    val text = json.optString("text", "").ifBlank {
++                        val toolName = json.optString("tool_name", "")
++                        if (toolName.isNotEmpty()) "Running $toolName..." else ""
++                    }.trim()
++                    if (text.isNotEmpty()) {
++                        sendTurnEvent(
++                            context,
++                            nodeId,
++                            turnId = meta.turnId,
++                            agentId = meta.agentId,
++                            event = "status",
++                            statusText = text.take(120),
++                        )
++                    }
++                }
++                "delta" -> {
++                    val chunk = json.optString("text", "")
++                    if (chunk.isNotEmpty()) {
++                        deltaAccum.append(chunk)
++                        val now = System.currentTimeMillis()
++                        if (now - lastDeltaSentAt >= DELTA_THROTTLE_MS) {
++                            lastDeltaSentAt = now
++                            sendTurnEvent(
++                                context,
++                                nodeId,
++                                turnId = meta.turnId,
++                                agentId = meta.agentId,
++                                event = "delta",
++                                replyText = deltaAccum.toString().takeLast(180),
++                            )
++                        }
++                    }
++                }
++                "audio" -> {
++                    val audioUrl = json.optString("audio_url", "").trim()
++                    val audioCt = json.optString("audio_content_type", "").lowercase()
++                    replyAudioExt = if (audioCt.contains("wav")) "wav" else "mp3"
++                    if (audioUrl.isNotEmpty()) {
++                        replyAudioFile = downloadReplyAudio(context, meta.turnId, audioUrl, replyAudioExt)
++                    }
++                }
++                "done" -> {
++                    doneSent = true
++                    val replyText = json.optString("reply_text", "").ifBlank { deltaAccum.toString() }.trim()
++                    val transcript = json.optString("transcript", "").trim()
++                    val ttsSource = json.optString("tts_source", "").trim().ifEmpty { null }
++                    val ttsVoice = json.optString("tts_voice_id", "").trim().ifEmpty { null }
++                    val ttsError = json.optString("tts_error", "").trim().ifEmpty { null }
++                    if (replyAudioFile == null) {
++                        val fallbackUrl = json.optString("audio_url", "").trim()
++                        val audioCt = json.optString("audio_content_type", "").lowercase()
++                        replyAudioExt = if (audioCt.contains("wav")) "wav" else "mp3"
++                        if (fallbackUrl.isNotEmpty()) {
++                            replyAudioFile = downloadReplyAudio(context, meta.turnId, fallbackUrl, replyAudioExt)
++                        }
++                    }
++                    val hasAudio = replyAudioFile != null && replyAudioFile!!.length() > 0L
++                    sendTurnEvent(
++                        context,
++                        nodeId,
++                        turnId = meta.turnId,
++                        agentId = meta.agentId,
++                        event = "done",
++                        transcript = transcript,
++                        replyText = replyText.take(280),
++                        hasAudio = hasAudio,
++                        ttsSource = ttsSource,
++                        ttsVoiceId = ttsVoice,
++                        ttsError = ttsError,
++                    )
++                    val audioToStream = replyAudioFile
++                    if (hasAudio && audioToStream != null && !cancelledTurns.contains(meta.turnId)) {
++                        streamReplyAudioToWatch(context, nodeId, meta.turnId, replyAudioExt, audioToStream)
++                    }
++                }
++                "error" -> {
++                    doneSent = true
++                    val errMsg = json.optString("message", "").ifBlank {
++                        json.optString("error", "Voice turn failed")
++                    }.trim()
++                    sendTurnEvent(
++                        context,
++                        nodeId,
++                        turnId = meta.turnId,
++                        agentId = meta.agentId,
++                        event = "error",
++                        error = errMsg.take(120),
++                    )
++                }
++            }
++        }
++
++        while (true) {
++            val line = reader.readLine() ?: break
++            if (cancelledTurns.contains(meta.turnId)) break
++            when {
++                line.isEmpty() -> flushFrame()
++                line.startsWith("event:") -> currentEvent = line.removePrefix("event:").trim()
++                line.startsWith("data:") -> {
++                    if (dataLines.isNotEmpty()) dataLines.append('\n')
++                    dataLines.append(line.removePrefix("data:").trim())
++                }
++            }
++        }
++        flushFrame()
++
++        if (!doneSent && !cancelledTurns.contains(meta.turnId)) {
++            val fallbackReply = deltaAccum.toString().trim()
++            if (fallbackReply.isNotEmpty()) {
++                sendTurnEvent(
++                    context,
++                    nodeId,
++                    turnId = meta.turnId,
++                    agentId = meta.agentId,
++                    event = "done",
++                    replyText = fallbackReply.take(280),
++                    hasAudio = false,
++                )
++            } else {
++                sendTurnEvent(
++                    context,
++                    nodeId,
++                    turnId = meta.turnId,
++                    agentId = meta.agentId,
++                    event = "error",
++                    error = "Empty response from agent",
++                )
++            }
++        }
++
++        return replyAudioFile
++    }
++
++    private fun handleJsonResponse(
++        context: Context,
++        nodeId: String,
++        meta: TurnAudioMeta,
++        body: String,
++    ): File? {
++        val json = try {
++            JSONObject(body)
++        } catch (_: Throwable) {
++            sendTurnEvent(
++                context,
++                nodeId,
++                turnId = meta.turnId,
++                agentId = meta.agentId,
++                event = "error",
++                error = "Invalid server response",
++            )
++            return null
++        }
++
++        val replyText = json.optString("reply_text", "").trim()
++        val transcript = json.optString("transcript", "").trim()
++        val audioUrl = json.optString("audio_url", "").trim()
++        val audioCt = json.optString("audio_content_type", "").lowercase()
++        val replyExt = if (audioCt.contains("wav")) "wav" else "mp3"
++        val replyFile = if (audioUrl.isNotEmpty()) {
++            downloadReplyAudio(context, meta.turnId, audioUrl, replyExt)
++        } else {
++            null
++        }
++        val hasAudio = replyFile != null && replyFile.length() > 0L
++
++        sendTurnEvent(
++            context,
++            nodeId,
++            turnId = meta.turnId,
++            agentId = meta.agentId,
++            event = "done",
++            transcript = transcript,
++            replyText = replyText.take(280),
++            hasAudio = hasAudio,
++            ttsSource = json.optString("tts_source", "").trim().ifEmpty { null },
++            ttsVoiceId = json.optString("tts_voice_id", "").trim().ifEmpty { null },
++            ttsError = json.optString("tts_error", "").trim().ifEmpty { null },
++        )
++        if (hasAudio && replyFile != null && !cancelledTurns.contains(meta.turnId)) {
++            streamReplyAudioToWatch(context, nodeId, meta.turnId, replyExt, replyFile)
++        }
++        return replyFile
++    }
++
++    private fun downloadReplyAudio(
++        context: Context,
++        turnId: String,
++        audioUrl: String,
++        ext: String,
++    ): File? {
++        val relPath = audioUrl.trimStart('/')
++        val bytes = executeGetBytes(context, relPath, 15 * 1024 * 1024) ?: return null
++        if (bytes.isEmpty()) return null
++        val out = File(WearBridgeStore.stagingDir(context), "reply_${turnId}_${System.nanoTime()}.$ext")
++        return try {
++            FileOutputStream(out).use { it.write(bytes) }
++            out
++        } catch (t: Throwable) {
++            out.delete()
++            Log.w(TAG, "Failed writing reply audio temp file: ${t.message}")
++            null
++        }
++    }
++
++    private fun streamReplyAudioToWatch(
++        context: Context,
++        nodeId: String,
++        turnId: String,
++        ext: String,
++        file: File,
++    ) {
++        val channelClient = Wearable.getChannelClient(context)
++        val path = "${WearBridgeStore.PATH_CODEC_REPLY_AUDIO_PREFIX}$turnId/$ext"
++        val channel = try {
++            Tasks.await(channelClient.openChannel(nodeId, path), 15, TimeUnit.SECONDS)
++        } catch (t: Throwable) {
++            Log.w(TAG, "Failed opening reply audio channel ($path): ${t.message}")
++            return
++        }
++        try {
++            val out = Tasks.await(channelClient.getOutputStream(channel), 15, TimeUnit.SECONDS)
++            out.use { stream ->
++                FileInputStream(file).use { input ->
++                    val buf = ByteArray(16 * 1024)
++                    while (true) {
++                        val read = input.read(buf)
++                        if (read <= 0) break
++                        stream.write(buf, 0, read)
++                    }
++                    stream.flush()
++                }
++            }
++        } catch (t: Throwable) {
++            Log.w(TAG, "Failed streaming reply audio ($path): ${t.message}")
++        } finally {
++            try {
++                Tasks.await(channelClient.close(channel), 10, TimeUnit.SECONDS)
++            } catch (_: Throwable) {
++            }
++        }
++    }
++
++    private fun sendTurnEvent(
++        context: Context,
++        nodeId: String,
++        turnId: String,
++        agentId: String,
++        event: String,
++        transcript: String = "",
++        statusText: String = "",
++        replyText: String = "",
++        hasAudio: Boolean = false,
++        ttsSource: String? = null,
++        ttsVoiceId: String? = null,
++        ttsError: String? = null,
++        error: String? = null,
++    ) {
++        val payload = JSONObject()
++            .put("turnId", turnId)
++            .put("agentId", agentId)
++            .put("event", event)
++            .put("transcript", transcript)
++            .put("statusText", statusText)
++            .put("replyText", replyText)
++            .put("hasAudio", hasAudio)
++        ttsSource?.let { payload.put("ttsSource", it) }
++        ttsVoiceId?.let { payload.put("ttsVoiceId", it) }
++        ttsError?.let { payload.put("ttsError", it) }
++        error?.let { payload.put("error", it) }
++
++        Wearable.getMessageClient(context)
++            .sendMessage(nodeId, WearBridgeStore.PATH_CODEC_TURN_EVENT, payload.toString().toByteArray(Charsets.UTF_8))
++            .addOnFailureListener { e ->
++                Log.w(TAG, "Failed sending Codec turn event ($event) to watch: ${e.message}")
++            }
++    }
++
++    private fun executeGetString(context: Context, relativePath: String): String? {
++        val bytes = executeGetBytes(context, relativePath, 2 * 1024 * 1024) ?: return null
++        return String(bytes, Charsets.UTF_8)
++    }
++
++    private fun executeGetBytes(context: Context, relativePath: String, maxBytes: Int): ByteArray? {
++        var auth = WearBridgeStore.resolveAuthContext(context, forceRefresh = false) ?: return null
++        for (attempt in 0..1) {
++            val req = Request.Builder()
++                .url("${auth.baseUrl}${relativePath.trimStart('/')}")
++                .header("Authorization", "Bearer ${auth.accessToken}")
++                .header("X-App-Platform", "android")
++                .header("X-Omi-Device-Model", "WearOS")
++                .get()
++                .build()
++            try {
++                WearBridgeStore.codecHttpClient.newCall(req).execute().use { resp ->
++                    if (resp.code == 401 && attempt == 0) {
++                        auth = WearBridgeStore.resolveAuthContext(context, forceRefresh = true) ?: return null
++                        return@use
++                    }
++                    if (!resp.isSuccessful) {
++                        return null
++                    }
++                    val bytes = resp.body?.bytes() ?: return null
++                    return if (bytes.size <= maxBytes) bytes else null
++                }
++            } catch (t: Throwable) {
++                Log.w(TAG, "GET $relativePath failed: ${t.message}")
++                return null
++            }
++        }
++        return null
++    }
++
++    private fun extractErrorDetail(body: String, statusCode: Int): String {
++        try {
++            val obj = JSONObject(body)
++            val detail = obj.optString("detail", "").trim()
++            if (detail.isNotEmpty()) return detail.take(100)
++        } catch (_: Throwable) {
++        }
++        return when (statusCode) {
++            401 -> "Sign in required on phone"
++            404 -> "Agent not found"
++            422 -> "No speech detected"
++            else -> "Server error (HTTP $statusCode)"
++        }
++    }
++
++    private fun sha256Short(bytes: ByteArray): String {
++        val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
++        val sb = StringBuilder(16)
++        for (i in 0 until 8) {
++            sb.append("%02x".format(digest[i]))
++        }
++        return sb.toString()
++    }
++}
+diff --git a/app/android/app/src/main/kotlin/com/friend/ios/wear/WearCompanionPlugin.kt b/app/android/app/src/main/kotlin/com/friend/ios/wear/WearCompanionPlugin.kt
+index 39a62de154..b988b1c11e 100644
+--- a/app/android/app/src/main/kotlin/com/friend/ios/wear/WearCompanionPlugin.kt
++++ b/app/android/app/src/main/kotlin/com/friend/ios/wear/WearCompanionPlugin.kt
+@@ -78,6 +78,11 @@ class WearCompanionPlugin private constructor(
+                     WearInboxUploadWorker.enqueueImmediate(context)
+                 }
+                 pingConnectedWatch()
++                WearCodecBridge.enqueueAgentSync(context)
++                result.success(true)
++            }
++            "syncCodecAgents" -> {
++                WearCodecBridge.enqueueAgentSync(context)
+                 result.success(true)
+             }
+             "clearAuthContext" -> {
+diff --git a/app/lib/main.dart b/app/lib/main.dart
+index 5fa976f6ef..8a4b3d6bc1 100644
+--- a/app/lib/main.dart
++++ b/app/lib/main.dart
+@@ -795,11 +795,11 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
+         ChangeNotifierProvider(create: (context) => AppearanceProvider()),
+         ChangeNotifierProvider(create: (context) => AnnouncementProvider()),
+         ChangeNotifierProvider(lazy: true, create: (context) => PhoneCallProvider()),
+-        ChangeNotifierProxyProvider2<CaptureProvider, ConversationProvider, WearDeviceProvider>(
++        ChangeNotifierProxyProvider3<CaptureProvider, ConversationProvider, ExternalAgentsProvider, WearDeviceProvider>(
+           lazy: false,
+           create: (context) => WearDeviceProvider(),
+-          update: (context, capture, conversations, previous) =>
+-              (previous ?? WearDeviceProvider())..bindProviders(capture, conversations),
++          update: (context, capture, conversations, externalAgents, previous) =>
++              (previous ?? WearDeviceProvider())..bindProviders(capture, conversations, externalAgents: externalAgents),
+         ),
+       ],
+       builder: (context, child) {
+diff --git a/app/lib/providers/wear_device_provider.dart b/app/lib/providers/wear_device_provider.dart
+index 21a6d761ff..a0eb0c545a 100644
+--- a/app/lib/providers/wear_device_provider.dart
++++ b/app/lib/providers/wear_device_provider.dart
+@@ -9,6 +9,7 @@ import 'package:omi/backend/preferences.dart';
+ import 'package:omi/env/env.dart';
+ import 'package:omi/providers/capture_provider.dart';
+ import 'package:omi/providers/conversation_provider.dart';
++import 'package:omi/providers/external_agents_provider.dart';
+ import 'package:omi/services/auth/auth_token_result.dart';
+ import 'package:omi/services/auth/selfhost_auth_service.dart';
+ import 'package:omi/services/auth_service.dart';
+@@ -48,7 +49,9 @@ class WearDeviceProvider extends ChangeNotifier {
+   Timer? _startConfirmTimer;
+   CaptureProvider? _captureProvider;
+   ConversationProvider? _conversationProvider;
++  ExternalAgentsProvider? _externalAgentsProvider;
+   String? _lastAuthUid;
++  String? _lastSyncedAgentsSignature;
+ 
+   bool _initialized = false;
+   bool _isConnected = false;
+@@ -105,9 +108,24 @@ class WearDeviceProvider extends ChangeNotifier {
+     notifyListeners();
+   }
+ 
+-  void bindProviders(CaptureProvider capture, ConversationProvider conversations) {
++  void attachExternalAgentsProvider(ExternalAgentsProvider externalAgents) {
++    if (identical(_externalAgentsProvider, externalAgents)) return;
++    _externalAgentsProvider?.removeListener(_onExternalAgentsChanged);
++    _externalAgentsProvider = externalAgents;
++    _externalAgentsProvider?.addListener(_onExternalAgentsChanged);
++    _onExternalAgentsChanged();
++  }
++
++  void bindProviders(
++    CaptureProvider capture,
++    ConversationProvider conversations, {
++    ExternalAgentsProvider? externalAgents,
++  }) {
+     _captureProvider = capture;
+     _conversationProvider = conversations;
++    if (externalAgents != null) {
++      attachExternalAgentsProvider(externalAgents);
++    }
+     if (!_initialized && isSupported) {
+       _initialized = true;
+       _listenEvents();
+@@ -119,9 +137,31 @@ class WearDeviceProvider extends ChangeNotifier {
+         unawaited(syncAuthContext());
+       });
+     }
++    _onExternalAgentsChanged();
+     _enforceActiveDeviceExclusivity();
+   }
+ 
++  void _onExternalAgentsChanged() {
++    if (!isSupported) return;
++    final provider = _externalAgentsProvider;
++    if (provider == null || !provider.hasLoaded) return;
++    final signature = provider.agents
++        .map((a) => '${a.id}:${a.name}:${a.isDefault}:${a.effectiveAvatarUrl ?? ''}:${a.effectiveVoiceId ?? ''}')
++        .join('|');
++    if (signature == _lastSyncedAgentsSignature) return;
++    _lastSyncedAgentsSignature = signature;
++    unawaited(syncCodecAgents());
++  }
++
++  Future<void> syncCodecAgents() async {
++    if (!isSupported) return;
++    try {
++      await _methodChannel.invokeMethod<bool>('syncCodecAgents');
++    } catch (e) {
++      Logger.debug('[WearDeviceProvider] syncCodecAgents error: $e');
++    }
++  }
++
+   void _listenSelfhostAuthState() {
+     if (!_isSelfhostedAuth) return;
+     _authStateSub?.cancel();
+@@ -496,6 +536,7 @@ class WearDeviceProvider extends ChangeNotifier {
+ 
+   @override
+   void dispose() {
++    _externalAgentsProvider?.removeListener(_onExternalAgentsChanged);
+     _startConfirmTimer?.cancel();
+     _authRefreshTimer?.cancel();
+     _eventSub?.cancel();
+diff --git a/app/test/unit/wear_device_provider_test.dart b/app/test/unit/wear_device_provider_test.dart
+index 60128d2e9b..6e0c8b3088 100644
+--- a/app/test/unit/wear_device_provider_test.dart
++++ b/app/test/unit/wear_device_provider_test.dart
+@@ -2,6 +2,8 @@ import 'dart:convert';
+ 
+ import 'package:flutter/services.dart';
+ import 'package:flutter_test/flutter_test.dart';
++import 'package:omi/backend/schema/external_agent.dart';
++import 'package:omi/providers/external_agents_provider.dart';
+ import 'package:omi/providers/wear_device_provider.dart';
+ import 'package:omi/services/auth/selfhost_auth_service.dart';
+ 
+@@ -151,4 +153,77 @@ void main() {
+     expect((syncCall.arguments as Map)['accessToken'], 'primary-access');
+     expect((syncCall.arguments as Map).containsKey('refreshToken'), isFalse);
+   });
++
++  test('WearDeviceProvider syncs Codec agents on ExternalAgentsProvider changes and deduplicates', () async {
++    const channel = MethodChannel('com.omi/wear_companion_test_codec_sync');
++    final calls = <MethodCall>[];
++    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(
++      channel,
++      (MethodCall call) async {
++        calls.add(call);
++        return true;
++      },
++    );
++    addTearDown(() {
++      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(channel, null);
++    });
++
++    final now = DateTime.utc(2026, 12, 28);
++    final agentA = ExternalAgent(
++      id: 'agent-a',
++      name: 'Alpha',
++      adapter: ExternalAgentAdapter.remindAgent,
++      endpointUrl: 'http://127.0.0.1:8765',
++      isDefault: true,
++      threadMode: ExternalAgentThreadMode.main,
++      effectiveAvatarUrl: 'http://127.0.0.1:8765/avatar.png',
++      avatarThumbnailPath: '/v1/external-agents/agent-a/avatar',
++      effectiveVoiceId: 'af_heart',
++      discovered: const ExternalAgentDiscoveredMetadata(
++        displayName: 'Alpha',
++        nativeTts: true,
++      ),
++      createdAt: now,
++      updatedAt: now,
++    );
++    final agentB = ExternalAgent(
++      id: 'agent-b',
++      name: 'Beta',
++      adapter: ExternalAgentAdapter.openai,
++      endpointUrl: 'http://127.0.0.1:8766',
++      isDefault: false,
++      threadMode: ExternalAgentThreadMode.main,
++      discovered: const ExternalAgentDiscoveredMetadata(displayName: 'Beta'),
++      createdAt: now,
++      updatedAt: now,
++    );
++
++    var remoteAgents = <ExternalAgent>[agentA];
++    final agentsProvider = ExternalAgentsProvider(
++      listAgents: ({bool refresh = false}) async => List<ExternalAgent>.from(remoteAgents),
++      isSignedIn: () => true,
++    );
++    final wearProvider = WearDeviceProvider(
++      methodChannel: channel,
++      isSupportedOverride: true,
++    );
++    wearProvider.attachExternalAgentsProvider(agentsProvider);
++
++    await agentsProvider.fetchAgents();
++    await Future<void>.delayed(Duration.zero);
++    expect(calls.where((c) => c.method == 'syncCodecAgents').length, 1);
++
++    // Re-fetching the identical roster should not re-trigger redundant DataLayer writes.
++    await agentsProvider.fetchAgents();
++    await Future<void>.delayed(Duration.zero);
++    expect(calls.where((c) => c.method == 'syncCodecAgents').length, 1);
++
++    // Adding a second agent triggers a fresh Codec sync.
++    remoteAgents = <ExternalAgent>[agentA, agentB];
++    await agentsProvider.fetchAgents(refresh: true);
++    await Future<void>.delayed(Duration.zero);
++    expect(calls.where((c) => c.method == 'syncCodecAgents').length, 2);
++
++    wearProvider.dispose();
++  });
+ }

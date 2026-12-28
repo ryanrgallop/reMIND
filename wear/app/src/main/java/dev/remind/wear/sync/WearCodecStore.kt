@@ -1,0 +1,202 @@
+package dev.remind.wear.sync
+
+import android.content.Context
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+
+object WearCodecStore {
+    private const val PREFS_NAME = "remind_wear_codec_prefs"
+    private const val KEY_AGENTS_JSON = "codec_agents_json"
+    private const val KEY_SELECTED_AGENT_ID = "codec_selected_agent_id"
+    private const val KEY_AGENTS_UPDATED_AT = "codec_agents_updated_at_ms"
+
+    private val _state = MutableStateFlow(CodecUiState())
+    val state: StateFlow<CodecUiState> = _state.asStateFlow()
+
+    fun init(context: Context) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val rawJson = prefs.getString(KEY_AGENTS_JSON, "").orEmpty()
+        val selected = prefs.getString(KEY_SELECTED_AGENT_ID, null)
+        val updatedAt = prefs.getLong(KEY_AGENTS_UPDATED_AT, 0L)
+        val agents = CodecRosterParser.parseAgentsJson(rawJson)
+        val resolvedId = agents.getOrNull(CodecRosterParser.resolveSelectedAgentIndex(agents, selected))?.id
+        _state.update {
+            it.copy(
+                agents = agents,
+                selectedAgentId = resolvedId,
+                lastSyncedAtMs = updatedAt,
+            )
+        }
+    }
+
+    fun applyRoster(context: Context, agentsJson: String, updatedAtMs: Long = System.currentTimeMillis()): Boolean {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val prevUpdated = prefs.getLong(KEY_AGENTS_UPDATED_AT, 0L)
+        if (updatedAtMs < prevUpdated) {
+            return false
+        }
+        val agents = CodecRosterParser.parseAgentsJson(agentsJson)
+        val currentSelected = _state.value.selectedAgentId ?: prefs.getString(KEY_SELECTED_AGENT_ID, null)
+        val resolvedId = agents.getOrNull(CodecRosterParser.resolveSelectedAgentIndex(agents, currentSelected))?.id
+        prefs.edit()
+            .putString(KEY_AGENTS_JSON, CodecRosterParser.toAgentsJson(agents))
+            .putString(KEY_SELECTED_AGENT_ID, resolvedId)
+            .putLong(KEY_AGENTS_UPDATED_AT, updatedAtMs)
+            .apply()
+        WearPortraitCache.prune(context, agents.map { it.id }.toSet())
+        _state.update {
+            it.copy(
+                agents = agents,
+                selectedAgentId = resolvedId,
+                lastSyncedAtMs = updatedAtMs,
+            )
+        }
+        return true
+    }
+
+    fun selectAgent(context: Context, agentId: String) {
+        val current = _state.value
+        if (current.agents.none { it.id == agentId }) return
+        if (current.selectedAgentId == agentId) return
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_SELECTED_AGENT_ID, agentId)
+            .apply()
+        _state.update {
+            it.copy(
+                selectedAgentId = agentId,
+                staticBurstNonce = it.staticBurstNonce + 1,
+                errorMessage = null,
+            )
+        }
+    }
+
+    fun stepAgent(context: Context, delta: Int) {
+        val current = _state.value
+        if (current.agents.size <= 1) return
+        val nextIdx = CodecRosterParser.stepAgentIndex(current.selectedIndex, delta, current.agents.size)
+        val target = current.agents.getOrNull(nextIdx) ?: return
+        selectAgent(context, target.id)
+    }
+
+    fun onAvatarCached() {
+        _state.update { it.copy(avatarRevision = it.avatarRevision + 1) }
+    }
+
+    fun setPassivePaused(paused: Boolean) {
+        _state.update { it.copy(passivePausedForCodec = paused) }
+    }
+
+    fun beginListening(turnId: String, agentId: String, passivePaused: Boolean) {
+        _state.update {
+            it.copy(
+                selectedAgentId = agentId,
+                turnState = CodecTurnState.LISTENING,
+                activeTurnId = turnId,
+                awaitingAudioTurnId = null,
+                listeningStartedAtMs = System.currentTimeMillis(),
+                amplitude = 0.08f,
+                amplitudeHistory = List(CodecUiState.AMPLITUDE_HISTORY_SIZE) { 0f },
+                transcript = "",
+                statusText = "Transmitting...",
+                captionText = "",
+                errorMessage = null,
+                passivePausedForCodec = passivePaused,
+                staticBurstNonce = it.staticBurstNonce + 1,
+            )
+        }
+    }
+
+    fun updateAmplitude(level: Float) {
+        _state.update {
+            it.copy(
+                amplitude = level.coerceIn(0f, 1f),
+                amplitudeHistory = CodecTurnReducer.pushAmplitude(it.amplitudeHistory, level),
+            )
+        }
+    }
+
+    fun onAudioUploading(turnId: String) {
+        _state.update {
+            if (it.activeTurnId != turnId) return@update it
+            it.copy(
+                turnState = CodecTurnState.CONNECTING,
+                amplitude = 0f,
+                statusText = "Opening Codec...",
+                staticBurstNonce = it.staticBurstNonce + 1,
+            )
+        }
+    }
+
+    fun applyTurnEvent(event: CodecTurnEvent) {
+        _state.update { CodecTurnReducer.applyTurnEvent(it, event) }
+    }
+
+    fun onPlaybackStarted(turnId: String): Boolean {
+        var accepted = false
+        _state.update {
+            val matches = it.activeTurnId == turnId || it.awaitingAudioTurnId == turnId
+            if (!matches) return@update it
+            accepted = true
+            it.copy(
+                turnState = CodecTurnState.SPEAKING,
+                activeTurnId = turnId,
+                awaitingAudioTurnId = null,
+                statusText = "",
+                errorMessage = null,
+            )
+        }
+        return accepted
+    }
+
+    fun onPlaybackFinished(turnId: String) {
+        _state.update {
+            if (it.activeTurnId != null && it.activeTurnId != turnId) return@update it
+            it.copy(
+                turnState = CodecTurnState.IDLE,
+                activeTurnId = null,
+                awaitingAudioTurnId = null,
+                amplitude = 0f,
+                amplitudeHistory = List(CodecUiState.AMPLITUDE_HISTORY_SIZE) { 0f },
+                statusText = "",
+                passivePausedForCodec = false,
+            )
+        }
+    }
+
+    fun onTurnError(turnId: String?, message: String) {
+        _state.update {
+            if (turnId != null && it.activeTurnId != null && it.activeTurnId != turnId) {
+                return@update it
+            }
+            it.copy(
+                turnState = CodecTurnState.ERROR,
+                activeTurnId = null,
+                awaitingAudioTurnId = null,
+                amplitude = 0f,
+                amplitudeHistory = List(CodecUiState.AMPLITUDE_HISTORY_SIZE) { 0f },
+                statusText = "",
+                errorMessage = message,
+                passivePausedForCodec = false,
+            )
+        }
+    }
+
+    fun resetToIdle(clearCaption: Boolean = false) {
+        _state.update {
+            it.copy(
+                turnState = CodecTurnState.IDLE,
+                activeTurnId = null,
+                awaitingAudioTurnId = null,
+                amplitude = 0f,
+                amplitudeHistory = List(CodecUiState.AMPLITUDE_HISTORY_SIZE) { 0f },
+                statusText = "",
+                errorMessage = null,
+                captionText = if (clearCaption) "" else it.captionText,
+                passivePausedForCodec = false,
+            )
+        }
+    }
+}

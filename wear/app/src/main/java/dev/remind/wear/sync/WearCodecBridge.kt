@@ -1,0 +1,459 @@
+package dev.remind.wear.sync
+
+import android.content.Context
+import android.net.Uri
+import android.util.Log
+import com.google.android.gms.wearable.Asset
+import com.google.android.gms.wearable.ChannelClient
+import com.google.android.gms.wearable.DataMap
+import com.google.android.gms.wearable.DataMapItem
+import com.google.android.gms.wearable.Wearable
+import dev.remind.wear.audio.CodecAudioPlayer
+import dev.remind.wear.audio.CodecAudioRecorder
+import dev.remind.wear.audio.RecordedUtterance
+import dev.remind.wear.audio.WearRecorderService
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileInputStream
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+
+object WearCodecBridge {
+    private const val TAG = "RemindWearCodec"
+
+    const val PATH_CODEC_AGENTS_DATA = "/remind/codec/agents"
+    const val PATH_CODEC_AVATAR_DATA_PREFIX = "/remind/codec/avatar/"
+    const val PATH_CODEC_SYNC_REQUEST = "/remind/codec/sync-request"
+    const val PATH_CODEC_TURN_AUDIO_PREFIX = "/remind/codec/turn-audio/"
+    const val PATH_CODEC_TURN_EVENT = "/remind/codec/turn-event"
+    const val PATH_CODEC_TURN_CANCEL = "/remind/codec/turn-cancel"
+    const val PATH_CODEC_REPLY_AUDIO_PREFIX = "/remind/codec/reply-audio/"
+
+    private const val TURN_TIMEOUT_MS = 90_000L
+    private const val MAX_AVATAR_READ_BYTES = 512 * 1024
+
+    data class ReplyAudioMeta(
+        val turnId: String,
+        val ext: String,
+    )
+
+    private data class PendingReplyReceive(
+        val meta: ReplyAudioMeta,
+        val partFile: File,
+    )
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val pendingReplies = ConcurrentHashMap<String, PendingReplyReceive>()
+    private val passiveGateHeld = AtomicBoolean(false)
+
+    @Volatile
+    private var activeRecorder: CodecAudioRecorder? = null
+    @Volatile
+    private var activePlayer: CodecAudioPlayer? = null
+    @Volatile
+    private var turnTimeoutJob: Job? = null
+
+    fun parseReplyAudioPath(path: String): ReplyAudioMeta? {
+        if (!path.startsWith(PATH_CODEC_REPLY_AUDIO_PREFIX)) return null
+        val tail = path.removePrefix(PATH_CODEC_REPLY_AUDIO_PREFIX)
+        val parts = tail.split('/')
+        if (parts.size != 2) return null
+        val turnId = parts[0].trim()
+        val ext = parts[1].trim().lowercase()
+        if (!CodecRosterParser.isValidId(turnId)) return null
+        if (ext != "mp3" && ext != "wav" && ext != "ogg") return null
+        return ReplyAudioMeta(turnId = turnId, ext = ext)
+    }
+
+    fun buildTurnAudioPath(turnId: String, agentId: String, ext: String): String =
+        "$PATH_CODEC_TURN_AUDIO_PREFIX$turnId/$agentId/$ext"
+
+    fun launchSyncAgents(context: Context) {
+        val appContext = context.applicationContext
+        scope.launch {
+            hydrateFromDataClient(appContext)
+            requestAgentSyncFromPhone(appContext)
+        }
+    }
+
+    private suspend fun hydrateFromDataClient(context: Context) = withContext(Dispatchers.IO) {
+        try {
+            val items = Wearable.getDataClient(context).dataItems.await()
+            try {
+                for (item in items) {
+                    val path = item.uri.path ?: continue
+                    if (path == PATH_CODEC_AGENTS_DATA || path.startsWith(PATH_CODEC_AVATAR_DATA_PREFIX)) {
+                        val map = DataMapItem.fromDataItem(item).dataMap
+                        handleDataMap(context, path, map)
+                    }
+                }
+            } finally {
+                items.release()
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "hydrateFromDataClient failed: ${t.message}")
+        }
+    }
+
+    private suspend fun requestAgentSyncFromPhone(context: Context) = withContext(Dispatchers.IO) {
+        val phone = WearSyncManager.refreshPhoneConnection(context) ?: return@withContext
+        try {
+            Wearable.getMessageClient(context)
+                .sendMessage(phone.id, PATH_CODEC_SYNC_REQUEST, ByteArray(0))
+                .await()
+        } catch (t: Throwable) {
+            Log.w(TAG, "requestAgentSyncFromPhone failed: ${t.message}")
+        }
+    }
+
+    fun launchHandleDataMap(context: Context, path: String, dataMap: DataMap) {
+        val appContext = context.applicationContext
+        scope.launch { handleDataMap(appContext, path, dataMap) }
+    }
+
+    suspend fun handleDataMap(context: Context, path: String, dataMap: DataMap) = withContext(Dispatchers.IO) {
+        when {
+            path == PATH_CODEC_AGENTS_DATA -> {
+                val json = dataMap.getString("agentsJson").orEmpty()
+                val updatedAt = dataMap.getLong("updatedAtMs", System.currentTimeMillis())
+                WearCodecStore.applyRoster(context, json, updatedAt)
+            }
+            path.startsWith(PATH_CODEC_AVATAR_DATA_PREFIX) -> {
+                val agentId = path.removePrefix(PATH_CODEC_AVATAR_DATA_PREFIX).trim()
+                if (!CodecRosterParser.isValidId(agentId)) return@withContext
+                val avatarHash = dataMap.getString("avatarHash").orEmpty().trim()
+                val asset: Asset = dataMap.getAsset("avatarAsset") ?: return@withContext
+                val dir = WearPortraitCache.cacheDir(context)
+                if (avatarHash.isNotEmpty() &&
+                    WearPortraitCache.readHash(dir, agentId) == avatarHash &&
+                    WearPortraitCache.avatarFile(dir, agentId)?.isFile == true
+                ) {
+                    return@withContext
+                }
+                val pngBytes = readAssetBytes(context, asset) ?: return@withContext
+                if (WearPortraitCache.save(context, agentId, pngBytes, avatarHash)) {
+                    WearCodecStore.onAvatarCached()
+                }
+            }
+        }
+    }
+
+    private suspend fun readAssetBytes(context: Context, asset: Asset): ByteArray? = withContext(Dispatchers.IO) {
+        try {
+            val fdResult = Wearable.getDataClient(context).getFdForAsset(asset).await()
+            fdResult.inputStream.use { input ->
+                val out = ByteArrayOutputStream()
+                val buf = ByteArray(8 * 1024)
+                var total = 0
+                while (true) {
+                    val read = input.read(buf)
+                    if (read <= 0) break
+                    total += read
+                    if (total > MAX_AVATAR_READ_BYTES) {
+                        Log.w(TAG, "Avatar asset exceeded size cap")
+                        return@withContext null
+                    }
+                    out.write(buf, 0, read)
+                }
+                out.toByteArray()
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "Failed reading avatar asset: ${t.message}")
+            null
+        }
+    }
+
+    fun startPushToTalk(context: Context) {
+        val appContext = context.applicationContext
+        val agent = WearCodecStore.state.value.activeAgent
+        if (agent == null) {
+            WearCodecStore.onTurnError(null, "No agent configured on phone")
+            launchSyncAgents(appContext)
+            return
+        }
+        val currentState = WearCodecStore.state.value.turnState
+        if (currentState == CodecTurnState.LISTENING) return
+
+        stopPlaybackAndCancelInternal(appContext, notifyPhone = true)
+
+        scope.launch {
+            val pausedPassive = acquirePassiveGate()
+            val turnId = "turn_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(8)}"
+            val recorder = CodecAudioRecorder(appContext)
+            activeRecorder = recorder
+            WearCodecStore.beginListening(turnId, agent.id, passivePaused = pausedPassive)
+
+            val started = recorder.start(
+                turnId = turnId,
+                onAmplitude = { level -> WearCodecStore.updateAmplitude(level) },
+                onAutoStopped = { utterance ->
+                    scope.launch {
+                        submitUtterance(appContext, turnId, agent.id, utterance)
+                    }
+                },
+            )
+            if (!started) {
+                activeRecorder = null
+                releasePassiveGate()
+                WearCodecStore.onTurnError(turnId, "Watch mic busy or unavailable")
+            }
+        }
+    }
+
+    fun finishPushToTalk(context: Context) {
+        val appContext = context.applicationContext
+        val state = WearCodecStore.state.value
+        val turnId = state.activeTurnId ?: return
+        val agentId = state.activeAgent?.id ?: return
+        val recorder = activeRecorder ?: return
+        if (state.turnState != CodecTurnState.LISTENING) return
+
+        scope.launch {
+            val utterance = recorder.stop()
+            if (activeRecorder === recorder) {
+                activeRecorder = null
+            }
+            submitUtterance(appContext, turnId, agentId, utterance)
+        }
+    }
+
+    fun cancelActiveTurn(context: Context) {
+        val appContext = context.applicationContext
+        stopPlaybackAndCancelInternal(appContext, notifyPhone = true)
+        WearCodecStore.resetToIdle(clearCaption = false)
+    }
+
+    fun onCodecScreenClosed(context: Context) {
+        val appContext = context.applicationContext
+        stopPlaybackAndCancelInternal(appContext, notifyPhone = true)
+        WearCodecStore.resetToIdle(clearCaption = false)
+    }
+
+    private fun stopPlaybackAndCancelInternal(context: Context, notifyPhone: Boolean) {
+        val prevTurnId = WearCodecStore.state.value.activeTurnId
+        turnTimeoutJob?.cancel()
+        turnTimeoutJob = null
+        activeRecorder?.cancel()
+        activeRecorder = null
+        activePlayer?.stop()
+        releasePassiveGate()
+        if (notifyPhone && prevTurnId != null) {
+            scope.launch {
+                val phone = WearSyncManager.refreshPhoneConnection(context) ?: return@launch
+                val payload = JSONObject().put("turnId", prevTurnId).toString().toByteArray(Charsets.UTF_8)
+                try {
+                    Wearable.getMessageClient(context)
+                        .sendMessage(phone.id, PATH_CODEC_TURN_CANCEL, payload)
+                        .await()
+                } catch (_: Throwable) {
+                }
+            }
+        }
+    }
+
+    private suspend fun submitUtterance(
+        context: Context,
+        turnId: String,
+        agentId: String,
+        utterance: RecordedUtterance?,
+    ) {
+        if (WearCodecStore.state.value.activeTurnId != turnId) {
+            utterance?.file?.delete()
+            return
+        }
+        if (utterance == null || !utterance.file.isFile || utterance.file.length() <= 0L) {
+            releasePassiveGate()
+            WearCodecStore.resetToIdle(clearCaption = false)
+            return
+        }
+
+        WearCodecStore.onAudioUploading(turnId)
+        val phone = WearSyncManager.refreshPhoneConnection(context)
+        if (phone == null) {
+            utterance.file.delete()
+            releasePassiveGate()
+            WearCodecStore.onTurnError(turnId, "Phone not connected")
+            return
+        }
+
+        val sent = streamFileOverChannel(
+            context = context,
+            nodeId = phone.id,
+            path = buildTurnAudioPath(turnId, agentId, utterance.ext),
+            file = utterance.file,
+        )
+        utterance.file.delete()
+
+        if (!sent) {
+            releasePassiveGate()
+            WearCodecStore.onTurnError(turnId, "Failed sending audio to phone")
+            return
+        }
+
+        startTurnTimeout(turnId)
+    }
+
+    private suspend fun streamFileOverChannel(
+        context: Context,
+        nodeId: String,
+        path: String,
+        file: File,
+    ): Boolean = withContext(Dispatchers.IO) {
+        val channelClient = Wearable.getChannelClient(context)
+        val channel = try {
+            channelClient.openChannel(nodeId, path).await()
+        } catch (t: Throwable) {
+            Log.w(TAG, "openChannel failed ($path): ${t.message}")
+            return@withContext false
+        }
+        try {
+            val out = channelClient.getOutputStream(channel).await()
+            out.use { stream ->
+                FileInputStream(file).use { input ->
+                    val buf = ByteArray(16 * 1024)
+                    while (true) {
+                        val read = input.read(buf)
+                        if (read <= 0) break
+                        stream.write(buf, 0, read)
+                    }
+                    stream.flush()
+                }
+            }
+            true
+        } catch (t: Throwable) {
+            Log.w(TAG, "streamFileOverChannel failed ($path): ${t.message}")
+            false
+        } finally {
+            try {
+                channelClient.close(channel).await()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun startTurnTimeout(turnId: String) {
+        turnTimeoutJob?.cancel()
+        turnTimeoutJob = scope.launch {
+            delay(TURN_TIMEOUT_MS)
+            if (WearCodecStore.state.value.activeTurnId == turnId) {
+                releasePassiveGate()
+                WearCodecStore.onTurnError(turnId, "Codec link timed out")
+            }
+        }
+    }
+
+    fun handleIncomingTurnEvent(context: Context, payloadJson: String) {
+        val event = CodecRosterParser.parseTurnEvent(payloadJson) ?: return
+        WearCodecStore.applyTurnEvent(event)
+        when (event.event) {
+            "done" -> {
+                if (!event.hasAudio) {
+                    turnTimeoutJob?.cancel()
+                    turnTimeoutJob = null
+                    releasePassiveGate()
+                }
+            }
+            "error" -> {
+                turnTimeoutJob?.cancel()
+                turnTimeoutJob = null
+                releasePassiveGate()
+            }
+        }
+    }
+
+    fun onReplyChannelOpened(context: Context, channel: ChannelClient.Channel): Boolean {
+        val meta = parseReplyAudioPath(channel.path) ?: return false
+        val appContext = context.applicationContext
+        val dir = File(appContext.cacheDir, "codec_replies").apply { mkdirs() }
+        val partFile = File(dir, "${meta.turnId}.${System.nanoTime()}.${meta.ext}")
+        val key = "${channel.nodeId}|${channel.path}"
+        pendingReplies.put(key, PendingReplyReceive(meta, partFile))?.partFile?.delete()
+
+        val channelClient = Wearable.getChannelClient(appContext)
+        channelClient.receiveFile(channel, Uri.fromFile(partFile), false)
+            .addOnFailureListener { e ->
+                Log.w(TAG, "receiveFile failed for reply ${meta.turnId}: ${e.message}")
+                pendingReplies.remove(key)?.partFile?.delete()
+                partFile.delete()
+                channelClient.close(channel)
+            }
+        return true
+    }
+
+    fun onReplyInputClosed(context: Context, channel: ChannelClient.Channel, closeReason: Int): Boolean {
+        val key = "${channel.nodeId}|${channel.path}"
+        val pending = pendingReplies.remove(key) ?: return false
+        val appContext = context.applicationContext
+        Wearable.getChannelClient(appContext).close(channel)
+
+        if (closeReason != ChannelClient.ChannelCallback.CLOSE_REASON_NORMAL ||
+            !pending.partFile.isFile ||
+            pending.partFile.length() <= 0L
+        ) {
+            pending.partFile.delete()
+            if (WearCodecStore.state.value.activeTurnId == pending.meta.turnId) {
+                turnTimeoutJob?.cancel()
+                releasePassiveGate()
+                WearCodecStore.onPlaybackFinished(pending.meta.turnId)
+            }
+            return true
+        }
+
+        playReplyAudio(appContext, pending.meta.turnId, pending.partFile)
+        return true
+    }
+
+    fun onReplyChannelClosed(channel: ChannelClient.Channel): Boolean {
+        val key = "${channel.nodeId}|${channel.path}"
+        val pending = pendingReplies.remove(key) ?: return false
+        pending.partFile.delete()
+        return true
+    }
+
+    private fun playReplyAudio(context: Context, turnId: String, audioFile: File) {
+        if (!WearCodecStore.onPlaybackStarted(turnId)) {
+            audioFile.delete()
+            return
+        }
+        turnTimeoutJob?.cancel()
+        turnTimeoutJob = null
+
+        val player = activePlayer ?: CodecAudioPlayer(context.applicationContext).also { activePlayer = it }
+        player.play(
+            audioFile = audioFile,
+            onAmplitude = { level -> WearCodecStore.updateAmplitude(level) },
+            onCompleted = {
+                releasePassiveGate()
+                WearCodecStore.onPlaybackFinished(turnId)
+            },
+            onError = { err ->
+                releasePassiveGate()
+                WearCodecStore.onTurnError(turnId, err)
+            },
+        )
+    }
+
+    private fun acquirePassiveGate(): Boolean {
+        if (passiveGateHeld.getAndSet(true)) {
+            return WearCodecStore.state.value.passivePausedForCodec
+        }
+        return WearRecorderService.pauseForCodec()
+    }
+
+    private fun releasePassiveGate() {
+        if (passiveGateHeld.getAndSet(false)) {
+            WearRecorderService.resumeAfterCodec()
+        }
+        WearCodecStore.setPassivePaused(false)
+    }
+}
