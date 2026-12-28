@@ -17,6 +17,7 @@ Self-hosted personal memory backend, Android client (**reMIND**), and Wear OS wa
 | **Android app (`reMIND`)** | `mobile/`, `scripts/build-android.sh` | Self-hosted Android client with runtime server URL, native auth, Android Device Calendar sync, on-device Whisper STT option, Omi BLE pendant support, and multi-device recording switcher |
 | **Wear OS companion** | `wear/`, `scripts/build-wear.sh` | Standalone Wear OS 3-6 watch recorder with Silero VAD v5, local Opus flash queue, charging-only upload toggle, and Bluetooth DataLayer sync ([docs/WEAR_OS.md](docs/WEAR_OS.md)) |
 | **MCP server** | `/v1/mcp`, [docs/MCP.md](docs/MCP.md) | Built-in Streamable HTTP MCP server with per-agent granular CRUD/speaker/triage scopes, permission presets, and `dry_run` previews |
+| **External agents** | `/v1/external-agents`, [docs/AGENTS.md](docs/AGENTS.md) | Route Ask-Agent chat and voice turns to OpenAI-compatible SSE servers or custom reMIND Agent Contract adapters (`scripts/mock-agent-server.py`) with 3-step per-agent TTS |
 | **Hardware overlays** | `docker-compose.gpu.yml`, `docker-compose.mlx.yml` | Optional Linux NVIDIA CUDA ([docs/GPU.md](docs/GPU.md)) and Apple Silicon Metal host-bridge ([docs/APPLE_SILICON.md](docs/APPLE_SILICON.md)) acceleration |
 
 ## Architecture
