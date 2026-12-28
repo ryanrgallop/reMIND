@@ -1,0 +1,3273 @@
+From 4acf8df337f4263e2e0290010bbff8817ec7df27 Mon Sep 17 00:00:00 2001
+From: Ryan Gallop <9015722+rrgallop@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 14:24:51 -0800
+Subject: [PATCH] feat(mobile): add Ask-Agent pill, chat agent switcher, and
+ Settings -> Agents UI
+
+---
+ app/lib/backend/http/api/external_agents.dart | 146 +++
+ app/lib/backend/http/api/messages.dart        |  21 +-
+ app/lib/backend/schema/external_agent.dart    | 411 ++++++++
+ app/lib/main.dart                             |  13 +-
+ app/lib/pages/chat/page.dart                  |  17 +-
+ app/lib/pages/chat/widgets/chat_chrome.dart   |  99 +-
+ .../pages/settings/external_agents_page.dart  | 951 ++++++++++++++++++
+ app/lib/pages/settings/settings_drawer.dart   |  26 +
+ .../providers/external_agents_provider.dart   | 273 +++++
+ app/lib/providers/message_provider.dart       |  49 +-
+ .../ui/selfhost/external_agent_widgets.dart   | 285 ++++++
+ app/lib/utils/auth/clear_user_state.dart      |   2 +
+ app/lib/widgets/conversation_bottom_bar.dart  |  44 +-
+ app/lib/widgets/home_bottom_bar.dart          |  51 +-
+ .../unit/external_agents_provider_test.dart   | 251 +++++
+ app/test/widgets/external_agents_ui_test.dart | 273 +++++
+ 16 files changed, 2867 insertions(+), 45 deletions(-)
+ create mode 100644 app/lib/backend/http/api/external_agents.dart
+ create mode 100644 app/lib/backend/schema/external_agent.dart
+ create mode 100644 app/lib/pages/settings/external_agents_page.dart
+ create mode 100644 app/lib/providers/external_agents_provider.dart
+ create mode 100644 app/lib/ui/selfhost/external_agent_widgets.dart
+ create mode 100644 app/test/unit/external_agents_provider_test.dart
+ create mode 100644 app/test/widgets/external_agents_ui_test.dart
+
+diff --git a/app/lib/backend/http/api/external_agents.dart b/app/lib/backend/http/api/external_agents.dart
+new file mode 100644
+index 0000000000..e68b953d10
+--- /dev/null
++++ b/app/lib/backend/http/api/external_agents.dart
+@@ -0,0 +1,146 @@
++import 'dart:convert';
++
++import 'package:http/http.dart' as http;
++
++import 'package:omi/backend/http/shared.dart';
++import 'package:omi/backend/schema/external_agent.dart';
++import 'package:omi/env/env.dart';
++
++class ExternalAgentApiException implements Exception {
++  const ExternalAgentApiException(this.message, {this.statusCode});
++
++  final String message;
++  final int? statusCode;
++
++  @override
++  String toString() => message;
++}
++
++class ExternalAgentsApi {
++  static String get _baseUrl => '${Env.apiBaseUrl}v1/external-agents';
++
++  static Future<List<ExternalAgent>> listAgents({bool refresh = false}) async {
++    final response = await makeApiCall(
++      url: '$_baseUrl?refresh=$refresh',
++      headers: const {},
++      body: '',
++      method: 'GET',
++      timeout: const Duration(seconds: 15),
++    );
++    if (response == null) {
++      throw const ExternalAgentApiException('Could not reach server');
++    }
++    if (response.statusCode == 200) {
++      final decoded = jsonDecode(utf8.decode(response.bodyBytes));
++      if (decoded is List) {
++        return decoded
++            .whereType<Map<String, dynamic>>()
++            .map(ExternalAgent.fromJson)
++            .where((a) => a.id.isNotEmpty)
++            .toList();
++      }
++      return const [];
++    }
++    throw ExternalAgentApiException(_extractError(response, 'Failed to load agents'), statusCode: response.statusCode);
++  }
++
++  static Future<ExternalAgent> createAgent(ExternalAgentCreatePayload payload) async {
++    final response = await makeApiCall(
++      url: _baseUrl,
++      headers: const {},
++      body: jsonEncode(payload.toJson()),
++      method: 'POST',
++      timeout: const Duration(seconds: 20),
++      retries: 0,
++    );
++    if (response == null) {
++      throw const ExternalAgentApiException('Could not reach server');
++    }
++    if (response.statusCode == 201 || response.statusCode == 200) {
++      final decoded = jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>;
++      return ExternalAgent.fromJson(decoded);
++    }
++    throw ExternalAgentApiException(_extractError(response, 'Failed to add agent'), statusCode: response.statusCode);
++  }
++
++  static Future<ExternalAgent> updateAgent(String agentId, ExternalAgentUpdatePayload payload) async {
++    final encodedId = Uri.encodeComponent(agentId);
++    final response = await makeApiCall(
++      url: '$_baseUrl/$encodedId',
++      headers: const {},
++      body: jsonEncode(payload.toJson()),
++      method: 'PATCH',
++      timeout: const Duration(seconds: 20),
++      retries: 0,
++    );
++    if (response == null) {
++      throw const ExternalAgentApiException('Could not reach server');
++    }
++    if (response.statusCode == 200) {
++      final decoded = jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>;
++      return ExternalAgent.fromJson(decoded);
++    }
++    throw ExternalAgentApiException(_extractError(response, 'Failed to update agent'), statusCode: response.statusCode);
++  }
++
++  static Future<void> deleteAgent(String agentId) async {
++    final encodedId = Uri.encodeComponent(agentId);
++    final response = await makeApiCall(
++      url: '$_baseUrl/$encodedId',
++      headers: const {},
++      body: '',
++      method: 'DELETE',
++      timeout: const Duration(seconds: 15),
++      retries: 0,
++    );
++    if (response == null) {
++      throw const ExternalAgentApiException('Could not reach server');
++    }
++    if (response.statusCode == 204 || response.statusCode == 200) {
++      return;
++    }
++    throw ExternalAgentApiException(_extractError(response, 'Failed to delete agent'), statusCode: response.statusCode);
++  }
++
++  static Future<ExternalAgentTestResult> testAgent(String agentId) async {
++    final encodedId = Uri.encodeComponent(agentId);
++    final response = await makeApiCall(
++      url: '$_baseUrl/$encodedId/test',
++      headers: const {},
++      body: '{}',
++      method: 'POST',
++      timeout: const Duration(seconds: 20),
++      retries: 0,
++    );
++    if (response == null) {
++      throw const ExternalAgentApiException('Could not reach server');
++    }
++    if (response.statusCode == 200) {
++      final decoded = jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>;
++      return ExternalAgentTestResult.fromJson(decoded);
++    }
++    throw ExternalAgentApiException(_extractError(response, 'Failed to test agent'), statusCode: response.statusCode);
++  }
++
++  static String _extractError(http.Response response, String fallback) {
++    try {
++      final decoded = jsonDecode(utf8.decode(response.bodyBytes));
++      if (decoded is Map<String, dynamic>) {
++        final detail = decoded['detail'];
++        if (detail is String && detail.trim().isNotEmpty) {
++          return detail.trim();
++        }
++        if (detail is List && detail.isNotEmpty) {
++          final first = detail.first;
++          if (first is Map<String, dynamic>) {
++            final msg = first['msg'];
++            if (msg is String && msg.trim().isNotEmpty) {
++              return msg.trim();
++            }
++          }
++        }
++      }
++    } catch (_) {}
++    return '$fallback (HTTP ${response.statusCode})';
++  }
++}
+diff --git a/app/lib/backend/http/api/messages.dart b/app/lib/backend/http/api/messages.dart
+index d1cb08af06..f8ec894f91 100644
+--- a/app/lib/backend/http/api/messages.dart
++++ b/app/lib/backend/http/api/messages.dart
+@@ -261,6 +261,8 @@ Stream<ServerMessageChunk> sendMessageStreamServer(
+   List<String>? filesId,
+   ChatPageContext? context,
+   String? chatSessionId,
++  String? externalAgentId,
++  String? threadMode,
+   ApiStreamingSeams? seams,
+   Future<void>? cancelSignal,
+ }) async* {
+@@ -287,6 +289,8 @@ Stream<ServerMessageChunk> sendMessageStreamServer(
+     'device_tools': await dispatcher.declaredToolNames(),
+     if (deviceTimeZone != null) 'time_zone': deviceTimeZone,
+     if (context != null) 'context': context.toJson(),
++    if (externalAgentId != null && externalAgentId.isNotEmpty) 'external_agent_id': externalAgentId,
++    if (threadMode != null && threadMode.isNotEmpty) 'thread_mode': threadMode,
+   };
+ 
+   await for (var line in makeStreamingApiCall(
+@@ -335,14 +339,25 @@ Future<ServerMessage> getInitialAppMessage(String? appId) {
+   });
+ }
+ 
+-Stream<ServerMessageChunk> sendVoiceMessageStreamServer(List<File> files,
+-    {String? language, ApiStreamingSeams? seams, Future<void>? abort}) async* {
++Stream<ServerMessageChunk> sendVoiceMessageStreamServer(
++  List<File> files, {
++  String? language,
++  String? externalAgentId,
++  String? threadMode,
++  ApiStreamingSeams? seams,
++  Future<void>? abort,
++}) async* {
+   var messageId = "1000"; // Default new message
++  final fields = <String, String>{
++    if (language != null) 'language': language,
++    if (externalAgentId != null && externalAgentId.isNotEmpty) 'external_agent_id': externalAgentId,
++    if (threadMode != null && threadMode.isNotEmpty) 'thread_mode': threadMode,
++  };
+ 
+   await for (var line in makeMultipartStreamingApiCall(
+     url: '${Env.apiBaseUrl}v2/voice-messages',
+     files: files,
+-    fields: language != null ? {'language': language} : {},
++    fields: fields,
+     seams: seams,
+     abort: abort,
+   )) {
+diff --git a/app/lib/backend/schema/external_agent.dart b/app/lib/backend/schema/external_agent.dart
+new file mode 100644
+index 0000000000..5fd64bd27d
+--- /dev/null
++++ b/app/lib/backend/schema/external_agent.dart
+@@ -0,0 +1,411 @@
++import 'package:flutter/foundation.dart';
++
++const String kBuiltinExternalAgentSelector = 'builtin';
++
++enum ExternalAgentAdapter {
++  openai('openai', 'OpenAI-compatible'),
++  remindAgent('remind_agent', 'reMIND Agent');
++
++  const ExternalAgentAdapter(this.wireValue, this.label);
++
++  final String wireValue;
++  final String label;
++
++  static ExternalAgentAdapter fromWire(String? raw) {
++    final normalized = (raw ?? '').trim().toLowerCase().replaceAll('-', '_');
++    return switch (normalized) {
++      'remind_agent' => ExternalAgentAdapter.remindAgent,
++      _ => ExternalAgentAdapter.openai,
++    };
++  }
++}
++
++enum ExternalAgentThreadMode {
++  main('main', 'Main', 'Reuse one continuous thread for this agent across phone and watch.'),
++  dedicated('dedicated', 'Dedicated', 'Keep a separate agent thread per reMIND chat session.'),
++  fresh('new', 'New', 'Start a fresh thread on each turn.');
++
++  const ExternalAgentThreadMode(this.wireValue, this.label, this.description);
++
++  final String wireValue;
++  final String label;
++  final String description;
++
++  static ExternalAgentThreadMode fromWire(String? raw) {
++    final normalized = (raw ?? '').trim().toLowerCase();
++    return switch (normalized) {
++      'dedicated' => ExternalAgentThreadMode.dedicated,
++      'new' => ExternalAgentThreadMode.fresh,
++      _ => ExternalAgentThreadMode.main,
++    };
++  }
++}
++
++String? validateExternalAgentUrl(String? raw, {required String fieldLabel, bool requiredField = true}) {
++  final cleaned = (raw ?? '').trim();
++  if (cleaned.isEmpty) {
++    return requiredField ? '$fieldLabel is required' : null;
++  }
++  final uri = Uri.tryParse(cleaned);
++  if (uri == null || !uri.hasScheme || (uri.scheme != 'http' && uri.scheme != 'https')) {
++    return '$fieldLabel must start with http:// or https://';
++  }
++  if (uri.host.isEmpty) {
++    return '$fieldLabel must include a hostname';
++  }
++  if (uri.userInfo.isNotEmpty) {
++    return '$fieldLabel must not contain embedded credentials';
++  }
++  return null;
++}
++
++@immutable
++class ExternalAgentDiscoveredMetadata {
++  const ExternalAgentDiscoveredMetadata({
++    this.chat = true,
++    this.streaming = true,
++    this.nativeTts = false,
++    this.threads = false,
++    this.approvals = false,
++    this.displayName,
++    this.avatarUrl,
++    this.voiceId,
++    this.features = const ['chat'],
++    this.source = 'default',
++    this.reachable,
++    this.discoveredAt,
++    this.error,
++  });
++
++  final bool chat;
++  final bool streaming;
++  final bool nativeTts;
++  final bool threads;
++  final bool approvals;
++  final String? displayName;
++  final String? avatarUrl;
++  final String? voiceId;
++  final List<String> features;
++  final String source;
++  final bool? reachable;
++  final DateTime? discoveredAt;
++  final String? error;
++
++  factory ExternalAgentDiscoveredMetadata.fromJson(Map<String, dynamic>? json) {
++    if (json == null) return const ExternalAgentDiscoveredMetadata();
++    final rawFeatures = json['features'];
++    final features = rawFeatures is List
++        ? rawFeatures.whereType<String>().where((f) => f.trim().isNotEmpty).toList()
++        : const <String>['chat'];
++    final rawDiscoveredAt = json['discovered_at'];
++    return ExternalAgentDiscoveredMetadata(
++      chat: json['chat'] as bool? ?? true,
++      streaming: json['streaming'] as bool? ?? true,
++      nativeTts: json['native_tts'] as bool? ?? false,
++      threads: json['threads'] as bool? ?? false,
++      approvals: json['approvals'] as bool? ?? false,
++      displayName: _nonEmptyString(json['display_name']),
++      avatarUrl: _nonEmptyString(json['avatar_url']),
++      voiceId: _nonEmptyString(json['voice_id']),
++      features: features.isEmpty ? const ['chat'] : features,
++      source: _nonEmptyString(json['source']) ?? 'default',
++      reachable: json['reachable'] as bool?,
++      discoveredAt: rawDiscoveredAt is String ? DateTime.tryParse(rawDiscoveredAt) : null,
++      error: _nonEmptyString(json['error']),
++    );
++  }
++
++  Map<String, dynamic> toJson() => {
++        'chat': chat,
++        'streaming': streaming,
++        'native_tts': nativeTts,
++        'threads': threads,
++        'approvals': approvals,
++        'display_name': displayName,
++        'avatar_url': avatarUrl,
++        'voice_id': voiceId,
++        'features': features,
++        'source': source,
++        'reachable': reachable,
++        'discovered_at': discoveredAt?.toIso8601String(),
++        'error': error,
++      };
++}
++
++@immutable
++class ExternalAgent {
++  const ExternalAgent({
++    required this.id,
++    required this.name,
++    required this.adapter,
++    required this.endpointUrl,
++    this.hasAuthHeader = false,
++    this.model,
++    this.isDefault = false,
++    this.threadMode = ExternalAgentThreadMode.main,
++    this.avatarOverrideUrl,
++    this.voiceOverrideId,
++    this.effectiveAvatarUrl,
++    this.avatarThumbnailPath,
++    this.effectiveVoiceId,
++    this.discovered = const ExternalAgentDiscoveredMetadata(),
++    this.createdAt,
++    this.updatedAt,
++  });
++
++  final String id;
++  final String name;
++  final ExternalAgentAdapter adapter;
++  final String endpointUrl;
++  final bool hasAuthHeader;
++  final String? model;
++  final bool isDefault;
++  final ExternalAgentThreadMode threadMode;
++  final String? avatarOverrideUrl;
++  final String? voiceOverrideId;
++  final String? effectiveAvatarUrl;
++  final String? avatarThumbnailPath;
++  final String? effectiveVoiceId;
++  final ExternalAgentDiscoveredMetadata discovered;
++  final DateTime? createdAt;
++  final DateTime? updatedAt;
++
++  String get displayName => name.trim().isNotEmpty ? name.trim() : (discovered.displayName ?? 'Agent');
++
++  String get initials {
++    final words = displayName.split(RegExp(r'\s+')).where((w) => w.isNotEmpty).toList();
++    if (words.isEmpty) return 'A';
++    if (words.length == 1) {
++      final word = words.first;
++      return word.length >= 2 ? word.substring(0, 2).toUpperCase() : word.toUpperCase();
++    }
++    return '${words[0][0]}${words[1][0]}'.toUpperCase();
++  }
++
++  String? resolvedAvatarUrl(String? apiBaseUrl) {
++    final thumb = avatarThumbnailPath?.trim();
++    if (thumb != null && thumb.isNotEmpty) {
++      if (thumb.startsWith('http://') || thumb.startsWith('https://')) {
++        return thumb;
++      }
++      final base = (apiBaseUrl ?? '').trim();
++      if (base.isNotEmpty) {
++        final normalizedBase = base.endsWith('/') ? base.substring(0, base.length - 1) : base;
++        final normalizedThumb = thumb.startsWith('/') ? thumb : '/$thumb';
++        return '$normalizedBase$normalizedThumb';
++      }
++    }
++    final direct = (effectiveAvatarUrl ?? avatarOverrideUrl ?? discovered.avatarUrl)?.trim();
++    if (direct != null && (direct.startsWith('http://') || direct.startsWith('https://'))) {
++      return direct;
++    }
++    return null;
++  }
++
++  bool usesBackendAvatarProxy(String? apiBaseUrl) {
++    final thumb = avatarThumbnailPath?.trim();
++    if (thumb == null || thumb.isEmpty) return false;
++    return resolvedAvatarUrl(apiBaseUrl) != null;
++  }
++
++  ExternalAgent copyWith({
++    String? name,
++    ExternalAgentAdapter? adapter,
++    String? endpointUrl,
++    bool? hasAuthHeader,
++    String? model,
++    bool? isDefault,
++    ExternalAgentThreadMode? threadMode,
++    String? avatarOverrideUrl,
++    String? voiceOverrideId,
++    String? effectiveAvatarUrl,
++    String? avatarThumbnailPath,
++    String? effectiveVoiceId,
++    ExternalAgentDiscoveredMetadata? discovered,
++    DateTime? createdAt,
++    DateTime? updatedAt,
++  }) {
++    return ExternalAgent(
++      id: id,
++      name: name ?? this.name,
++      adapter: adapter ?? this.adapter,
++      endpointUrl: endpointUrl ?? this.endpointUrl,
++      hasAuthHeader: hasAuthHeader ?? this.hasAuthHeader,
++      model: model ?? this.model,
++      isDefault: isDefault ?? this.isDefault,
++      threadMode: threadMode ?? this.threadMode,
++      avatarOverrideUrl: avatarOverrideUrl ?? this.avatarOverrideUrl,
++      voiceOverrideId: voiceOverrideId ?? this.voiceOverrideId,
++      effectiveAvatarUrl: effectiveAvatarUrl ?? this.effectiveAvatarUrl,
++      avatarThumbnailPath: avatarThumbnailPath ?? this.avatarThumbnailPath,
++      effectiveVoiceId: effectiveVoiceId ?? this.effectiveVoiceId,
++      discovered: discovered ?? this.discovered,
++      createdAt: createdAt ?? this.createdAt,
++      updatedAt: updatedAt ?? this.updatedAt,
++    );
++  }
++
++  factory ExternalAgent.fromJson(Map<String, dynamic> json) {
++    final rawCreated = json['created_at'];
++    final rawUpdated = json['updated_at'];
++    return ExternalAgent(
++      id: (json['id'] as String? ?? '').trim(),
++      name: (json['name'] as String? ?? '').trim(),
++      adapter: ExternalAgentAdapter.fromWire(json['adapter'] as String?),
++      endpointUrl: (json['endpoint_url'] as String? ?? '').trim(),
++      hasAuthHeader: json['has_auth_header'] as bool? ?? false,
++      model: _nonEmptyString(json['model']),
++      isDefault: json['is_default'] as bool? ?? false,
++      threadMode: ExternalAgentThreadMode.fromWire(json['thread_mode'] as String?),
++      avatarOverrideUrl: _nonEmptyString(json['avatar_override_url']),
++      voiceOverrideId: _nonEmptyString(json['voice_override_id']),
++      effectiveAvatarUrl: _nonEmptyString(json['effective_avatar_url']),
++      avatarThumbnailPath: _nonEmptyString(json['avatar_thumbnail_path']),
++      effectiveVoiceId: _nonEmptyString(json['effective_voice_id']),
++      discovered: ExternalAgentDiscoveredMetadata.fromJson(
++        json['discovered'] is Map<String, dynamic> ? json['discovered'] as Map<String, dynamic> : null,
++      ),
++      createdAt: rawCreated is String ? DateTime.tryParse(rawCreated) : null,
++      updatedAt: rawUpdated is String ? DateTime.tryParse(rawUpdated) : null,
++    );
++  }
++}
++
++@immutable
++class ExternalAgentTestResult {
++  const ExternalAgentTestResult({
++    required this.agentId,
++    required this.adapter,
++    required this.ok,
++    this.statusCode,
++    required this.latencyMs,
++    required this.probeUrl,
++    required this.discovered,
++    required this.features,
++    this.error,
++  });
++
++  final String agentId;
++  final ExternalAgentAdapter adapter;
++  final bool ok;
++  final int? statusCode;
++  final int latencyMs;
++  final String probeUrl;
++  final ExternalAgentDiscoveredMetadata discovered;
++  final List<String> features;
++  final String? error;
++
++  factory ExternalAgentTestResult.fromJson(Map<String, dynamic> json) {
++    final rawFeatures = json['features'];
++    final features = rawFeatures is List
++        ? rawFeatures.whereType<String>().where((f) => f.trim().isNotEmpty).toList()
++        : const <String>[];
++    return ExternalAgentTestResult(
++      agentId: (json['agent_id'] as String? ?? '').trim(),
++      adapter: ExternalAgentAdapter.fromWire(json['adapter'] as String?),
++      ok: json['ok'] as bool? ?? false,
++      statusCode: json['status_code'] is num ? (json['status_code'] as num).toInt() : null,
++      latencyMs: json['latency_ms'] is num ? (json['latency_ms'] as num).toInt() : 0,
++      probeUrl: (json['probe_url'] as String? ?? '').trim(),
++      discovered: ExternalAgentDiscoveredMetadata.fromJson(
++        json['discovered'] is Map<String, dynamic> ? json['discovered'] as Map<String, dynamic> : null,
++      ),
++      features: features,
++      error: _nonEmptyString(json['error']),
++    );
++  }
++}
++
++@immutable
++class ExternalAgentCreatePayload {
++  const ExternalAgentCreatePayload({
++    required this.name,
++    required this.adapter,
++    required this.endpointUrl,
++    this.authHeader,
++    this.model,
++    this.isDefault = false,
++    this.threadMode = ExternalAgentThreadMode.main,
++    this.avatarOverrideUrl,
++    this.voiceOverrideId,
++  });
++
++  final String name;
++  final ExternalAgentAdapter adapter;
++  final String endpointUrl;
++  final String? authHeader;
++  final String? model;
++  final bool isDefault;
++  final ExternalAgentThreadMode threadMode;
++  final String? avatarOverrideUrl;
++  final String? voiceOverrideId;
++
++  Map<String, dynamic> toJson() => {
++        'name': name.trim(),
++        'adapter': adapter.wireValue,
++        'endpoint_url': endpointUrl.trim(),
++        if (_nonEmptyString(authHeader) != null) 'auth_header': authHeader!.trim(),
++        if (_nonEmptyString(model) != null) 'model': model!.trim(),
++        'is_default': isDefault,
++        'thread_mode': threadMode.wireValue,
++        if (_nonEmptyString(avatarOverrideUrl) != null) 'avatar_override_url': avatarOverrideUrl!.trim(),
++        if (_nonEmptyString(voiceOverrideId) != null) 'voice_override_id': voiceOverrideId!.trim(),
++      };
++}
++
++@immutable
++class ExternalAgentUpdatePayload {
++  const ExternalAgentUpdatePayload({
++    this.name,
++    this.adapter,
++    this.endpointUrl,
++    this.authHeader,
++    this.clearAuthHeader = false,
++    this.model,
++    this.includeModel = false,
++    this.isDefault,
++    this.threadMode,
++    this.avatarOverrideUrl,
++    this.includeAvatarOverrideUrl = false,
++    this.voiceOverrideId,
++    this.includeVoiceOverrideId = false,
++  });
++
++  final String? name;
++  final ExternalAgentAdapter? adapter;
++  final String? endpointUrl;
++  final String? authHeader;
++  final bool clearAuthHeader;
++  final String? model;
++  final bool includeModel;
++  final bool? isDefault;
++  final ExternalAgentThreadMode? threadMode;
++  final String? avatarOverrideUrl;
++  final bool includeAvatarOverrideUrl;
++  final String? voiceOverrideId;
++  final bool includeVoiceOverrideId;
++
++  Map<String, dynamic> toJson() {
++    final map = <String, dynamic>{};
++    if (name != null) map['name'] = name!.trim();
++    if (adapter != null) map['adapter'] = adapter!.wireValue;
++    if (endpointUrl != null) map['endpoint_url'] = endpointUrl!.trim();
++    if (clearAuthHeader) {
++      map['clear_auth_header'] = true;
++    } else if (_nonEmptyString(authHeader) != null) {
++      map['auth_header'] = authHeader!.trim();
++    }
++    if (includeModel) map['model'] = _nonEmptyString(model);
++    if (isDefault != null) map['is_default'] = isDefault;
++    if (threadMode != null) map['thread_mode'] = threadMode!.wireValue;
++    if (includeAvatarOverrideUrl) map['avatar_override_url'] = _nonEmptyString(avatarOverrideUrl);
++    if (includeVoiceOverrideId) map['voice_override_id'] = _nonEmptyString(voiceOverrideId);
++    return map;
++  }
++}
++
++String? _nonEmptyString(Object? value) {
++  if (value is! String) return null;
++  final trimmed = value.trim();
++  return trimmed.isEmpty ? null : trimmed;
++}
+diff --git a/app/lib/main.dart b/app/lib/main.dart
+index 42b4741641..5fa976f6ef 100644
+--- a/app/lib/main.dart
++++ b/app/lib/main.dart
+@@ -81,6 +81,7 @@ import 'package:omi/providers/conversation_provider.dart';
+ import 'package:omi/providers/conversation_task_presence_provider.dart';
+ import 'package:omi/providers/conversations_v3_provider.dart';
+ import 'package:omi/providers/episode_provider.dart';
++import 'package:omi/providers/external_agents_provider.dart';
+ import 'package:omi/providers/home_feed_provider.dart';
+ import 'package:omi/providers/device_provider.dart';
+ import 'package:omi/providers/folder_provider.dart';
+@@ -714,10 +715,16 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
+           },
+         ),
+         ChangeNotifierProvider(create: (context) => UsageProvider()),
+-        ChangeNotifierProxyProvider<AppProvider, MessageProvider>(
++        ChangeNotifierProvider(create: (context) => ExternalAgentsProvider()),
++        ChangeNotifierProxyProvider2<AppProvider, ExternalAgentsProvider, MessageProvider>(
+           create: (context) => MessageProvider(),
+-          update: (BuildContext context, value, MessageProvider? previous) =>
+-              (previous?..updateAppProvider(value)) ?? MessageProvider(),
++          update: (BuildContext context, app, externalAgents, MessageProvider? previous) =>
++              (previous
++                    ?..updateAppProvider(app)
++                    ..updateExternalAgentsProvider(externalAgents)) ??
++              (MessageProvider()
++                ..updateAppProvider(app)
++                ..updateExternalAgentsProvider(externalAgents)),
+         ),
+         ChangeNotifierProxyProvider5<ConversationProvider, MessageProvider, PeopleProvider, UsageProvider,
+             EpisodeProvider, CaptureProvider>(
+diff --git a/app/lib/pages/chat/page.dart b/app/lib/pages/chat/page.dart
+index 64ef81ec3f..5320cc951c 100644
+--- a/app/lib/pages/chat/page.dart
++++ b/app/lib/pages/chat/page.dart
+@@ -23,6 +23,7 @@ import 'package:visibility_detector/visibility_detector.dart';
+ 
+ import 'package:omi/backend/http/api/messages.dart';
+ import 'package:omi/backend/preferences.dart';
++import 'package:omi/env/env.dart';
+ import 'package:omi/backend/schema/app.dart';
+ import 'package:omi/backend/schema/conversation.dart';
+ import 'package:omi/backend/schema/message.dart';
+@@ -38,6 +39,7 @@ import 'package:omi/pages/settings/integrations_page.dart';
+ import 'package:omi/providers/app_provider.dart';
+ import 'package:omi/providers/connectivity_provider.dart';
+ import 'package:omi/providers/conversation_provider.dart';
++import 'package:omi/providers/external_agents_provider.dart';
+ import 'package:omi/providers/integration_provider.dart';
+ import 'package:omi/providers/message_provider.dart';
+ import 'package:omi/providers/memories_provider.dart';
+@@ -148,6 +150,7 @@ class ChatPageState extends State<ChatPage> with AutomaticKeepAliveClientMixin,
+       }
+       // Fetch enabled chat apps
+       provider.fetchChatApps();
++      maybeReadExternalAgents(context)?.scheduleEnsureLoaded();
+       if (widget.initialChatContext != null) {
+         setState(() => _chatScope = widget.initialChatContext);
+       }
+@@ -588,7 +591,7 @@ class ChatPageState extends State<ChatPage> with AutomaticKeepAliveClientMixin,
+                           obscureText: false,
+                           textAlign: TextAlign.start,
+                           decoration: InputDecoration(
+-                            hintText: context.l10n.askAnything,
++                            hintText: _composerHintText(context),
+                             hintStyle: OmiType.callout.copyWith(color: OmiColors.textTertiary),
+                             border: InputBorder.none,
+                             focusedBorder: InputBorder.none,
+@@ -756,6 +759,18 @@ class ChatPageState extends State<ChatPage> with AutomaticKeepAliveClientMixin,
+     );
+   }
+ 
++  String _composerHintText(BuildContext context) {
++    final agentsProvider = maybeWatchExternalAgents(context);
++    final activeAgent = agentsProvider?.activeAgent;
++    if (activeAgent != null) {
++      return 'Ask ${activeAgent.displayName}...';
++    }
++    if (Env.selfhosted && agentsProvider != null) {
++      return 'Ask reMIND...';
++    }
++    return context.l10n.askAnything;
++  }
++
+   /// Omi, or the chat app picked for this thread; opens the chat apps drawer.
+   Widget _buildAppChip(BuildContext context, MessageProvider provider) {
+     return Consumer<AppProvider>(
+diff --git a/app/lib/pages/chat/widgets/chat_chrome.dart b/app/lib/pages/chat/widgets/chat_chrome.dart
+index e952c19339..b957b2a905 100644
+--- a/app/lib/pages/chat/widgets/chat_chrome.dart
++++ b/app/lib/pages/chat/widgets/chat_chrome.dart
+@@ -2,10 +2,13 @@ import 'package:flutter/material.dart';
+ import 'package:flutter/gestures.dart';
+ import 'package:collection/collection.dart';
+ import 'package:provider/provider.dart';
++import 'package:omi/env/env.dart';
+ import 'package:omi/pages/chat/chat_route.dart';
+ import 'package:omi/pages/chat/widgets/chat_apps_drawer.dart';
+ import 'package:omi/providers/app_provider.dart';
++import 'package:omi/providers/external_agents_provider.dart';
+ import 'package:omi/providers/message_provider.dart';
++import 'package:omi/ui/selfhost/external_agent_widgets.dart';
+ import 'package:omi/ui/ui.dart';
+ import 'package:omi/utils/l10n_extensions.dart';
+ 
+@@ -19,6 +22,11 @@ class ChatHeader extends StatelessWidget implements PreferredSizeWidget {
+   Widget build(BuildContext context) {
+     final appId = context.watch<AppProvider>().selectedChatAppId;
+     final app = provider.chatApps.firstWhereOrNull((app) => app.id == appId);
++    final agentsProvider = maybeWatchExternalAgents(context);
++    final activeAgent = agentsProvider?.activeAgent;
++    final showAgentSwitcher =
++        app == null && agentsProvider != null && (Env.selfhosted || agentsProvider.agents.isNotEmpty);
++
+     return AppBar(
+       elevation: 0,
+       scrolledUnderElevation: 0,
+@@ -28,19 +36,31 @@ class ChatHeader extends StatelessWidget implements PreferredSizeWidget {
+       leading: const Center(child: OmiCloseButton.circled(key: Key('chat_close'))),
+       centerTitle: true,
+       title: _ChatDismissRegion(
+-          child: app == null
+-              ? Semantics(
+-                  label: context.l10n.askOmi,
+-                  header: true,
+-                  child: Container(
++        child: app != null
++            ? Row(mainAxisSize: MainAxisSize.min, children: [
++                ChatAppAvatar(app: app),
++                const SizedBox(width: OmiSpacing.xs),
++                Flexible(child: Text(app.getName(), overflow: TextOverflow.ellipsis, style: OmiType.callout)),
++              ])
++            : showAgentSwitcher
++                ? _ChatAgentSwitcherPill(
++                    agentName: activeAgent?.displayName ?? 'reMIND',
++                    avatar: ExternalAgentAvatar(agent: activeAgent, size: 20),
++                    onTap: () {
++                      OmiHaptics.selection();
++                      showChatAgentSwitcherSheet(context);
++                    },
++                  )
++                : Semantics(
++                    label: context.l10n.askOmi,
++                    header: true,
++                    child: Container(
+                       width: 36,
+                       height: 4,
+-                      decoration: BoxDecoration(color: OmiColors.border, borderRadius: OmiRadius.pillAll)))
+-              : Row(mainAxisSize: MainAxisSize.min, children: [
+-                  ChatAppAvatar(app: app),
+-                  const SizedBox(width: OmiSpacing.xs),
+-                  Flexible(child: Text(app.getName(), overflow: TextOverflow.ellipsis, style: OmiType.callout)),
+-                ])),
++                      decoration: BoxDecoration(color: OmiColors.border, borderRadius: OmiRadius.pillAll),
++                    ),
++                  ),
++      ),
+       // Balance the close control so the dismissal handle stays centered without a history button.
+       actions: const [SizedBox(width: kToolbarHeight)],
+       bottom: provider.isLoadingMessages
+@@ -59,6 +79,63 @@ class ChatHeader extends StatelessWidget implements PreferredSizeWidget {
+   }
+ }
+ 
++/// Quick agent switcher pill in the chat header.
++class _ChatAgentSwitcherPill extends StatelessWidget {
++  const _ChatAgentSwitcherPill({
++    required this.agentName,
++    required this.avatar,
++    required this.onTap,
++  });
++
++  final String agentName;
++  final Widget avatar;
++  final VoidCallback onTap;
++
++  @override
++  Widget build(BuildContext context) {
++    return Semantics(
++      button: true,
++      header: true,
++      label: 'Active agent: $agentName. Tap to switch agent.',
++      excludeSemantics: true,
++      child: GestureDetector(
++        key: const ValueKey('chat_agent_switcher'),
++        behavior: HitTestBehavior.opaque,
++        onTap: onTap,
++        child: Container(
++          padding: const EdgeInsets.fromLTRB(6, 5, 8, 5),
++          decoration: BoxDecoration(
++            color: OmiColors.surface1,
++            borderRadius: OmiRadius.pillAll,
++            border: Border.all(color: OmiColors.border),
++          ),
++          child: Row(
++            mainAxisSize: MainAxisSize.min,
++            children: [
++              avatar,
++              const SizedBox(width: 6),
++              ConstrainedBox(
++                constraints: const BoxConstraints(maxWidth: 160),
++                child: Text(
++                  agentName,
++                  maxLines: 1,
++                  overflow: TextOverflow.ellipsis,
++                  style: OmiType.footnote.copyWith(
++                    color: OmiColors.textPrimary,
++                    fontWeight: FontWeight.w600,
++                  ),
++                ),
++              ),
++              const SizedBox(width: 2),
++              Icon(Icons.keyboard_arrow_down_rounded, size: 16, color: OmiColors.textTertiary),
++            ],
++          ),
++        ),
++      ),
++    );
++  }
++}
++
+ /// Only the header owns dismissal, so reading or selecting transcript text cannot close chat.
+ class _ChatDismissRegion extends StatefulWidget {
+   const _ChatDismissRegion({required this.child});
+diff --git a/app/lib/pages/settings/external_agents_page.dart b/app/lib/pages/settings/external_agents_page.dart
+new file mode 100644
+index 0000000000..e45719491d
+--- /dev/null
++++ b/app/lib/pages/settings/external_agents_page.dart
+@@ -0,0 +1,951 @@
++import 'dart:async';
++
++import 'package:flutter/material.dart';
++import 'package:provider/provider.dart';
++
++import 'package:omi/backend/schema/external_agent.dart';
++import 'package:omi/providers/external_agents_provider.dart';
++import 'package:omi/ui/selfhost/external_agent_widgets.dart';
++import 'package:omi/ui/selfhost/remind_brand.dart';
++import 'package:omi/ui/ui.dart';
++
++/// Settings -> Agents screen for registering, editing, testing, and selecting external agents.
++class ExternalAgentsSettingsPage extends StatefulWidget {
++  const ExternalAgentsSettingsPage({super.key});
++
++  @override
++  State<ExternalAgentsSettingsPage> createState() => _ExternalAgentsSettingsPageState();
++}
++
++class _ExternalAgentsSettingsPageState extends State<ExternalAgentsSettingsPage> {
++  final Set<String> _busyDefaultIds = {};
++
++  @override
++  void initState() {
++    super.initState();
++    WidgetsBinding.instance.addPostFrameCallback((_) {
++      if (!mounted) return;
++      final provider = maybeReadExternalAgents(context);
++      if (provider != null && !provider.hasLoaded && !provider.isLoading) {
++        unawaited(provider.fetchAgents());
++      }
++    });
++  }
++
++  Future<void> _openEditor({ExternalAgent? existing}) async {
++    final provider = maybeReadExternalAgents(context);
++    if (provider == null) return;
++    final saved = await showOmiSheet<ExternalAgent>(
++      context: context,
++      title: existing != null ? 'Edit External Agent' : 'Add External Agent',
++      builder: (_) => ChangeNotifierProvider<ExternalAgentsProvider>.value(
++        value: provider,
++        child: ExternalAgentEditorSheet(existing: existing),
++      ),
++    );
++    if (saved != null && mounted) {
++      OmiFeedback.confirm(context, existing == null ? 'Added ${saved.displayName}' : 'Saved ${saved.displayName}');
++    }
++  }
++
++  Future<void> _runTest(ExternalAgent agent) async {
++    final provider = maybeReadExternalAgents(context);
++    if (provider == null) return;
++    try {
++      final result = await provider.testAgent(agent.id);
++      if (!mounted) return;
++      if (result.ok) {
++        OmiFeedback.confirm(context, '${agent.displayName}: OK (${result.latencyMs}ms)');
++      } else {
++        OmiFeedback.error(context, result.error ?? 'Probe failed');
++      }
++    } catch (e) {
++      if (!mounted) return;
++      OmiFeedback.error(context, e.toString());
++    }
++  }
++
++  Future<void> _toggleDefault(ExternalAgent agent) async {
++    final provider = maybeReadExternalAgents(context);
++    if (provider == null) return;
++    setState(() => _busyDefaultIds.add(agent.id));
++    try {
++      await provider.setDefaultAgent(agent.isDefault ? null : agent.id);
++      if (!mounted) return;
++      OmiFeedback.confirm(
++        context,
++        agent.isDefault ? 'Default reset to built-in reMIND chat' : '${agent.displayName} set as default',
++      );
++    } catch (e) {
++      if (!mounted) return;
++      OmiFeedback.error(context, e.toString());
++    } finally {
++      if (mounted) setState(() => _busyDefaultIds.remove(agent.id));
++    }
++  }
++
++  Future<void> _resetBuiltinDefault() async {
++    final provider = maybeReadExternalAgents(context);
++    if (provider == null || provider.defaultAgent == null) return;
++    final currentId = provider.defaultAgent!.id;
++    setState(() => _busyDefaultIds.add(currentId));
++    try {
++      await provider.setDefaultAgent(null);
++      if (!mounted) return;
++      OmiFeedback.confirm(context, 'Default reset to built-in reMIND chat');
++    } catch (e) {
++      if (!mounted) return;
++      OmiFeedback.error(context, e.toString());
++    } finally {
++      if (mounted) setState(() => _busyDefaultIds.remove(currentId));
++    }
++  }
++
++  Future<void> _deleteAgent(ExternalAgent agent) async {
++    final provider = maybeReadExternalAgents(context);
++    if (provider == null) return;
++    final confirmed = await showOmiConfirm(
++      context,
++      title: 'Delete ${agent.displayName}?',
++      message: 'This removes the external agent configuration and encrypted auth header from your server.',
++      confirmLabel: 'Delete',
++      destructive: true,
++    );
++    if (!confirmed || !mounted) return;
++    try {
++      await provider.deleteAgent(agent.id);
++      if (!mounted) return;
++      OmiFeedback.confirm(context, 'Deleted ${agent.displayName}');
++    } catch (e) {
++      if (!mounted) return;
++      OmiFeedback.error(context, e.toString());
++    }
++  }
++
++  @override
++  Widget build(BuildContext context) {
++    final provider = maybeWatchExternalAgents(context);
++    if (provider == null) {
++      return Scaffold(
++        key: const ValueKey('settings_page_external_agents'),
++        appBar: AppBar(leading: const OmiBackButton(), title: const Text('Agents')),
++        body: const OmiEmptyState(icon: Icons.smart_toy_outlined, title: 'Agents unavailable'),
++      );
++    }
++
++    final agents = provider.agents;
++    final defaultExternal = provider.defaultAgent;
++
++    return Scaffold(
++      key: const ValueKey('settings_page_external_agents'),
++      appBar: AppBar(
++        leading: const OmiBackButton(),
++        title: const Text('Agents'),
++        actions: [
++          OmiIconButton(
++            key: const ValueKey('external_agents_refresh'),
++            icon: const Icon(Icons.refresh_rounded, size: 20),
++            label: 'Refresh agents',
++            onPressed: provider.isLoading ? null : () => provider.fetchAgents(refresh: true),
++          ),
++          OmiIconButton(
++            key: const ValueKey('external_agents_add'),
++            icon: const Icon(Icons.add_rounded, size: 22),
++            label: 'Add external agent',
++            onPressed: () {
++              unawaited(_openEditor());
++            },
++          ),
++        ],
++      ),
++      body: Stack(
++        children: [
++          const Positioned(top: 0, left: 0, right: 0, height: 140, child: RemindTopSheen()),
++          RefreshIndicator(
++            onRefresh: () => provider.fetchAgents(refresh: true),
++            child: ListView(
++              padding: const EdgeInsets.fromLTRB(OmiSpacing.lg, OmiSpacing.lg, OmiSpacing.lg, OmiSpacing.xxl),
++              children: [
++                _BuiltinDefaultCard(
++                  defaultExternal: defaultExternal,
++                  busy: defaultExternal != null && _busyDefaultIds.contains(defaultExternal.id),
++                  onResetToBuiltin: defaultExternal == null ? null : _resetBuiltinDefault,
++                ),
++                const SizedBox(height: OmiSpacing.xl),
++                Row(
++                  children: [
++                    Expanded(
++                      child: Text(
++                        'External Agents',
++                        style: OmiType.footnote.copyWith(
++                          color: OmiColors.textSecondary,
++                          fontWeight: FontWeight.w600,
++                        ),
++                      ),
++                    ),
++                    OmiButton.secondary(
++                      key: const ValueKey('external_agents_add_button'),
++                      label: 'Add Agent',
++                      size: OmiButtonSize.compact,
++                      onPressed: () {
++                        unawaited(_openEditor());
++                      },
++                    ),
++                  ],
++                ),
++                const SizedBox(height: OmiSpacing.sm),
++                if (provider.isLoading && agents.isEmpty)
++                  const Padding(
++                    padding: EdgeInsets.symmetric(vertical: OmiSpacing.xl),
++                    child: Center(child: OmiSpinner()),
++                  )
++                else if (provider.error != null && agents.isEmpty)
++                  OmiErrorState(
++                    message: provider.error!,
++                    onRetry: () => provider.fetchAgents(refresh: true),
++                  )
++                else if (agents.isEmpty)
++                  Container(
++                    padding: const EdgeInsets.all(OmiSpacing.lg),
++                    decoration: BoxDecoration(
++                      color: OmiColors.surface1,
++                      borderRadius: OmiRadius.lgAll,
++                      border: Border.all(color: OmiColors.border),
++                    ),
++                    child: Column(
++                      crossAxisAlignment: CrossAxisAlignment.stretch,
++                      children: [
++                        Text('No external agents configured', style: OmiType.headline),
++                        const SizedBox(height: OmiSpacing.xs),
++                        Text(
++                          'Connect a reMIND Agent adapter or any OpenAI-compatible SSE endpoint. Data scopes remain managed via MCP keys.',
++                          style: OmiType.footnote.copyWith(color: OmiColors.textSecondary),
++                        ),
++                        const SizedBox(height: OmiSpacing.md),
++                        OmiButton(
++                          key: const ValueKey('external_agents_empty_add'),
++                          label: 'Add External Agent',
++                          expand: true,
++                          onPressed: () {
++                            unawaited(_openEditor());
++                          },
++                        ),
++                      ],
++                    ),
++                  )
++                else ...[
++                  if (provider.error != null) ...[
++                    Padding(
++                      padding: const EdgeInsets.only(bottom: OmiSpacing.sm),
++                      child: Text(
++                        provider.error!,
++                        style: OmiType.footnote.copyWith(color: OmiColors.danger),
++                      ),
++                    ),
++                  ],
++                  for (final agent in agents) ...[
++                    _ExternalAgentCard(
++                      agent: agent,
++                      testResult: provider.testResultFor(agent.id),
++                      isTesting: provider.isTesting(agent.id),
++                      isUpdatingDefault: _busyDefaultIds.contains(agent.id),
++                      onTest: () {
++                        unawaited(_runTest(agent));
++                      },
++                      onToggleDefault: () {
++                        unawaited(_toggleDefault(agent));
++                      },
++                      onEdit: () {
++                        unawaited(_openEditor(existing: agent));
++                      },
++                      onDelete: () {
++                        unawaited(_deleteAgent(agent));
++                      },
++                    ),
++                    const SizedBox(height: OmiSpacing.md),
++                  ],
++                ],
++              ],
++            ),
++          ),
++        ],
++      ),
++    );
++  }
++}
++
++class _BuiltinDefaultCard extends StatelessWidget {
++  const _BuiltinDefaultCard({
++    required this.defaultExternal,
++    required this.busy,
++    this.onResetToBuiltin,
++  });
++
++  final ExternalAgent? defaultExternal;
++  final bool busy;
++  final VoidCallback? onResetToBuiltin;
++
++  @override
++  Widget build(BuildContext context) {
++    final isBuiltinDefault = defaultExternal == null;
++    return Container(
++      padding: const EdgeInsets.all(OmiSpacing.md),
++      decoration: BoxDecoration(
++        color: OmiColors.surface1,
++        borderRadius: OmiRadius.lgAll,
++        border: Border.all(
++          color: isBuiltinDefault ? OmiColors.cyber.withValues(alpha: 0.45) : OmiColors.border,
++        ),
++      ),
++      child: Row(
++        children: [
++          const ExternalAgentAvatar(agent: null, size: 36),
++          const SizedBox(width: OmiSpacing.sm),
++          Expanded(
++            child: Column(
++              crossAxisAlignment: CrossAxisAlignment.start,
++              children: [
++                Row(
++                  children: [
++                    Text('reMIND Built-in', style: OmiType.callout.copyWith(fontWeight: FontWeight.w600)),
++                    if (isBuiltinDefault) ...[
++                      const SizedBox(width: OmiSpacing.xs),
++                      _SmallPill(label: 'DEFAULT', color: OmiColors.cyber),
++                    ],
++                  ],
++                ),
++                const SizedBox(height: 2),
++                Text(
++                  isBuiltinDefault
++                      ? 'Active default for Ask button and new chats.'
++                      : 'Default is currently ${defaultExternal!.displayName}.',
++                  style: OmiType.footnote.copyWith(color: OmiColors.textSecondary),
++                ),
++              ],
++            ),
++          ),
++          if (!isBuiltinDefault) ...[
++            const SizedBox(width: OmiSpacing.xs),
++            OmiButton.secondary(
++              key: const ValueKey('external_agents_use_builtin_default'),
++              label: 'Use Default',
++              size: OmiButtonSize.compact,
++              isLoading: busy,
++              onPressed: busy
++                  ? null
++                  : () {
++                      onResetToBuiltin?.call();
++                    },
++            ),
++          ],
++        ],
++      ),
++    );
++  }
++}
++
++class _ExternalAgentCard extends StatelessWidget {
++  const _ExternalAgentCard({
++    required this.agent,
++    required this.testResult,
++    required this.isTesting,
++    required this.isUpdatingDefault,
++    required this.onTest,
++    required this.onToggleDefault,
++    required this.onEdit,
++    required this.onDelete,
++  });
++
++  final ExternalAgent agent;
++  final ExternalAgentTestResult? testResult;
++  final bool isTesting;
++  final bool isUpdatingDefault;
++  final VoidCallback onTest;
++  final VoidCallback onToggleDefault;
++  final VoidCallback onEdit;
++  final VoidCallback onDelete;
++
++  @override
++  Widget build(BuildContext context) {
++    final discovered = testResult?.discovered ?? agent.discovered;
++    final features = (testResult?.features.isNotEmpty == true ? testResult!.features : discovered.features);
++    final effectiveVoice = agent.voiceOverrideId ?? discovered.voiceId ?? agent.effectiveVoiceId;
++
++    return Container(
++      key: ValueKey('external_agent_card_${agent.id}'),
++      padding: const EdgeInsets.all(OmiSpacing.md),
++      decoration: BoxDecoration(
++        color: OmiColors.surface1,
++        borderRadius: OmiRadius.lgAll,
++        border: Border.all(
++          color: agent.isDefault ? OmiColors.cyber.withValues(alpha: 0.5) : OmiColors.border,
++        ),
++      ),
++      child: Column(
++        crossAxisAlignment: CrossAxisAlignment.start,
++        children: [
++          Row(
++            crossAxisAlignment: CrossAxisAlignment.start,
++            children: [
++              ExternalAgentAvatar(agent: agent, size: 40),
++              const SizedBox(width: OmiSpacing.sm),
++              Expanded(
++                child: Column(
++                  crossAxisAlignment: CrossAxisAlignment.start,
++                  children: [
++                    Wrap(
++                      spacing: OmiSpacing.xs,
++                      runSpacing: 4,
++                      crossAxisAlignment: WrapCrossAlignment.center,
++                      children: [
++                        Text(
++                          agent.displayName,
++                          style: OmiType.callout.copyWith(fontWeight: FontWeight.w600),
++                        ),
++                        if (agent.isDefault) _SmallPill(label: 'DEFAULT', color: OmiColors.cyber),
++                        _SmallPill(label: agent.adapter.label, color: OmiColors.textSecondary),
++                      ],
++                    ),
++                    const SizedBox(height: 3),
++                    Text(
++                      agent.endpointUrl,
++                      style: OmiType.monoCaption.copyWith(color: OmiColors.textSecondary),
++                      maxLines: 1,
++                      overflow: TextOverflow.ellipsis,
++                    ),
++                    const SizedBox(height: 4),
++                    Text(
++                      _metaLine(effectiveVoice),
++                      style: OmiType.caption.copyWith(color: OmiColors.textTertiary),
++                    ),
++                  ],
++                ),
++              ),
++              OmiIconButton(
++                key: ValueKey('external_agent_edit_${agent.id}'),
++                icon: const Icon(Icons.edit_outlined, size: 18),
++                label: 'Edit ${agent.displayName}',
++                onPressed: onEdit,
++              ),
++              OmiIconButton(
++                key: ValueKey('external_agent_delete_${agent.id}'),
++                icon: Icon(Icons.delete_outline_rounded, size: 18, color: OmiColors.danger),
++                label: 'Delete ${agent.displayName}',
++                onPressed: onDelete,
++              ),
++            ],
++          ),
++          if (features.isNotEmpty) ...[
++            const SizedBox(height: OmiSpacing.sm),
++            Wrap(
++              spacing: 6,
++              runSpacing: 6,
++              children: [
++                for (final feature in features)
++                  _SmallPill(
++                    label: feature,
++                    color: feature == 'native_tts' ? OmiColors.hermes : OmiColors.textSecondary,
++                  ),
++              ],
++            ),
++          ],
++          if (testResult != null) ...[
++            const SizedBox(height: OmiSpacing.sm),
++            _ProbeResultBanner(result: testResult!),
++          ] else if (discovered.error != null) ...[
++            const SizedBox(height: OmiSpacing.xs),
++            Text(
++              'Discovery: ${discovered.error!}',
++              style: OmiType.caption.copyWith(color: OmiColors.warning),
++            ),
++          ],
++          const SizedBox(height: OmiSpacing.md),
++          Row(
++            children: [
++              Expanded(
++                child: OmiButton.secondary(
++                  key: ValueKey('external_agent_test_${agent.id}'),
++                  label: isTesting ? 'Testing...' : 'Test',
++                  size: OmiButtonSize.compact,
++                  isLoading: isTesting,
++                  onPressed: isTesting ? null : onTest,
++                ),
++              ),
++              const SizedBox(width: OmiSpacing.sm),
++              Expanded(
++                child: agent.isDefault
++                    ? OmiButton.secondary(
++                        key: ValueKey('external_agent_default_${agent.id}'),
++                        label: 'Default Active',
++                        size: OmiButtonSize.compact,
++                        isLoading: isUpdatingDefault,
++                        onPressed: isUpdatingDefault ? null : onToggleDefault,
++                      )
++                    : OmiButton(
++                        key: ValueKey('external_agent_default_${agent.id}'),
++                        label: 'Set Default',
++                        size: OmiButtonSize.compact,
++                        isLoading: isUpdatingDefault,
++                        onPressed: isUpdatingDefault ? null : onToggleDefault,
++                      ),
++              ),
++            ],
++          ),
++        ],
++      ),
++    );
++  }
++
++  String _metaLine(String? effectiveVoice) {
++    final parts = <String>[
++      'Thread: ${agent.threadMode.wireValue}',
++      if (agent.model != null) 'Model: ${agent.model}',
++      if (agent.hasAuthHeader) 'Auth: saved',
++      if (effectiveVoice != null)
++        agent.voiceOverrideId != null ? 'Voice: $effectiveVoice (override)' : 'Voice: $effectiveVoice',
++      if (agent.avatarOverrideUrl != null) 'Avatar: override',
++    ];
++    return parts.join(' · ');
++  }
++}
++
++class _ProbeResultBanner extends StatelessWidget {
++  const _ProbeResultBanner({required this.result});
++
++  final ExternalAgentTestResult result;
++
++  @override
++  Widget build(BuildContext context) {
++    final color = result.ok ? OmiColors.success : OmiColors.danger;
++    final discovered = result.discovered;
++    final details = <String>[
++      if (discovered.displayName != null) 'Name: ${discovered.displayName}',
++      if (discovered.voiceId != null) 'Voice: ${discovered.voiceId}',
++      if (discovered.avatarUrl != null) 'Avatar: discovered',
++      'Source: ${discovered.source}',
++    ];
++
++    return Container(
++      key: ValueKey('external_agent_probe_${result.agentId}'),
++      width: double.infinity,
++      padding: const EdgeInsets.all(OmiSpacing.sm),
++      decoration: BoxDecoration(
++        color: OmiColors.surface2,
++        borderRadius: OmiRadius.mdAll,
++        border: Border.all(color: color.withValues(alpha: 0.45)),
++      ),
++      child: Column(
++        crossAxisAlignment: CrossAxisAlignment.start,
++        children: [
++          Row(
++            children: [
++              Icon(
++                result.ok ? Icons.check_circle_outline_rounded : Icons.error_outline_rounded,
++                size: 16,
++                color: color,
++              ),
++              const SizedBox(width: 6),
++              Expanded(
++                child: Text(
++                  result.ok
++                      ? 'Probe OK · ${result.latencyMs}ms'
++                      : 'Probe failed${result.statusCode != null ? ' (HTTP ${result.statusCode})' : ''} · ${result.latencyMs}ms',
++                  style: OmiType.footnote.copyWith(color: color, fontWeight: FontWeight.w600),
++                ),
++              ),
++            ],
++          ),
++          if (details.isNotEmpty) ...[
++            const SizedBox(height: 4),
++            Text(
++              details.join(' · '),
++              style: OmiType.caption.copyWith(color: OmiColors.textSecondary),
++            ),
++          ],
++          if (result.error != null) ...[
++            const SizedBox(height: 4),
++            Text(
++              result.error!,
++              style: OmiType.caption.copyWith(color: OmiColors.danger),
++            ),
++          ],
++        ],
++      ),
++    );
++  }
++}
++
++class _SmallPill extends StatelessWidget {
++  const _SmallPill({required this.label, required this.color});
++
++  final String label;
++  final Color color;
++
++  @override
++  Widget build(BuildContext context) {
++    return Container(
++      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
++      decoration: BoxDecoration(
++        color: color.withValues(alpha: 0.14),
++        borderRadius: OmiRadius.pillAll,
++        border: Border.all(color: color.withValues(alpha: 0.35)),
++      ),
++      child: Text(
++        label,
++        style: OmiType.caption.copyWith(color: color, fontWeight: FontWeight.w600, fontSize: 11),
++      ),
++    );
++  }
++}
++
++/// Modal form sheet for creating or editing an External Agent.
++class ExternalAgentEditorSheet extends StatefulWidget {
++  const ExternalAgentEditorSheet({super.key, this.existing});
++
++  final ExternalAgent? existing;
++
++  @override
++  State<ExternalAgentEditorSheet> createState() => _ExternalAgentEditorSheetState();
++}
++
++class _ExternalAgentEditorSheetState extends State<ExternalAgentEditorSheet> {
++  final _formKey = GlobalKey<FormState>();
++  late final TextEditingController _nameController;
++  late final TextEditingController _endpointController;
++  late final TextEditingController _authController;
++  late final TextEditingController _modelController;
++  late final TextEditingController _avatarOverrideController;
++  late final TextEditingController _voiceOverrideController;
++
++  late ExternalAgentAdapter _adapter;
++  late ExternalAgentThreadMode _threadMode;
++  late bool _isDefault;
++  bool _clearAuthHeader = false;
++  bool _obscureAuth = true;
++  bool _showOverrides = false;
++  bool _saving = false;
++  String? _submitError;
++
++  bool get _isEditing => widget.existing != null;
++
++  @override
++  void initState() {
++    super.initState();
++    final existing = widget.existing;
++    _nameController = TextEditingController(text: existing?.name ?? '');
++    _endpointController = TextEditingController(text: existing?.endpointUrl ?? '');
++    _authController = TextEditingController();
++    _modelController = TextEditingController(text: existing?.model ?? '');
++    _avatarOverrideController = TextEditingController(text: existing?.avatarOverrideUrl ?? '');
++    _voiceOverrideController = TextEditingController(text: existing?.voiceOverrideId ?? '');
++    _adapter = existing?.adapter ?? ExternalAgentAdapter.remindAgent;
++    _threadMode = existing?.threadMode ?? ExternalAgentThreadMode.main;
++    _isDefault = existing?.isDefault ?? false;
++    _showOverrides = (existing?.avatarOverrideUrl != null || existing?.voiceOverrideId != null);
++  }
++
++  @override
++  void dispose() {
++    _nameController.dispose();
++    _endpointController.dispose();
++    _authController.dispose();
++    _modelController.dispose();
++    _avatarOverrideController.dispose();
++    _voiceOverrideController.dispose();
++    super.dispose();
++  }
++
++  Future<void> _submit() async {
++    if (_saving) return;
++    if (!(_formKey.currentState?.validate() ?? false)) return;
++    final provider = maybeReadExternalAgents(context);
++    if (provider == null) return;
++
++    setState(() {
++      _saving = true;
++      _submitError = null;
++    });
++
++    try {
++      final ExternalAgent saved;
++      if (_isEditing) {
++        saved = await provider.updateAgent(
++          widget.existing!.id,
++          ExternalAgentUpdatePayload(
++            name: _nameController.text,
++            adapter: _adapter,
++            endpointUrl: _endpointController.text,
++            authHeader: _clearAuthHeader ? null : _authController.text,
++            clearAuthHeader: _clearAuthHeader,
++            model: _modelController.text,
++            includeModel: true,
++            isDefault: _isDefault,
++            threadMode: _threadMode,
++            avatarOverrideUrl: _avatarOverrideController.text,
++            includeAvatarOverrideUrl: true,
++            voiceOverrideId: _voiceOverrideController.text,
++            includeVoiceOverrideId: true,
++          ),
++        );
++      } else {
++        saved = await provider.createAgent(
++          ExternalAgentCreatePayload(
++            name: _nameController.text,
++            adapter: _adapter,
++            endpointUrl: _endpointController.text,
++            authHeader: _authController.text,
++            model: _modelController.text,
++            isDefault: _isDefault,
++            threadMode: _threadMode,
++            avatarOverrideUrl: _avatarOverrideController.text,
++            voiceOverrideId: _voiceOverrideController.text,
++          ),
++        );
++      }
++      if (!mounted) return;
++      Navigator.of(context).pop(saved);
++    } catch (e) {
++      if (!mounted) return;
++      setState(() {
++        _saving = false;
++        _submitError = e.toString();
++      });
++    }
++  }
++
++  @override
++  Widget build(BuildContext context) {
++    final existing = widget.existing;
++    return SingleChildScrollView(
++      child: Form(
++        key: _formKey,
++        child: Column(
++          mainAxisSize: MainAxisSize.min,
++          crossAxisAlignment: CrossAxisAlignment.stretch,
++          children: [
++            TextFormField(
++                  key: const ValueKey('agent_form_name'),
++                  controller: _nameController,
++                  enabled: !_saving,
++                  textInputAction: TextInputAction.next,
++                  style: OmiType.body,
++                  decoration: _fieldDecoration('Name', hint: 'e.g. Research Agent'),
++                  validator: (val) {
++                    final cleaned = (val ?? '').trim();
++                    if (cleaned.isEmpty) return 'Name is required';
++                    if (cleaned.length > 120) return 'Name must be 120 characters or fewer';
++                    return null;
++                  },
++                ),
++                const SizedBox(height: OmiSpacing.md),
++                Text(
++                  'Adapter',
++                  style: OmiType.footnote.copyWith(color: OmiColors.textSecondary, fontWeight: FontWeight.w600),
++                ),
++                const SizedBox(height: OmiSpacing.xs),
++                Wrap(
++                  spacing: OmiSpacing.xs,
++                  children: [
++                    for (final kind in ExternalAgentAdapter.values)
++                      ChoiceChip(
++                        key: ValueKey('agent_form_adapter_${kind.wireValue}'),
++                        label: Text(kind.label, style: OmiType.caption),
++                        selected: _adapter == kind,
++                        onSelected: _saving ? null : (_) => setState(() => _adapter = kind),
++                      ),
++                  ],
++                ),
++                const SizedBox(height: OmiSpacing.md),
++                TextFormField(
++                  key: const ValueKey('agent_form_endpoint'),
++                  controller: _endpointController,
++                  enabled: !_saving,
++                  keyboardType: TextInputType.url,
++                  textInputAction: TextInputAction.next,
++                  style: OmiType.mono.copyWith(fontSize: 13),
++                  decoration: _fieldDecoration(
++                    'Endpoint URL',
++                    hint: _adapter == ExternalAgentAdapter.remindAgent
++                        ? 'http://host.docker.internal:8765'
++                        : 'http://host.docker.internal:8642/v1',
++                  ),
++                  validator: (val) => validateExternalAgentUrl(val, fieldLabel: 'Endpoint URL', requiredField: true),
++                ),
++                const SizedBox(height: OmiSpacing.md),
++                TextFormField(
++                  key: const ValueKey('agent_form_auth'),
++                  controller: _authController,
++                  enabled: !_saving && !_clearAuthHeader,
++                  obscureText: _obscureAuth,
++                  textInputAction: TextInputAction.next,
++                  style: OmiType.mono.copyWith(fontSize: 13),
++                  decoration: _fieldDecoration(
++                    'Auth Header (optional)',
++                    hint: existing?.hasAuthHeader == true
++                        ? 'Saved on server — leave blank to keep'
++                        : 'Bearer <token> or X-API-Key: <token>',
++                    suffixIcon: IconButton(
++                      icon: Icon(_obscureAuth ? Icons.visibility_outlined : Icons.visibility_off_outlined, size: 18),
++                      onPressed: () => setState(() => _obscureAuth = !_obscureAuth),
++                    ),
++                  ),
++                  validator: (val) {
++                    if (val != null && (val.contains('\r') || val.contains('\n'))) {
++                      return 'Auth header must not contain newlines';
++                    }
++                    return null;
++                  },
++                ),
++                if (existing?.hasAuthHeader == true) ...[
++                  const SizedBox(height: 4),
++                  CheckboxListTile(
++                    key: const ValueKey('agent_form_clear_auth'),
++                    dense: true,
++                    contentPadding: EdgeInsets.zero,
++                    controlAffinity: ListTileControlAffinity.leading,
++                    value: _clearAuthHeader,
++                    onChanged: _saving
++                        ? null
++                        : (val) => setState(() {
++                              _clearAuthHeader = val ?? false;
++                              if (_clearAuthHeader) _authController.clear();
++                            }),
++                    title: Text('Clear saved auth header', style: OmiType.footnote),
++                  ),
++                ],
++                const SizedBox(height: OmiSpacing.md),
++                TextFormField(
++                  key: const ValueKey('agent_form_model'),
++                  controller: _modelController,
++                  enabled: !_saving,
++                  textInputAction: TextInputAction.next,
++                  style: OmiType.body,
++                  decoration: _fieldDecoration(
++                    'Model (optional)',
++                    hint: _adapter == ExternalAgentAdapter.openai ? 'e.g. gpt-4.1 or local-agent' : 'Optional override',
++                  ),
++                ),
++                const SizedBox(height: OmiSpacing.md),
++                Text(
++                  'Thread Mode',
++                  style: OmiType.footnote.copyWith(color: OmiColors.textSecondary, fontWeight: FontWeight.w600),
++                ),
++                const SizedBox(height: OmiSpacing.xs),
++                Wrap(
++                  spacing: OmiSpacing.xs,
++                  children: [
++                    for (final mode in ExternalAgentThreadMode.values)
++                      ChoiceChip(
++                        key: ValueKey('agent_form_thread_${mode.wireValue}'),
++                        label: Text(mode.label, style: OmiType.caption),
++                        selected: _threadMode == mode,
++                        onSelected: _saving ? null : (_) => setState(() => _threadMode = mode),
++                      ),
++                  ],
++                ),
++                const SizedBox(height: 4),
++                Text(
++                  _threadMode.description,
++                  style: OmiType.caption.copyWith(color: OmiColors.textTertiary),
++                ),
++                const SizedBox(height: OmiSpacing.sm),
++                SwitchListTile(
++                  key: const ValueKey('agent_form_default'),
++                  contentPadding: EdgeInsets.zero,
++                  value: _isDefault,
++                  onChanged: _saving ? null : (val) => setState(() => _isDefault = val),
++                  title: Text('Set as default agent', style: OmiType.body),
++                  subtitle: Text(
++                    'Routes Ask button and new chats to this agent unless switched.',
++                    style: OmiType.caption.copyWith(color: OmiColors.textSecondary),
++                  ),
++                ),
++                InkWell(
++                  key: const ValueKey('agent_form_overrides_toggle'),
++                  borderRadius: OmiRadius.smAll,
++                  onTap: _saving ? null : () => setState(() => _showOverrides = !_showOverrides),
++                  child: Padding(
++                    padding: const EdgeInsets.symmetric(vertical: OmiSpacing.xs),
++                    child: Row(
++                      children: [
++                        Icon(
++                          _showOverrides ? Icons.expand_less : Icons.expand_more,
++                          size: 18,
++                          color: OmiColors.textSecondary,
++                        ),
++                        const SizedBox(width: OmiSpacing.xs),
++                        Text(
++                          'Avatar & voice overrides (optional)',
++                          style: OmiType.footnote.copyWith(color: OmiColors.textSecondary),
++                        ),
++                      ],
++                    ),
++                  ),
++                ),
++                if (_showOverrides) ...[
++                  const SizedBox(height: OmiSpacing.xs),
++                  TextFormField(
++                    key: const ValueKey('agent_form_avatar_override'),
++                    controller: _avatarOverrideController,
++                    enabled: !_saving,
++                    keyboardType: TextInputType.url,
++                    textInputAction: TextInputAction.next,
++                    style: OmiType.mono.copyWith(fontSize: 13),
++                    decoration: _fieldDecoration(
++                      'Avatar Override URL',
++                      hint: 'https://example.com/avatar.png',
++                    ),
++                    validator: (val) =>
++                        validateExternalAgentUrl(val, fieldLabel: 'Avatar Override URL', requiredField: false),
++                  ),
++                  const SizedBox(height: OmiSpacing.sm),
++                  TextFormField(
++                    key: const ValueKey('agent_form_voice_override'),
++                    controller: _voiceOverrideController,
++                    enabled: !_saving,
++                    textInputAction: TextInputAction.done,
++                    style: OmiType.body,
++                    decoration: _fieldDecoration(
++                      'Voice Override ID',
++                      hint: 'e.g. af_heart (fallback for reMIND TTS)',
++                    ),
++                  ),
++                ],
++                if (_submitError != null) ...[
++                  const SizedBox(height: OmiSpacing.sm),
++                  Text(
++                    _submitError!,
++                    style: OmiType.footnote.copyWith(color: OmiColors.danger),
++                  ),
++                ],
++                const SizedBox(height: OmiSpacing.lg),
++                OmiButton(
++                  key: const ValueKey('agent_form_submit'),
++                  label: _saving ? 'Saving...' : (_isEditing ? 'Save Changes' : 'Add Agent'),
++                  expand: true,
++                  isLoading: _saving,
++                  onPressed: _saving
++                      ? null
++                      : () {
++                          unawaited(_submit());
++                        },
++                ),
++              ],
++            ),
++          ),
++        );
++  }
++
++  InputDecoration _fieldDecoration(String label, {String? hint, Widget? suffixIcon}) {
++    return InputDecoration(
++      labelText: label,
++      hintText: hint,
++      hintStyle: OmiType.footnote.copyWith(color: OmiColors.textTertiary),
++      filled: true,
++      fillColor: OmiColors.surface2,
++      isDense: true,
++      suffixIcon: suffixIcon,
++      border: const OutlineInputBorder(borderRadius: OmiRadius.smAll, borderSide: BorderSide.none),
++    );
++  }
++}
+diff --git a/app/lib/pages/settings/settings_drawer.dart b/app/lib/pages/settings/settings_drawer.dart
+index f4cc0ba620..7a20838444 100644
+--- a/app/lib/pages/settings/settings_drawer.dart
++++ b/app/lib/pages/settings/settings_drawer.dart
+@@ -6,6 +6,7 @@ import 'package:provider/provider.dart';
+ import 'package:omi/backend/preferences.dart';
+ import 'package:omi/env/backend_url_override.dart';
+ import 'package:omi/env/env.dart';
++import 'package:omi/pages/settings/external_agents_page.dart';
+ import 'package:omi/pages/settings/selfhost_server_page.dart';
+ import 'package:omi/pages/settings/settings_destinations.dart';
+ import 'package:omi/pages/settings/settings_groups.dart';
+@@ -13,6 +14,7 @@ import 'package:omi/providers/usage_provider.dart';
+ import 'package:omi/pages/settings/widgets/plans/plan_display_name.dart';
+ import 'package:omi/pages/settings/settings_search_index.dart';
+ import 'package:omi/providers/device_provider.dart';
++import 'package:omi/providers/external_agents_provider.dart';
+ import 'package:omi/providers/wear_device_provider.dart';
+ import 'package:omi/ui/selfhost/wear_device_sheet.dart';
+ import 'package:omi/ui/ui.dart';
+@@ -171,6 +173,30 @@ class _SettingsDrawerState extends State<SettingsDrawer> {
+                   if (mounted) setState(() {});
+                 },
+               ),
++              Builder(
++                builder: (ctx) {
++                  final agentsProvider = maybeWatchExternalAgents(ctx);
++                  agentsProvider?.scheduleEnsureLoaded();
++                  final defaultAgent = agentsProvider?.defaultAgent;
++                  final count = agentsProvider?.agents.length ?? 0;
++                  final subtitle = defaultAgent != null
++                      ? 'Default: ${defaultAgent.displayName}${count > 1 ? ' · $count configured' : ''}'
++                      : (count > 0
++                          ? 'Built-in reMIND · $count external ${count == 1 ? 'agent' : 'agents'}'
++                          : 'Built-in reMIND chat · Add external agents');
++                  return OmiSettingsRow(
++                    key: const ValueKey('settings_row_external_agents'),
++                    leading: const Icon(Icons.smart_toy_outlined),
++                    title: 'Agents',
++                    subtitle: subtitle,
++                    showChevron: true,
++                    onTap: () async {
++                      await routeToPage(ctx, const ExternalAgentsSettingsPage());
++                      if (mounted) setState(() {});
++                    },
++                  );
++                },
++              ),
+               Builder(
+                 builder: (ctx) {
+                   final wear = ctx.watch<WearDeviceProvider>();
+diff --git a/app/lib/providers/external_agents_provider.dart b/app/lib/providers/external_agents_provider.dart
+new file mode 100644
+index 0000000000..ca2ce88f94
+--- /dev/null
++++ b/app/lib/providers/external_agents_provider.dart
+@@ -0,0 +1,273 @@
++import 'dart:async';
++
++import 'package:collection/collection.dart';
++import 'package:flutter/widgets.dart';
++import 'package:provider/provider.dart';
++
++import 'package:omi/backend/http/api/external_agents.dart';
++import 'package:omi/backend/schema/external_agent.dart';
++import 'package:omi/env/env.dart';
++import 'package:omi/services/auth_service.dart';
++import 'package:omi/utils/logger.dart';
++
++typedef ExternalAgentsListLoader = Future<List<ExternalAgent>> Function({bool refresh});
++typedef ExternalAgentCreator = Future<ExternalAgent> Function(ExternalAgentCreatePayload payload);
++typedef ExternalAgentUpdater = Future<ExternalAgent> Function(String agentId, ExternalAgentUpdatePayload payload);
++typedef ExternalAgentDeleter = Future<void> Function(String agentId);
++typedef ExternalAgentTester = Future<ExternalAgentTestResult> Function(String agentId);
++
++class ExternalAgentsProvider with ChangeNotifier {
++  ExternalAgentsProvider({
++    ExternalAgentsListLoader? listAgents,
++    ExternalAgentCreator? createAgent,
++    ExternalAgentUpdater? updateAgent,
++    ExternalAgentDeleter? deleteAgent,
++    ExternalAgentTester? testAgent,
++    bool Function()? isSignedIn,
++    List<ExternalAgent>? initialAgents,
++    String? initialSelectedAgentId,
++  })  : _listAgents = listAgents ?? ExternalAgentsApi.listAgents,
++        _createAgent = createAgent ?? ExternalAgentsApi.createAgent,
++        _updateAgent = updateAgent ?? ExternalAgentsApi.updateAgent,
++        _deleteAgent = deleteAgent ?? ExternalAgentsApi.deleteAgent,
++        _testAgent = testAgent ?? ExternalAgentsApi.testAgent,
++        _isSignedIn = isSignedIn ?? (() => AuthService.instance.isSignedIn()),
++        _agents = List<ExternalAgent>.from(initialAgents ?? const []),
++        _selectedAgentId = initialSelectedAgentId,
++        _hasLoaded = initialAgents != null;
++
++  final ExternalAgentsListLoader _listAgents;
++  final ExternalAgentCreator _createAgent;
++  final ExternalAgentUpdater _updateAgent;
++  final ExternalAgentDeleter _deleteAgent;
++  final ExternalAgentTester _testAgent;
++  final bool Function() _isSignedIn;
++
++  List<ExternalAgent> _agents;
++  List<ExternalAgent> get agents => List.unmodifiable(_agents);
++
++  bool _isLoading = false;
++  bool get isLoading => _isLoading;
++
++  bool _hasLoaded;
++  bool get hasLoaded => _hasLoaded;
++
++  String? _error;
++  String? get error => _error;
++
++  String? _selectedAgentId;
++  String? get selectedAgentId => _selectedAgentId;
++
++  final Map<String, ExternalAgentTestResult> _testResults = {};
++  final Set<String> _testingAgentIds = {};
++
++  int _sessionGeneration = 0;
++
++  ExternalAgent? get defaultAgent => _agents.firstWhereOrNull((a) => a.isDefault);
++
++  ExternalAgent? get activeAgent {
++    if (_selectedAgentId == kBuiltinExternalAgentSelector) return null;
++    if (_selectedAgentId != null) {
++      final matched = _agents.firstWhereOrNull((a) => a.id == _selectedAgentId);
++      if (matched != null) return matched;
++    }
++    return defaultAgent;
++  }
++
++  bool get isBuiltinSelected => activeAgent == null;
++
++  String? get effectiveExternalAgentIdForTurn {
++    final active = activeAgent;
++    if (active != null) return active.id;
++    if (_selectedAgentId == kBuiltinExternalAgentSelector || defaultAgent != null) {
++      return kBuiltinExternalAgentSelector;
++    }
++    return null;
++  }
++
++  String? get effectiveThreadModeForTurn => activeAgent?.threadMode.wireValue;
++
++  ExternalAgentTestResult? testResultFor(String agentId) => _testResults[agentId];
++
++  bool isTesting(String agentId) => _testingAgentIds.contains(agentId);
++
++  Future<void> ensureLoaded() async {
++    if (_hasLoaded || _isLoading) return;
++    if (!Env.selfhosted && identical(_listAgents, ExternalAgentsApi.listAgents)) return;
++    if (!_isSignedIn()) return;
++    await fetchAgents();
++  }
++
++  void scheduleEnsureLoaded() {
++    if (_hasLoaded || _isLoading) return;
++    if (!Env.selfhosted && identical(_listAgents, ExternalAgentsApi.listAgents)) return;
++    if (!_isSignedIn()) return;
++    scheduleMicrotask(() {
++      if (!_hasLoaded && !_isLoading) {
++        unawaited(fetchAgents());
++      }
++    });
++  }
++
++  Future<void> fetchAgents({bool refresh = false}) async {
++    final generation = _sessionGeneration;
++    _isLoading = true;
++    _error = null;
++    notifyListeners();
++
++    try {
++      final fetched = await _listAgents(refresh: refresh);
++      if (generation != _sessionGeneration) return;
++      _agents = fetched;
++      _hasLoaded = true;
++      if (_selectedAgentId != null &&
++          _selectedAgentId != kBuiltinExternalAgentSelector &&
++          _agents.every((a) => a.id != _selectedAgentId)) {
++        _selectedAgentId = null;
++      }
++    } catch (e) {
++      if (generation != _sessionGeneration) return;
++      Logger.warning('External agents failed to load: $e');
++      _error = e.toString();
++    } finally {
++      if (generation == _sessionGeneration) {
++        _isLoading = false;
++        notifyListeners();
++      }
++    }
++  }
++
++  void selectAgent(String? agentId) {
++    final normalized = (agentId == null || agentId.trim().isEmpty || agentId == kBuiltinExternalAgentSelector)
++        ? kBuiltinExternalAgentSelector
++        : agentId.trim();
++    if (_selectedAgentId == normalized) return;
++    _selectedAgentId = normalized;
++    notifyListeners();
++  }
++
++  void followDefaultAgent() {
++    if (_selectedAgentId == null) return;
++    _selectedAgentId = null;
++    notifyListeners();
++  }
++
++  Future<ExternalAgent> createAgent(ExternalAgentCreatePayload payload) async {
++    final generation = _sessionGeneration;
++    _error = null;
++    final created = await _createAgent(payload);
++    if (generation != _sessionGeneration) return created;
++    _upsertAgent(created);
++    _hasLoaded = true;
++    notifyListeners();
++    return created;
++  }
++
++  Future<ExternalAgent> updateAgent(String agentId, ExternalAgentUpdatePayload payload) async {
++    final generation = _sessionGeneration;
++    _error = null;
++    final updated = await _updateAgent(agentId, payload);
++    if (generation != _sessionGeneration) return updated;
++    _upsertAgent(updated);
++    notifyListeners();
++    return updated;
++  }
++
++  Future<void> setDefaultAgent(String? agentId) async {
++    if (agentId == null || agentId == kBuiltinExternalAgentSelector) {
++      final current = defaultAgent;
++      if (current == null) return;
++      await updateAgent(current.id, const ExternalAgentUpdatePayload(isDefault: false));
++      return;
++    }
++    await updateAgent(agentId, const ExternalAgentUpdatePayload(isDefault: true));
++  }
++
++  Future<void> deleteAgent(String agentId) async {
++    final generation = _sessionGeneration;
++    _error = null;
++    await _deleteAgent(agentId);
++    if (generation != _sessionGeneration) return;
++    _agents = _agents.where((a) => a.id != agentId).toList();
++    _testResults.remove(agentId);
++    if (_selectedAgentId == agentId) {
++      _selectedAgentId = null;
++    }
++    notifyListeners();
++  }
++
++  Future<ExternalAgentTestResult> testAgent(String agentId) async {
++    final generation = _sessionGeneration;
++    _testingAgentIds.add(agentId);
++    notifyListeners();
++    try {
++      final result = await _testAgent(agentId);
++      if (generation != _sessionGeneration) return result;
++      _testResults[agentId] = result;
++      final index = _agents.indexWhere((a) => a.id == agentId);
++      if (index != -1) {
++        final existing = _agents[index];
++        final effectiveVoice = existing.voiceOverrideId ?? result.discovered.voiceId;
++        final effectiveAvatar = existing.avatarOverrideUrl ?? result.discovered.avatarUrl;
++        _agents[index] = existing.copyWith(
++          discovered: result.discovered,
++          effectiveVoiceId: effectiveVoice,
++          effectiveAvatarUrl: effectiveAvatar,
++        );
++      }
++      return result;
++    } finally {
++      if (generation == _sessionGeneration) {
++        _testingAgentIds.remove(agentId);
++        notifyListeners();
++      }
++    }
++  }
++
++  void _upsertAgent(ExternalAgent agent) {
++    final updatedList = <ExternalAgent>[];
++    var replaced = false;
++    for (final existing in _agents) {
++      if (existing.id == agent.id) {
++        updatedList.add(agent);
++        replaced = true;
++      } else if (agent.isDefault && existing.isDefault) {
++        updatedList.add(existing.copyWith(isDefault: false));
++      } else {
++        updatedList.add(existing);
++      }
++    }
++    if (!replaced) {
++      updatedList.add(agent);
++    }
++    _agents = updatedList;
++  }
++
++  void clearUserData() {
++    _sessionGeneration++;
++    _agents = [];
++    _selectedAgentId = null;
++    _testResults.clear();
++    _testingAgentIds.clear();
++    _isLoading = false;
++    _hasLoaded = false;
++    _error = null;
++    notifyListeners();
++  }
++}
++
++ExternalAgentsProvider? maybeWatchExternalAgents(BuildContext context) {
++  try {
++    return context.watch<ExternalAgentsProvider>();
++  } on ProviderNotFoundException {
++    return null;
++  }
++}
++
++ExternalAgentsProvider? maybeReadExternalAgents(BuildContext context) {
++  try {
++    return context.read<ExternalAgentsProvider>();
++  } on ProviderNotFoundException {
++    return null;
++  }
++}
+diff --git a/app/lib/providers/message_provider.dart b/app/lib/providers/message_provider.dart
+index c36b399c2b..4468faa809 100644
+--- a/app/lib/providers/message_provider.dart
++++ b/app/lib/providers/message_provider.dart
+@@ -40,6 +40,7 @@ import 'package:omi/backend/schema/gen/apps_wire.g.dart' as wire;
+ import 'package:omi/backend/schema/message.dart';
+ import 'package:omi/providers/app_provider.dart';
+ import 'package:omi/providers/chat_history_state.dart';
++import 'package:omi/providers/external_agents_provider.dart';
+ import 'package:omi/backend/http/api/chat_sessions.dart';
+ import 'package:omi/app_globals.dart';
+ import 'package:omi/utils/alerts/app_snackbar.dart';
+@@ -131,8 +132,30 @@ class MessageProvider extends ChangeNotifier with ChatHistoryState {
+ 
+   @override
+   AppProvider? appProvider;
++  ExternalAgentsProvider? externalAgentsProvider;
+   bool _isNextMessageFromVoice = false;
+ 
++  void updateExternalAgentsProvider(ExternalAgentsProvider? provider) {
++    externalAgentsProvider = provider;
++  }
++
++  void onExternalAgentSelected() {
++    if (!canSwitchChat) return;
++    beginChatTurn();
++    chatSessionId = null;
++    isFreshChat = false;
++    historyProblem = null;
++    resetChatDraft();
++    if (externalAgentsProvider?.isBuiltinSelected ?? true) {
++      unawaited(refreshMessages());
++    } else {
++      messages = [];
++      hasCachedMessages = false;
++      hasOlderMessages = false;
++      notifyListeners();
++    }
++  }
++
+   bool showTypingIndicator = false;
+   bool sendingMessage = false;
+ 
+@@ -677,7 +700,15 @@ class MessageProvider extends ChangeNotifier with ChatHistoryState {
+   // and nothing the request produces afterwards is read.
+   Stream<ServerMessageChunk> _voiceReplyWithDeadline(File file) async* {
+     final abort = Completer<void>();
+-    final iterator = StreamIterator(_voiceReplyStreamer([file], abort: abort.future));
++    final stream = identical(_voiceReplyStreamer, sendVoiceMessageStreamServer)
++        ? sendVoiceMessageStreamServer(
++            [file],
++            externalAgentId: externalAgentsProvider?.effectiveExternalAgentIdForTurn,
++            threadMode: externalAgentsProvider?.effectiveThreadModeForTurn,
++            abort: abort.future,
++          )
++        : _voiceReplyStreamer([file], abort: abort.future);
++    final iterator = StreamIterator(stream);
+     final deadline = Completer<bool>();
+     final timer = Timer(_voiceReplyTimeout, () {
+       if (!abort.isCompleted) abort.complete();
+@@ -987,8 +1018,18 @@ class MessageProvider extends ChangeNotifier with ChatHistoryState {
+       }
+     }
+ 
++    final externalAgentId = (currentAppId != null && currentAppId.isNotEmpty)
++        ? null
++        : externalAgentsProvider?.effectiveExternalAgentIdForTurn;
++    final threadMode = (currentAppId != null && currentAppId.isNotEmpty)
++        ? null
++        : externalAgentsProvider?.effectiveThreadModeForTurn;
++    final routingToExternalAgent = externalAgentId != null && externalAgentId != 'builtin';
++
+     try {
+-      await prepareChatSession();
++      if (!routingToExternalAgent) {
++        await prepareChatSession();
++      }
+       final override = replyStreamOverride;
+       final replies = override != null
+           ? override(text, appId: currentAppId, filesId: fileIds, context: context, chatSessionId: chatSessionId)
+@@ -997,7 +1038,9 @@ class MessageProvider extends ChangeNotifier with ChatHistoryState {
+               appId: currentAppId,
+               filesId: fileIds,
+               context: context,
+-              chatSessionId: chatSessionId,
++              chatSessionId: routingToExternalAgent ? null : chatSessionId,
++              externalAgentId: externalAgentId,
++              threadMode: threadMode,
+               cancelSignal: cancel.future,
+             );
+       final iterator = StreamIterator(replies);
+diff --git a/app/lib/ui/selfhost/external_agent_widgets.dart b/app/lib/ui/selfhost/external_agent_widgets.dart
+new file mode 100644
+index 0000000000..b00614d1ab
+--- /dev/null
++++ b/app/lib/ui/selfhost/external_agent_widgets.dart
+@@ -0,0 +1,285 @@
++import 'package:cached_network_image/cached_network_image.dart';
++import 'package:flutter/material.dart';
++
++import 'package:omi/backend/preferences.dart';
++import 'package:omi/backend/schema/external_agent.dart';
++import 'package:omi/env/env.dart';
++import 'package:omi/pages/settings/external_agents_page.dart';
++import 'package:omi/providers/app_provider.dart';
++import 'package:omi/providers/external_agents_provider.dart';
++import 'package:omi/providers/message_provider.dart';
++import 'package:omi/ui/selfhost/remind_brand.dart';
++import 'package:omi/ui/ui.dart';
++import 'package:omi/utils/other/temp.dart';
++import 'package:provider/provider.dart';
++
++/// Resolves the Ask-Agent button label for the active external agent or built-in reMIND chat.
++String askAgentButtonLabel({
++  ExternalAgent? activeAgent,
++  required bool selfhosted,
++  required String fallbackLabel,
++}) {
++  if (activeAgent != null) {
++    return 'Ask ${activeAgent.displayName}';
++  }
++  if (selfhosted) {
++    return 'Ask reMIND';
++  }
++  return fallbackLabel;
++}
++
++/// Circular avatar for an external agent (or built-in reMIND mark when [agent] is null).
++class ExternalAgentAvatar extends StatelessWidget {
++  const ExternalAgentAvatar({
++    super.key,
++    required this.agent,
++    this.size = 24,
++  });
++
++  final ExternalAgent? agent;
++  final double size;
++
++  @override
++  Widget build(BuildContext context) {
++    final current = agent;
++    if (current == null) {
++      return ClipOval(
++        child: SizedBox.square(
++          dimension: size,
++          child: RemindBrandMark(size: size),
++        ),
++      );
++    }
++
++    final apiBaseUrl = _safeApiBaseUrl();
++    final url = current.resolvedAvatarUrl(apiBaseUrl);
++    if (url == null) {
++      return _AgentInitialsAvatar(initials: current.initials, size: size);
++    }
++
++    Map<String, String>? headers;
++    if (current.usesBackendAvatarProxy(apiBaseUrl)) {
++      final token = _safeAuthToken();
++      if (token.isNotEmpty) {
++        headers = {'Authorization': 'Bearer $token'};
++      }
++    }
++
++    return ClipOval(
++      child: SizedBox.square(
++        dimension: size,
++        child: CachedNetworkImage(
++          imageUrl: url,
++          httpHeaders: headers,
++          fit: BoxFit.cover,
++          placeholder: (_, __) => _AgentInitialsAvatar(initials: current.initials, size: size),
++          errorWidget: (_, __, ___) => _AgentInitialsAvatar(initials: current.initials, size: size),
++        ),
++      ),
++    );
++  }
++
++  String? _safeApiBaseUrl() {
++    try {
++      return Env.apiBaseUrl;
++    } catch (_) {
++      return null;
++    }
++  }
++
++  String _safeAuthToken() {
++    try {
++      return SharedPreferencesUtil().authToken;
++    } catch (_) {
++      return '';
++    }
++  }
++}
++
++class _AgentInitialsAvatar extends StatelessWidget {
++  const _AgentInitialsAvatar({required this.initials, required this.size});
++
++  final String initials;
++  final double size;
++
++  @override
++  Widget build(BuildContext context) {
++    return Container(
++      width: size,
++      height: size,
++      alignment: Alignment.center,
++      decoration: BoxDecoration(
++        color: OmiColors.surface3,
++        shape: BoxShape.circle,
++        border: Border.all(color: OmiColors.cyber.withValues(alpha: 0.45), width: 1),
++      ),
++      child: Text(
++        initials,
++        style: OmiType.caption.copyWith(
++          fontSize: (size * 0.42).clamp(9, 16),
++          fontWeight: FontWeight.w700,
++          color: OmiColors.textPrimary,
++          height: 1,
++        ),
++      ),
++    );
++  }
++}
++
++/// Compact pill showing the active agent's avatar and name (e.g. "Ask Gaia" or "Ask reMIND").
++class AskAgentPillRow extends StatelessWidget {
++  const AskAgentPillRow({
++    super.key,
++    required this.agent,
++    required this.label,
++    this.avatarSize = 24,
++    this.textStyle,
++  });
++
++  final ExternalAgent? agent;
++  final String label;
++  final double avatarSize;
++  final TextStyle? textStyle;
++
++  @override
++  Widget build(BuildContext context) {
++    return Row(
++      mainAxisSize: MainAxisSize.min,
++      mainAxisAlignment: MainAxisAlignment.center,
++      children: [
++        ExternalAgentAvatar(agent: agent, size: avatarSize),
++        const SizedBox(width: OmiSpacing.xs),
++        Flexible(
++          child: Text(
++            label,
++            maxLines: 1,
++            overflow: TextOverflow.ellipsis,
++            textAlign: TextAlign.center,
++            style: textStyle ??
++                OmiType.subhead.copyWith(
++                  color: OmiColors.textPrimary,
++                  fontWeight: FontWeight.w500,
++                ),
++          ),
++        ),
++      ],
++    );
++  }
++}
++
++/// Opens the quick chat agent switcher sheet from the mobile chat header.
++Future<void> showChatAgentSwitcherSheet(BuildContext context) async {
++  final agentsProvider = maybeReadExternalAgents(context);
++  if (agentsProvider == null) return;
++  agentsProvider.scheduleEnsureLoaded();
++
++  final messageProvider = _maybeRead<MessageProvider>(context);
++  final appProvider = _maybeRead<AppProvider>(context);
++
++  await showOmiSheet<void>(
++    context: context,
++    title: 'Choose Agent',
++    builder: (sheetContext) {
++      return ChangeNotifierProvider<ExternalAgentsProvider>.value(
++        value: agentsProvider,
++        child: Consumer<ExternalAgentsProvider>(
++          builder: (ctx, provider, _) {
++            final active = provider.activeAgent;
++            final hasDefaultExternal = provider.defaultAgent != null;
++
++            void pickTarget(String? agentId) {
++              Navigator.of(sheetContext).pop();
++              OmiHaptics.selection();
++              if (appProvider != null && appProvider.selectedChatAppId.isNotEmpty) {
++                appProvider.setSelectedChatAppId('no_selected');
++              }
++              provider.selectAgent(agentId);
++              messageProvider?.onExternalAgentSelected();
++            }
++
++            return Column(
++              mainAxisSize: MainAxisSize.min,
++              crossAxisAlignment: CrossAxisAlignment.stretch,
++              children: [
++                if (provider.isLoading && provider.agents.isEmpty)
++                  const Padding(
++                    padding: EdgeInsets.symmetric(vertical: OmiSpacing.lg),
++                    child: Center(child: OmiSpinner(size: OmiSpinnerSize.small)),
++                  )
++                else ...[
++                  OmiSettingsGroup(
++                    children: [
++                      OmiSettingsRow(
++                        key: const ValueKey('agent_switcher_builtin'),
++                        leading: const ExternalAgentAvatar(agent: null, size: 28),
++                        title: 'reMIND',
++                        subtitle: hasDefaultExternal ? 'Built-in chat' : 'Built-in chat · Default',
++                        trailing: active == null
++                            ? Icon(Icons.check_rounded, color: OmiColors.cyber, size: 20)
++                            : null,
++                        showChevron: false,
++                        onTap: () => pickTarget(kBuiltinExternalAgentSelector),
++                      ),
++                      for (final agent in provider.agents)
++                        OmiSettingsRow(
++                          key: ValueKey('agent_switcher_${agent.id}'),
++                          leading: ExternalAgentAvatar(agent: agent, size: 28),
++                          title: agent.displayName,
++                          subtitle: _agentSwitcherSubtitle(agent),
++                          trailing: active?.id == agent.id
++                              ? Icon(Icons.check_rounded, color: OmiColors.cyber, size: 20)
++                              : null,
++                          showChevron: false,
++                          onTap: () => pickTarget(agent.id),
++                        ),
++                    ],
++                  ),
++                  if (provider.error != null) ...[
++                    const SizedBox(height: OmiSpacing.xs),
++                    Text(
++                      provider.error!,
++                      style: OmiType.caption.copyWith(color: OmiColors.danger),
++                    ),
++                  ],
++                  const SizedBox(height: OmiSpacing.md),
++                  OmiSettingsGroup(
++                    children: [
++                      OmiSettingsRow(
++                        key: const ValueKey('agent_switcher_manage'),
++                        leading: const Icon(Icons.tune_rounded, size: 20),
++                        title: 'Manage Agents',
++                        subtitle: 'Add, test, or set default external agents',
++                        showChevron: true,
++                        onTap: () async {
++                          Navigator.of(sheetContext).pop();
++                          await routeToPage(context, const ExternalAgentsSettingsPage());
++                        },
++                      ),
++                    ],
++                  ),
++                ],
++              ],
++            );
++          },
++        ),
++      );
++    },
++  );
++}
++
++String _agentSwitcherSubtitle(ExternalAgent agent) {
++  final parts = <String>[
++    agent.adapter.label,
++    agent.threadMode.wireValue,
++    if (agent.isDefault) 'Default',
++  ];
++  return parts.join(' · ');
++}
++
++T? _maybeRead<T>(BuildContext context) {
++  try {
++    return context.read<T>();
++  } on ProviderNotFoundException {
++    return null;
++  }
++}
+diff --git a/app/lib/utils/auth/clear_user_state.dart b/app/lib/utils/auth/clear_user_state.dart
+index 9fe2cfb467..8701de1b66 100644
+--- a/app/lib/utils/auth/clear_user_state.dart
++++ b/app/lib/utils/auth/clear_user_state.dart
+@@ -8,6 +8,7 @@ import 'package:omi/providers/app_provider.dart';
+ import 'package:omi/providers/capture_provider.dart';
+ import 'package:omi/providers/conversation_provider.dart';
+ import 'package:omi/providers/device_provider.dart';
++import 'package:omi/providers/external_agents_provider.dart';
+ import 'package:omi/providers/folder_provider.dart';
+ import 'package:omi/providers/goals_provider.dart';
+ import 'package:omi/providers/home_provider.dart';
+@@ -50,6 +51,7 @@ void clearAllUserState(BuildContext context) {
+   context.read<TaskIntegrationProvider>().clearUserData();
+   context.read<IntegrationProvider>().clearUserData();
+   context.read<McpProvider>().clearUserData();
++  maybeReadExternalAgents(context)?.clearUserData();
+   context.read<PaymentMethodProvider>().clearUserData();
+   // No tasks or conversation titles stay on the Home Screen after signing out.
+   unawaited(HomeWidgetsService.instance.clear());
+diff --git a/app/lib/widgets/conversation_bottom_bar.dart b/app/lib/widgets/conversation_bottom_bar.dart
+index fcdca3f143..a422664eba 100644
+--- a/app/lib/widgets/conversation_bottom_bar.dart
++++ b/app/lib/widgets/conversation_bottom_bar.dart
+@@ -20,6 +20,9 @@ import 'package:omi/utils/audio/audio_timeline_mapper.dart';
+ import 'package:omi/utils/audio/conversation_playback_controller.dart';
+ import 'package:omi/utils/audio/partial_audio_coverage.dart';
+ import 'package:omi/utils/logger.dart';
++import 'package:omi/env/env.dart';
++import 'package:omi/providers/external_agents_provider.dart';
++import 'package:omi/ui/selfhost/external_agent_widgets.dart';
+ import 'package:omi/ui/ui.dart';
+ import 'package:omi/widgets/home_bottom_bar.dart' show kAskOmiGlyph;
+ 
+@@ -945,9 +948,17 @@ class _ConversationBottomBarState extends State<ConversationBottomBar> {
+     widget.onAskOmi?.call();
+   }
+ 
+-  /// "Ask Omi", centred in a full-width 56 pt capsule.
++  /// "Ask <Agent>" (or "Ask reMIND" / "Ask Omi"), centred in a full-width 56 pt capsule.
+   Widget _buildAskBar(BuildContext context) {
+-    final label = context.l10n.askOmi;
++    final agentsProvider = maybeWatchExternalAgents(context);
++    agentsProvider?.scheduleEnsureLoaded();
++    final activeAgent = agentsProvider?.activeAgent;
++    final showAgentPill = activeAgent != null || (Env.selfhosted && agentsProvider != null);
++    final label = askAgentButtonLabel(
++      activeAgent: activeAgent,
++      selfhosted: Env.selfhosted && agentsProvider != null,
++      fallbackLabel: context.l10n.askOmi,
++    );
+     return Semantics(
+       button: true,
+       label: label,
+@@ -961,7 +972,19 @@ class _ConversationBottomBarState extends State<ConversationBottomBar> {
+           child: InkWell(
+             borderRadius: OmiRadius.pillAll,
+             onTap: _askOmi,
+-            child: Center(child: Text(label, style: OmiType.headline)),
++            child: Center(
++              child: showAgentPill
++                  ? Padding(
++                      padding: const EdgeInsets.symmetric(horizontal: OmiSpacing.md),
++                      child: AskAgentPillRow(
++                        agent: activeAgent,
++                        label: label,
++                        avatarSize: 22,
++                        textStyle: OmiType.headline,
++                      ),
++                    )
++                  : Text(label, style: OmiType.headline),
++            ),
+           ),
+         ),
+       ),
+@@ -970,7 +993,14 @@ class _ConversationBottomBarState extends State<ConversationBottomBar> {
+ 
+   /// The round Ask button beside the player: a 56 pt circle in the primary ink, as tall as the bar.
+   Widget _buildAskButton(BuildContext context) {
+-    final label = context.l10n.askOmi;
++    final agentsProvider = maybeWatchExternalAgents(context);
++    agentsProvider?.scheduleEnsureLoaded();
++    final activeAgent = agentsProvider?.activeAgent;
++    final label = askAgentButtonLabel(
++      activeAgent: activeAgent,
++      selfhosted: Env.selfhosted && agentsProvider != null,
++      fallbackLabel: context.l10n.askOmi,
++    );
+     return Tooltip(
+       message: label,
+       excludeFromSemantics: true,
+@@ -987,7 +1017,11 @@ class _ConversationBottomBarState extends State<ConversationBottomBar> {
+             onTap: _askOmi,
+             child: SizedBox.square(
+               dimension: 56,
+-              child: Center(child: FaIcon(kAskOmiGlyph, size: 20, color: OmiColors.onAccent)),
++              child: Center(
++                child: activeAgent != null
++                    ? ExternalAgentAvatar(agent: activeAgent, size: 32)
++                    : FaIcon(kAskOmiGlyph, size: 20, color: OmiColors.onAccent),
++              ),
+             ),
+           ),
+         ),
+diff --git a/app/lib/widgets/home_bottom_bar.dart b/app/lib/widgets/home_bottom_bar.dart
+index 81bba37f6a..36f31eaeee 100644
+--- a/app/lib/widgets/home_bottom_bar.dart
++++ b/app/lib/widgets/home_bottom_bar.dart
+@@ -4,7 +4,9 @@ import 'package:flutter/material.dart';
+ import 'package:font_awesome_flutter/font_awesome_flutter.dart';
+ 
+ import 'package:omi/env/env.dart';
++import 'package:omi/providers/external_agents_provider.dart';
+ import 'package:omi/ui/omi_tokens.dart';
++import 'package:omi/ui/selfhost/external_agent_widgets.dart';
+ import 'package:omi/ui/selfhost/remind_brand.dart';
+ import 'package:omi/utils/l10n_extensions.dart';
+ 
+@@ -94,7 +96,34 @@ class HomeAskAnythingButton extends StatelessWidget {
+ 
+   @override
+   Widget build(BuildContext context) {
+-    final label = context.l10n.askAnything;
++    final agentsProvider = maybeWatchExternalAgents(context);
++    agentsProvider?.scheduleEnsureLoaded();
++    final activeAgent = agentsProvider?.activeAgent;
++    final showAgentPill = activeAgent != null || (Env.selfhosted && agentsProvider != null);
++    final label = askAgentButtonLabel(
++      activeAgent: activeAgent,
++      selfhosted: Env.selfhosted && agentsProvider != null,
++      fallbackLabel: context.l10n.askAnything,
++    );
++    final childContent = showAgentPill
++        ? Padding(
++            padding: const EdgeInsets.symmetric(horizontal: OmiSpacing.md),
++            child: AskAgentPillRow(
++              agent: activeAgent,
++              label: label,
++              avatarSize: 24,
++            ),
++          )
++        : Text(
++            label,
++            style: OmiType.subhead.copyWith(
++              color: OmiColors.textPrimary,
++              fontWeight: FontWeight.w500,
++            ),
++            textAlign: TextAlign.center,
++            overflow: TextOverflow.ellipsis,
++          );
++
+     return Semantics(
+       container: true,
+       button: true,
+@@ -111,15 +140,7 @@ class HomeAskAnythingButton extends StatelessWidget {
+                   height: kHomeChatBarHeight,
+                   alignment: Alignment.center,
+                   color: OmiColors.surface1,
+-                  child: Text(
+-                    label,
+-                    style: OmiType.subhead.copyWith(
+-                      color: OmiColors.textPrimary,
+-                      fontWeight: FontWeight.w500,
+-                    ),
+-                    textAlign: TextAlign.center,
+-                    overflow: TextOverflow.ellipsis,
+-                  ),
++                  child: childContent,
+                 ),
+               )
+             : Container(
+@@ -130,15 +151,7 @@ class HomeAskAnythingButton extends StatelessWidget {
+                   borderRadius: OmiRadius.pillAll,
+                   border: Border.all(color: OmiColors.border, width: 1),
+                 ),
+-                child: Text(
+-                  label,
+-                  style: OmiType.subhead.copyWith(
+-                    color: OmiColors.textPrimary,
+-                    fontWeight: FontWeight.w500,
+-                  ),
+-                  textAlign: TextAlign.center,
+-                  overflow: TextOverflow.ellipsis,
+-                ),
++                child: childContent,
+               ),
+       ),
+     );
+diff --git a/app/test/unit/external_agents_provider_test.dart b/app/test/unit/external_agents_provider_test.dart
+new file mode 100644
+index 0000000000..29ae1144c7
+--- /dev/null
++++ b/app/test/unit/external_agents_provider_test.dart
+@@ -0,0 +1,251 @@
++import 'package:flutter_test/flutter_test.dart';
++import 'package:omi/backend/schema/external_agent.dart';
++import 'package:omi/providers/external_agents_provider.dart';
++
++ExternalAgent _sampleAgent({
++  String id = 'agent-1',
++  String name = 'Research Agent',
++  ExternalAgentAdapter adapter = ExternalAgentAdapter.remindAgent,
++  String endpointUrl = 'http://host.docker.internal:8765',
++  bool hasAuthHeader = true,
++  bool isDefault = false,
++  ExternalAgentThreadMode threadMode = ExternalAgentThreadMode.main,
++  String? avatarOverrideUrl,
++  String? voiceOverrideId,
++  String? avatarThumbnailPath = '/v1/external-agents/agent-1/avatar',
++  String? effectiveVoiceId = 'af_heart',
++  ExternalAgentDiscoveredMetadata? discovered,
++}) {
++  return ExternalAgent(
++    id: id,
++    name: name,
++    adapter: adapter,
++    endpointUrl: endpointUrl,
++    hasAuthHeader: hasAuthHeader,
++    isDefault: isDefault,
++    threadMode: threadMode,
++    avatarOverrideUrl: avatarOverrideUrl,
++    voiceOverrideId: voiceOverrideId,
++    avatarThumbnailPath: avatarThumbnailPath,
++    effectiveVoiceId: effectiveVoiceId,
++    discovered: discovered ??
++        const ExternalAgentDiscoveredMetadata(
++          chat: true,
++          streaming: true,
++          nativeTts: true,
++          threads: true,
++          displayName: 'Research Agent',
++          voiceId: 'af_heart',
++          features: ['chat', 'streaming', 'native_tts', 'threads'],
++          source: 'manifest',
++          reachable: true,
++        ),
++  );
++}
++
++void main() {
++  group('ExternalAgent schema & validation', () {
++    test('parses backend ExternalAgentResponse JSON and resolves avatar proxy URL', () {
++      final agent = ExternalAgent.fromJson(const {
++        'id': 'ag-42',
++        'name': 'Lab Assistant',
++        'adapter': 'remind_agent',
++        'endpoint_url': 'http://host.docker.internal:8765',
++        'has_auth_header': true,
++        'model': null,
++        'is_default': true,
++        'thread_mode': 'dedicated',
++        'avatar_override_url': null,
++        'voice_override_id': 'am_michael',
++        'effective_avatar_url': 'http://host.docker.internal:8765/avatar.png',
++        'avatar_thumbnail_path': '/v1/external-agents/ag-42/avatar',
++        'effective_voice_id': 'am_michael',
++        'discovered': {
++          'chat': true,
++          'streaming': true,
++          'native_tts': true,
++          'threads': true,
++          'approvals': false,
++          'display_name': 'Lab Manifest Name',
++          'avatar_url': 'http://host.docker.internal:8765/avatar.png',
++          'voice_id': 'af_heart',
++          'features': ['chat', 'streaming', 'native_tts', 'threads'],
++          'source': 'manifest',
++          'reachable': true,
++        },
++      });
++
++      expect(agent.id, 'ag-42');
++      expect(agent.adapter, ExternalAgentAdapter.remindAgent);
++      expect(agent.threadMode, ExternalAgentThreadMode.dedicated);
++      expect(agent.hasAuthHeader, isTrue);
++      expect(agent.isDefault, isTrue);
++      expect(agent.initials, 'LA');
++      expect(
++        agent.resolvedAvatarUrl('https://remind.example.com/'),
++        'https://remind.example.com/v1/external-agents/ag-42/avatar',
++      );
++      expect(agent.usesBackendAvatarProxy('https://remind.example.com/'), isTrue);
++      expect(agent.discovered.nativeTts, isTrue);
++      expect(agent.discovered.features, containsAll(['chat', 'streaming', 'native_tts', 'threads']));
++    });
++
++    test('validateExternalAgentUrl enforces http/https, hostname, and no embedded credentials', () {
++      expect(validateExternalAgentUrl('', fieldLabel: 'Endpoint URL'), isNotNull);
++      expect(validateExternalAgentUrl('', fieldLabel: 'Avatar URL', requiredField: false), isNull);
++      expect(validateExternalAgentUrl('ftp://example.com', fieldLabel: 'Endpoint URL'), isNotNull);
++      expect(validateExternalAgentUrl('http://user:pass@example.com', fieldLabel: 'Endpoint URL'), isNotNull);
++      expect(validateExternalAgentUrl('https://', fieldLabel: 'Endpoint URL'), isNotNull);
++      expect(validateExternalAgentUrl('https://agent.example.com/v1', fieldLabel: 'Endpoint URL'), isNull);
++      expect(validateExternalAgentUrl('http://host.docker.internal:8765', fieldLabel: 'Endpoint URL'), isNull);
++    });
++
++    test('ExternalAgentUpdatePayload serializes explicit clears and preserves omitted auth', () {
++      const keepAuth = ExternalAgentUpdatePayload(
++        name: 'Updated',
++        model: '',
++        includeModel: true,
++        avatarOverrideUrl: '',
++        includeAvatarOverrideUrl: true,
++        voiceOverrideId: 'af_kore',
++        includeVoiceOverrideId: true,
++      );
++      final keepJson = keepAuth.toJson();
++      expect(keepJson.containsKey('auth_header'), isFalse);
++      expect(keepJson.containsKey('clear_auth_header'), isFalse);
++      expect(keepJson.containsKey('model'), isTrue);
++      expect(keepJson['model'], isNull);
++      expect(keepJson['avatar_override_url'], isNull);
++      expect(keepJson['voice_override_id'], 'af_kore');
++
++      const clearAuth = ExternalAgentUpdatePayload(clearAuthHeader: true);
++      expect(clearAuth.toJson(), {'clear_auth_header': true});
++    });
++  });
++
++  group('ExternalAgentsProvider', () {
++    test('resolves activeAgent from default and supports switching to built-in or another agent', () {
++      final a1 = _sampleAgent(id: 'a1', name: 'Alpha', isDefault: true, threadMode: ExternalAgentThreadMode.main);
++      final a2 = _sampleAgent(id: 'a2', name: 'Beta', isDefault: false, threadMode: ExternalAgentThreadMode.dedicated);
++      final provider = ExternalAgentsProvider(initialAgents: [a1, a2]);
++
++      expect(provider.defaultAgent?.id, 'a1');
++      expect(provider.activeAgent?.id, 'a1');
++      expect(provider.isBuiltinSelected, isFalse);
++      expect(provider.effectiveExternalAgentIdForTurn, 'a1');
++      expect(provider.effectiveThreadModeForTurn, 'main');
++
++      provider.selectAgent(kBuiltinExternalAgentSelector);
++      expect(provider.activeAgent, isNull);
++      expect(provider.isBuiltinSelected, isTrue);
++      expect(provider.effectiveExternalAgentIdForTurn, kBuiltinExternalAgentSelector);
++      expect(provider.effectiveThreadModeForTurn, isNull);
++
++      provider.selectAgent('a2');
++      expect(provider.activeAgent?.id, 'a2');
++      expect(provider.effectiveExternalAgentIdForTurn, 'a2');
++      expect(provider.effectiveThreadModeForTurn, 'dedicated');
++    });
++
++    test('falls back to built-in when no external agent is default', () {
++      final a1 = _sampleAgent(id: 'a1', name: 'Alpha', isDefault: false);
++      final provider = ExternalAgentsProvider(initialAgents: [a1]);
++
++      expect(provider.defaultAgent, isNull);
++      expect(provider.activeAgent, isNull);
++      expect(provider.isBuiltinSelected, isTrue);
++      expect(provider.effectiveExternalAgentIdForTurn, isNull);
++    });
++
++    test('CRUD and /test update agent state and respect local overrides', () async {
++      final store = <ExternalAgent>[
++        _sampleAgent(id: 'a1', name: 'Alpha', isDefault: true, voiceOverrideId: 'am_puck'),
++      ];
++
++      final provider = ExternalAgentsProvider(
++        listAgents: ({bool refresh = false}) async => List.of(store),
++        createAgent: (payload) async {
++          final created = _sampleAgent(
++            id: 'a2',
++            name: payload.name,
++            adapter: payload.adapter,
++            endpointUrl: payload.endpointUrl,
++            isDefault: payload.isDefault,
++            threadMode: payload.threadMode,
++          );
++          store.add(created);
++          return created;
++        },
++        updateAgent: (id, payload) async {
++          final idx = store.indexWhere((a) => a.id == id);
++          final updated = store[idx].copyWith(
++            isDefault: payload.isDefault ?? store[idx].isDefault,
++            threadMode: payload.threadMode ?? store[idx].threadMode,
++          );
++          store[idx] = updated;
++          return updated;
++        },
++        deleteAgent: (id) async {
++          store.removeWhere((a) => a.id == id);
++        },
++        testAgent: (id) async => const ExternalAgentTestResult(
++          agentId: 'a1',
++          adapter: ExternalAgentAdapter.remindAgent,
++          ok: true,
++          statusCode: 200,
++          latencyMs: 37,
++          probeUrl: 'http://host.docker.internal:8765/agent.json',
++          discovered: ExternalAgentDiscoveredMetadata(
++            chat: true,
++            streaming: true,
++            nativeTts: true,
++            threads: true,
++            approvals: true,
++            displayName: 'Alpha Live',
++            voiceId: 'af_heart',
++            features: ['chat', 'streaming', 'native_tts', 'threads', 'approvals'],
++            source: 'manifest',
++            reachable: true,
++          ),
++          features: ['chat', 'streaming', 'native_tts', 'threads', 'approvals'],
++        ),
++        isSignedIn: () => true,
++      );
++
++      await provider.fetchAgents();
++      expect(provider.agents.length, 1);
++
++      final result = await provider.testAgent('a1');
++      expect(result.ok, isTrue);
++      expect(provider.testResultFor('a1')?.latencyMs, 37);
++      expect(provider.agents.first.discovered.approvals, isTrue);
++      // Local voice override takes precedence over manifest voice_id.
++      expect(provider.agents.first.effectiveVoiceId, 'am_puck');
++
++      await provider.createAgent(
++        const ExternalAgentCreatePayload(
++          name: 'Beta',
++          adapter: ExternalAgentAdapter.openai,
++          endpointUrl: 'http://host.docker.internal:8642/v1',
++          isDefault: true,
++          threadMode: ExternalAgentThreadMode.dedicated,
++        ),
++      );
++      expect(provider.agents.length, 2);
++      expect(provider.defaultAgent?.id, 'a2');
++      expect(provider.agents.firstWhere((a) => a.id == 'a1').isDefault, isFalse);
++
++      await provider.setDefaultAgent(null);
++      expect(provider.defaultAgent, isNull);
++
++      provider.selectAgent('a2');
++      await provider.deleteAgent('a2');
++      expect(provider.agents.length, 1);
++      expect(provider.selectedAgentId, isNull);
++
++      provider.clearUserData();
++      expect(provider.agents, isEmpty);
++      expect(provider.hasLoaded, isFalse);
++    });
++  });
++}
+diff --git a/app/test/widgets/external_agents_ui_test.dart b/app/test/widgets/external_agents_ui_test.dart
+new file mode 100644
+index 0000000000..1626034393
+--- /dev/null
++++ b/app/test/widgets/external_agents_ui_test.dart
+@@ -0,0 +1,273 @@
++import 'package:flutter/material.dart';
++import 'package:flutter_test/flutter_test.dart';
++import 'package:provider/provider.dart';
++import 'package:shared_preferences/shared_preferences.dart';
++
++import 'package:omi/backend/preferences.dart';
++import 'package:omi/backend/schema/external_agent.dart';
++import 'package:omi/backend/schema/message.dart';
++import 'package:omi/l10n/app_localizations.dart';
++import 'package:omi/pages/chat/widgets/chat_chrome.dart';
++import 'package:omi/pages/settings/external_agents_page.dart';
++import 'package:omi/providers/app_provider.dart';
++import 'package:omi/providers/external_agents_provider.dart';
++import 'package:omi/providers/message_provider.dart';
++import 'package:omi/ui/omi_theme.dart';
++import 'package:omi/widgets/home_bottom_bar.dart';
++
++ExternalAgent _agent({
++  required String id,
++  required String name,
++  bool isDefault = false,
++  bool hasAuthHeader = false,
++  ExternalAgentAdapter adapter = ExternalAgentAdapter.remindAgent,
++  ExternalAgentThreadMode threadMode = ExternalAgentThreadMode.main,
++}) {
++  return ExternalAgent(
++    id: id,
++    name: name,
++    adapter: adapter,
++    endpointUrl: 'http://host.docker.internal:8765',
++    hasAuthHeader: hasAuthHeader,
++    isDefault: isDefault,
++    threadMode: threadMode,
++    discovered: const ExternalAgentDiscoveredMetadata(
++      chat: true,
++      streaming: true,
++      nativeTts: true,
++      threads: true,
++      features: ['chat', 'streaming', 'native_tts', 'threads'],
++      source: 'manifest',
++      reachable: true,
++    ),
++  );
++}
++
++Widget _appHost({
++  required Widget child,
++  ExternalAgentsProvider? agentsProvider,
++  AppProvider? appProvider,
++  MessageProvider? messageProvider,
++}) {
++  final providers = [
++    if (agentsProvider != null) ChangeNotifierProvider<ExternalAgentsProvider>.value(value: agentsProvider),
++    if (appProvider != null) ChangeNotifierProvider<AppProvider>.value(value: appProvider),
++    if (messageProvider != null) ChangeNotifierProvider<MessageProvider>.value(value: messageProvider),
++  ];
++  final app = MaterialApp(
++    theme: buildOmiTheme(brightness: Brightness.dark),
++    localizationsDelegates: AppLocalizations.localizationsDelegates,
++    supportedLocales: AppLocalizations.supportedLocales,
++    home: child,
++  );
++  if (providers.isEmpty) return app;
++  return MultiProvider(providers: providers, child: app);
++}
++
++void main() {
++  setUp(() async {
++    SharedPreferences.setMockInitialValues({});
++    await SharedPreferencesUtil.init();
++  });
++
++  testWidgets('HomeAskAnythingButton displays active agent pill and falls back when switched to built-in', (
++    tester,
++  ) async {
++    final agentsProvider = ExternalAgentsProvider(
++      initialAgents: [_agent(id: 'ag-1', name: 'Atlas', isDefault: true)],
++    );
++
++    var tapped = false;
++    await tester.pumpWidget(
++      _appHost(
++        agentsProvider: agentsProvider,
++        child: Scaffold(
++          body: Center(
++            child: SizedBox(
++              width: 300,
++              child: HomeAskAnythingButton(onTap: () => tapped = true),
++            ),
++          ),
++        ),
++      ),
++    );
++    await tester.pumpAndSettle();
++
++    expect(find.text('Ask Atlas'), findsOneWidget);
++    expect(find.text('AT'), findsOneWidget);
++
++    await tester.tap(find.byKey(const ValueKey('home_ask_omi_bar')));
++    expect(tapped, isTrue);
++
++    agentsProvider.selectAgent(kBuiltinExternalAgentSelector);
++    await tester.pumpAndSettle();
++    expect(find.text('Ask Atlas'), findsNothing);
++  });
++
++  testWidgets('ChatHeader quick switcher jumps between built-in reMIND and registered External Agents', (
++    tester,
++  ) async {
++    final agentsProvider = ExternalAgentsProvider(
++      initialAgents: [
++        _agent(id: 'ag-1', name: 'Atlas', isDefault: true),
++        _agent(id: 'ag-2', name: 'Hermes', adapter: ExternalAgentAdapter.openai),
++      ],
++    );
++    final appProvider = AppProvider();
++    final messageProvider = MessageProvider()
++      ..updateAppProvider(appProvider)
++      ..updateExternalAgentsProvider(agentsProvider);
++    messageProvider.legacyMessagesLoader = ({String? appId, bool dropdownSelected = false}) async =>
++        const <ServerMessage>[];
++
++    await tester.pumpWidget(
++      _appHost(
++        agentsProvider: agentsProvider,
++        appProvider: appProvider,
++        messageProvider: messageProvider,
++        child: Scaffold(
++          appBar: ChatHeader(provider: messageProvider),
++          body: const SizedBox.shrink(),
++        ),
++      ),
++    );
++    await tester.pumpAndSettle();
++
++    expect(find.byKey(const ValueKey('chat_agent_switcher')), findsOneWidget);
++    expect(find.text('Atlas'), findsOneWidget);
++
++    await tester.tap(find.byKey(const ValueKey('chat_agent_switcher')));
++    await tester.pumpAndSettle();
++
++    expect(find.text('Choose Agent'), findsOneWidget);
++    expect(find.byKey(const ValueKey('agent_switcher_builtin')), findsOneWidget);
++    expect(find.byKey(const ValueKey('agent_switcher_ag-1')), findsOneWidget);
++    expect(find.byKey(const ValueKey('agent_switcher_ag-2')), findsOneWidget);
++
++    await tester.tap(find.byKey(const ValueKey('agent_switcher_ag-2')));
++    await tester.pumpAndSettle();
++
++    expect(agentsProvider.activeAgent?.id, 'ag-2');
++    expect(find.text('Hermes'), findsOneWidget);
++
++    await tester.tap(find.byKey(const ValueKey('chat_agent_switcher')));
++    await tester.pumpAndSettle();
++    await tester.tap(find.byKey(const ValueKey('agent_switcher_builtin')));
++    await tester.pumpAndSettle();
++
++    expect(agentsProvider.activeAgent, isNull);
++    expect(agentsProvider.effectiveExternalAgentIdForTurn, kBuiltinExternalAgentSelector);
++    expect(find.text('reMIND'), findsOneWidget);
++  });
++
++  testWidgets('Settings -> Agents page supports add, test probe, default toggle, and delete', (tester) async {
++    final backing = <ExternalAgent>[];
++    var nextId = 1;
++
++    final agentsProvider = ExternalAgentsProvider(
++      initialAgents: const [],
++      createAgent: (payload) async {
++        final created = ExternalAgent(
++          id: 'ag-${nextId++}',
++          name: payload.name,
++          adapter: payload.adapter,
++          endpointUrl: payload.endpointUrl,
++          hasAuthHeader: (payload.authHeader ?? '').trim().isNotEmpty,
++          model: payload.model,
++          isDefault: payload.isDefault,
++          threadMode: payload.threadMode,
++          avatarOverrideUrl: payload.avatarOverrideUrl,
++          voiceOverrideId: payload.voiceOverrideId,
++        );
++        backing.add(created);
++        return created;
++      },
++      updateAgent: (id, payload) async {
++        final idx = backing.indexWhere((a) => a.id == id);
++        final updated = backing[idx].copyWith(
++          name: payload.name ?? backing[idx].name,
++          isDefault: payload.isDefault ?? backing[idx].isDefault,
++          threadMode: payload.threadMode ?? backing[idx].threadMode,
++        );
++        backing[idx] = updated;
++        return updated;
++      },
++      deleteAgent: (id) async {
++        backing.removeWhere((a) => a.id == id);
++      },
++      testAgent: (id) async => ExternalAgentTestResult(
++        agentId: id,
++        adapter: ExternalAgentAdapter.remindAgent,
++        ok: true,
++        statusCode: 200,
++        latencyMs: 28,
++        probeUrl: 'http://host.docker.internal:8765/agent.json',
++        discovered: const ExternalAgentDiscoveredMetadata(
++          chat: true,
++          streaming: true,
++          nativeTts: true,
++          threads: true,
++          displayName: 'Lab Agent',
++          voiceId: 'af_heart',
++          features: ['chat', 'streaming', 'native_tts', 'threads'],
++          source: 'manifest',
++          reachable: true,
++        ),
++        features: const ['chat', 'streaming', 'native_tts', 'threads'],
++      ),
++    );
++
++    await tester.pumpWidget(
++      _appHost(
++        agentsProvider: agentsProvider,
++        child: const ExternalAgentsSettingsPage(),
++      ),
++    );
++    await tester.pumpAndSettle();
++
++    expect(find.text('No external agents configured'), findsOneWidget);
++
++    await tester.tap(find.byKey(const ValueKey('external_agents_empty_add')));
++    await tester.pumpAndSettle();
++
++    await tester.enterText(find.byKey(const ValueKey('agent_form_name')), 'Lab Agent');
++    await tester.enterText(find.byKey(const ValueKey('agent_form_endpoint')), 'http://host.docker.internal:8765');
++    await tester.enterText(find.byKey(const ValueKey('agent_form_auth')), 'Bearer dev-secret');
++    await tester.tap(find.byKey(const ValueKey('agent_form_thread_dedicated')));
++    await tester.pump();
++    await tester.ensureVisible(find.byKey(const ValueKey('agent_form_submit')));
++    await tester.tap(find.byKey(const ValueKey('agent_form_submit')));
++    await tester.pumpAndSettle();
++
++    expect(find.byKey(const ValueKey('external_agent_card_ag-1')), findsOneWidget);
++    expect(find.text('Lab Agent'), findsOneWidget);
++
++    await tester.tap(find.byKey(const ValueKey('external_agent_test_ag-1')));
++    await tester.pumpAndSettle();
++
++    expect(find.byKey(const ValueKey('external_agent_probe_ag-1')), findsOneWidget);
++    expect(find.textContaining('Probe OK · 28ms'), findsOneWidget);
++    expect(find.text('native_tts'), findsOneWidget);
++
++    await tester.tap(find.byKey(const ValueKey('external_agent_default_ag-1')));
++    await tester.pumpAndSettle();
++    expect(agentsProvider.defaultAgent?.id, 'ag-1');
++
++    await tester.tap(find.byKey(const ValueKey('external_agent_edit_ag-1')));
++    await tester.pumpAndSettle();
++    expect(find.byKey(const ValueKey('agent_form_clear_auth')), findsOneWidget);
++    await tester.enterText(find.byKey(const ValueKey('agent_form_name')), 'Lab Agent v2');
++    await tester.ensureVisible(find.byKey(const ValueKey('agent_form_submit')));
++    await tester.tap(find.byKey(const ValueKey('agent_form_submit')));
++    await tester.pumpAndSettle();
++    expect(find.text('Lab Agent v2'), findsOneWidget);
++
++    await tester.tap(find.byKey(const ValueKey('external_agent_delete_ag-1')));
++    await tester.pumpAndSettle();
++    await tester.tap(find.text('Delete'));
++    await tester.pumpAndSettle();
++
++    expect(find.byKey(const ValueKey('external_agent_card_ag-1')), findsNothing);
++    expect(find.text('No external agents configured'), findsOneWidget);
++  });
++}
+-- 
+2.54.0 (Apple Git-157)
+
