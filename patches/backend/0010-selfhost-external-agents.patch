@@ -1,5 +1,5 @@
 diff --git a/backend/app_roles.py b/backend/app_roles.py
-index 633d3121..76a88d09 100644
+index 633d312163..76a88d098c 100644
 --- a/backend/app_roles.py
 +++ b/backend/app_roles.py
 @@ -52,6 +52,7 @@ from routers import (
@@ -18,12 +18,130 @@ index 633d3121..76a88d09 100644
      Mount(users, roles=API_WORKERS),  # Cloud Tasks: account-deletion wipes + conversation batch purges
      Mount(support),
      Mount(referrals),
+diff --git a/backend/database/chat.py b/backend/database/chat.py
+index 10085f672c..163b10bdbb 100644
+--- a/backend/database/chat.py
++++ b/backend/database/chat.py
+@@ -947,6 +947,113 @@ def add_files_to_chat_session(uid: str, chat_session_id: str, file_ids: List[str
+     _update_chat_session_if_exists(uid, chat_session_id, {"file_ids": firestore.ArrayUnion(file_ids)}, "file link")
+ 
+ 
++def get_external_agent_chat_session(uid: str, external_agent_id: str) -> Optional[Dict[str, Any]]:
++    """Return the user's most recent mirrored chat session for an external agent."""
++    col = db.collection('users').document(uid).collection('chat_sessions')
++    if hasattr(col, 'where'):
++        snapshots = col.where(filter=FieldFilter('external_agent_id', '==', external_agent_id)).stream()
++    else:
++        snapshots = col.stream()
++    matches: List[Dict[str, Any]] = []
++    for snap in snapshots:
++        if not getattr(snap, 'exists', True):
++            continue
++        data = typed_message_document(snap)
++        if data.get('external_agent_id') != external_agent_id:
++            continue
++        data['id'] = str(data.get('id') or snap.id)
++        normalized = _normalize_chat_session(data)
++        if normalized is not None:
++            matches.append(normalized)
++    if not matches:
++        return None
++    epoch = datetime.min.replace(tzinfo=timezone.utc)
++    return max(
++        matches,
++        key=lambda row: (
++            row.get('updated_at') or row.get('created_at') or epoch,
++            row.get('created_at') or epoch,
++            str(row.get('id') or ''),
++        ),
++    )
++
++
++def create_external_agent_chat_session(
++    uid: str,
++    external_agent_id: str,
++    *,
++    title: Optional[str] = None,
++    external_thread_id: Optional[str] = None,
++) -> Dict[str, Any]:
++    session_id = str(uuid.uuid4())
++    now = datetime.now(timezone.utc)
++    doc: Dict[str, Any] = {
++        'id': session_id,
++        'title': title or 'New Chat',
++        'preview': None,
++        'created_at': now,
++        'updated_at': now,
++        'app_id': None,
++        'plugin_id': None,
++        'message_ids': [],
++        'file_ids': [],
++        'message_count': 0,
++        'starred': False,
++        'external_agent_id': external_agent_id,
++        'external_thread_id': external_thread_id,
++    }
++    db.collection('users').document(uid).collection('chat_sessions').document(session_id).set(doc)
++    return doc
++
++
++def update_chat_session_external_thread(
++    uid: str,
++    chat_session_id: str,
++    *,
++    external_agent_id: str,
++    external_thread_id: Optional[str] = None,
++    preview: Optional[str] = None,
++    increment_messages: int = 0,
++) -> bool:
++    updates: Dict[str, Any] = {
++        'external_agent_id': external_agent_id,
++        'updated_at': datetime.now(timezone.utc),
++    }
++    if external_thread_id is not None:
++        updates['external_thread_id'] = external_thread_id
++    if preview is not None:
++        updates['preview'] = preview[:100]
++    if increment_messages > 0:
++        updates['message_count'] = firestore.Increment(increment_messages)
++    return _update_chat_session_if_exists(uid, chat_session_id, updates, 'external thread metadata')
++
++
++def update_message_external_thread(
++    uid: str,
++    message_id: str,
++    *,
++    external_agent_id: str,
++    external_thread_id: str,
++) -> bool:
++    """Backfill external_thread_id onto a mirrored message once the harness assigns one."""
++    messages_col = db.collection('users').document(uid).collection('messages')
++    try:
++        query = messages_col.where(filter=FieldFilter('id', '==', message_id)).limit(1).stream()
++        doc = next(iter(query), None)
++        if doc is None:
++            return False
++        messages_col.document(doc.id).update(
++            {
++                'external_agent_id': external_agent_id,
++                'external_thread_id': external_thread_id,
++            }
++        )
++        return True
++    except Exception as exc:
++        logger.debug('Skipping external_thread_id backfill for message=%s uid=%s: %s', message_id, uid, type(exc).__name__)
++        return False
++
++
+ # **************************************
+ # ********* MIGRATION HELPERS **********
+ # **************************************
 diff --git a/backend/database/external_agents.py b/backend/database/external_agents.py
 new file mode 100644
-index 00000000..582cf278
+index 0000000000..009de41fe2
 --- /dev/null
 +++ b/backend/database/external_agents.py
-@@ -0,0 +1,313 @@
+@@ -0,0 +1,318 @@
 +from __future__ import annotations
 +
 +import base64
@@ -38,7 +156,6 @@ index 00000000..582cf278
 +from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 +from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 +
-+from database._client import get_firestore_client
 +from models.external_agent import (
 +    ExternalAgentCreate,
 +    ExternalAgentRecord,
@@ -46,6 +163,12 @@ index 00000000..582cf278
 +)
 +
 +logger = logging.getLogger(__name__)
++
++
++def get_firestore_client() -> Any:
++    from database._client import get_firestore_client as _get_firestore_client
++
++    return _get_firestore_client()
 +
 +EXTERNAL_AGENTS_COLLECTION = 'external_agents'
 +_ENC_PREFIX = 'enc:v1:'
@@ -337,12 +460,56 @@ index 00000000..582cf278
 +        return False
 +    doc_ref.delete()
 +    return True
+diff --git a/backend/models/chat.py b/backend/models/chat.py
+index ff7917d96e..112e5e0c36 100644
+--- a/backend/models/chat.py
++++ b/backend/models/chat.py
+@@ -575,6 +575,8 @@ class Message(BaseModel):
+     files: List[FileChat] = []
+     chat_session_id: Optional[str] = None
+     session_id: Optional[str] = None
++    external_agent_id: Optional[str] = None
++    external_thread_id: Optional[str] = None
+     data_protection_level: Optional[str] = None
+     langsmith_run_id: Optional[str] = None  # LangSmith run ID for feedback tracking
+     prompt_name: Optional[str] = None  # LangSmith prompt name for versioning
+@@ -789,6 +791,8 @@ class SendMessageRequest(BaseModel):
+     # service, or a denied Contacts grant, advertises fewer than an iPhone.
+     # A tool the client did not declare is never offered to the model.
+     device_tools: Optional[List[str]] = None
++    external_agent_id: Optional[str] = None
++    thread_mode: Optional[Literal['main', 'dedicated', 'new']] = None
+ 
+     @field_validator("time_zone", mode="before")
+     @classmethod
+@@ -859,6 +863,8 @@ class ChatSession(BaseModel):
+     # Legacy Assistants IDs remain readable on old session docs; nothing writes them.
+     openai_thread_id: Optional[str] = None
+     openai_assistant_id: Optional[str] = None
++    external_agent_id: Optional[str] = None
++    external_thread_id: Optional[str] = None
+ 
+     @model_validator(mode='before')
+     @classmethod
+diff --git a/backend/models/chat_session.py b/backend/models/chat_session.py
+index 59bc3f7013..5851757800 100644
+--- a/backend/models/chat_session.py
++++ b/backend/models/chat_session.py
+@@ -34,6 +34,8 @@ class ChatSessionResponse(BaseModel):
+     channel: Optional[str] = Field(default=None, description='Messaging channel for a channel session.')
+     channel_link_id: Optional[str] = Field(default=None, description='Link that owns a channel session.')
+     surface: Optional[str] = Field(default=None, description='Surface id. Absent means the app surface.')
++    external_agent_id: Optional[str] = Field(default=None, description='External agent id for mirrored Option A sessions.')
++    external_thread_id: Optional[str] = Field(default=None, description='Harness-canonical thread id for Option A sessions.')
+ 
+     @model_validator(mode='before')
+     @classmethod
 diff --git a/backend/models/external_agent.py b/backend/models/external_agent.py
 new file mode 100644
-index 00000000..33776d34
+index 0000000000..7905292a40
 --- /dev/null
 +++ b/backend/models/external_agent.py
-@@ -0,0 +1,228 @@
+@@ -0,0 +1,247 @@
 +from __future__ import annotations
 +
 +from datetime import datetime
@@ -571,27 +738,252 @@ index 00000000..33776d34
 +    discovered: ExternalAgentDiscoveredMetadata
 +    features: list[str]
 +    error: Optional[str] = None
++
++
++ExternalAgentTtsSource = Literal['adapter_native', 'remind_agent_voice', 'remind_default_voice']
++
++
++class ExternalAgentVoiceTurnResponse(BaseModel):
++    agent_id: str
++    chat_session_id: str
++    external_thread_id: Optional[str] = None
++    user_message_id: str
++    ai_message_id: str
++    transcript: str
++    reply_text: str
++    audio_url: Optional[str] = None
++    audio_base64: Optional[str] = None
++    audio_content_type: Optional[str] = None
++    tts_source: Optional[ExternalAgentTtsSource] = None
++    tts_voice_id: Optional[str] = None
++    tts_error: Optional[str] = None
+diff --git a/backend/routers/chat.py b/backend/routers/chat.py
+index d755441c23..952ec6d8d2 100644
+--- a/backend/routers/chat.py
++++ b/backend/routers/chat.py
+@@ -12,7 +12,9 @@ from utils.chat_turn import (
+     run_chat_turn,
+     TurnOptions,
+     MobileReplySink,
++    normalize_thread_mode,
+     record_chat_quota_question_best_effort,
++    resolve_external_agent_for_turn,
+     _required_chat_quota_provider,
+ )
+ from utils.messaging.contracts import Principal
+@@ -253,6 +255,11 @@ def filter_messages(messages, app_id):
+     return collected
+ 
+ 
++class _DirectStreamSink:
++    def response(self, stream, *, media_type):
++        return stream
++
++
+ @router.post('/v2/messages', tags=['chat'], response_model=ResponseMessage)
+ def send_message(
+     data: SendMessageRequest,
+@@ -260,9 +267,13 @@ def send_message(
+     plugin_id: Optional[str] = None,
+     app_id: Optional[str] = None,
+     chat_session_id: Optional[str] = None,
++    external_agent_id: Optional[str] = None,
++    thread_mode: Optional[str] = None,
+     uid: str = Depends(auth.with_rate_limit(auth.get_current_user_uid, "chat:send_message")),
+     x_app_platform: Optional[str] = Header(None, alias='X-App-Platform'),
+ ):
++    effective_external_agent_id = external_agent_id if external_agent_id is not None else data.external_agent_id
++    effective_thread_mode = normalize_thread_mode(thread_mode if thread_mode is not None else data.thread_mode)
+     return run_chat_turn(
+         uid,
+         'app',
+@@ -271,7 +282,13 @@ def send_message(
+         MobileReplySink(),
+         principal=Principal(uid),
+         options=TurnOptions(
+-            plugin_id=plugin_id, app_id=app_id, platform=x_app_platform, headers=request.headers, request=request
++            plugin_id=plugin_id,
++            app_id=app_id,
++            platform=x_app_platform,
++            headers=request.headers,
++            request=request,
++            external_agent_id=effective_external_agent_id,
++            thread_mode=effective_thread_mode,
+         ),
+     )
+ 
+@@ -435,13 +452,43 @@ def get_messages(
+ )
+ @max_part_size(VOICE_MESSAGE_MAX_PART_SIZE)
+ def create_voice_message_stream(
++    request: Request,
+     files: List[UploadFile] = File(...),
+     language: Optional[str] = Form(None),
++    external_agent_id: Optional[str] = Form(None),
++    chat_session_id: Optional[str] = Form(None),
++    plugin_id: Optional[str] = Form(None),
++    app_id: Optional[str] = Form(None),
++    thread_mode: Optional[str] = Form(None),
+     uid: str = Depends(auth.with_rate_limit(auth.get_current_user_uid, "voice:message")),
+     x_app_platform: Optional[str] = Header(None, alias='X-App-Platform'),
+ ):
+     enforce_chat_quota(uid, platform=x_app_platform, required_llm_provider=_required_chat_quota_provider())
+ 
++    qp = request.query_params
++    effective_external_agent_id = external_agent_id if external_agent_id is not None else qp.get('external_agent_id')
++    effective_chat_session_id = chat_session_id if chat_session_id is not None else qp.get('chat_session_id')
++    effective_plugin_id = plugin_id if plugin_id is not None else qp.get('plugin_id')
++    effective_app_id = app_id if app_id is not None else qp.get('app_id')
++    effective_thread_mode = normalize_thread_mode(thread_mode if thread_mode is not None else qp.get('thread_mode'))
++    compat_app_id = effective_app_id or effective_plugin_id
++    if compat_app_id in ['null', '']:
++        compat_app_id = None
++
++    named_session = None
++    if effective_chat_session_id:
++        named_session = chat_db.get_chat_session_by_id(uid, effective_chat_session_id)
++        if named_session is None:
++            raise HTTPException(status_code=404, detail='Chat session not found')
++
++    resolved_external_agent = resolve_external_agent_for_turn(
++        uid,
++        requested_external_agent_id=effective_external_agent_id,
++        compat_app_id=compat_app_id,
++        chat_session=named_session,
++        surface='app',
++    )
++
+     resolved_language = resolve_voice_message_language(uid, language)
+     stt_provider, _, _stt_model = get_prerecorded_service(resolved_language)
+     paths: List[str] = []
+@@ -515,29 +562,79 @@ def create_voice_message_stream(
+         )
+         quota_recorded = False
+         try:
+-            async for chunk in process_voice_message_segment_stream(
+-                first_wav, uid, language=resolved_language, platform=x_app_platform
+-            ):
+-                if chunk.startswith('message: '):
+-                    attempt.finish(TranscriptionOutcome.SUCCESS)
+-                if not quota_recorded and chunk.startswith('message: '):
+-                    payload = chunk.removeprefix('message: ').strip()
+-                    try:
+-                        message_data = json.loads(base64.b64decode(payload).decode('utf-8'))
+-                        await run_blocking(
+-                            db_executor,
+-                            record_chat_quota_question_best_effort,
+-                            uid,
+-                            idempotency_key=f"v2_voice_messages:{message_data.get('id') or first_wav}",
+-                            source='v2_voice_messages',
+-                            message_id=message_data.get('id'),
+-                            chat_session_id=message_data.get('chat_session_id'),
++            if resolved_external_agent is not None:
++                text, _detected_language = await run_blocking(
++                    sync_executor,
++                    transcribe_voice_message_segment,
++                    first_wav,
++                    uid,
++                    resolved_language,
++                )
++                if text:
++                    voice_turn_stream = await run_blocking(
++                        db_executor,
++                        run_chat_turn,
++                        uid,
++                        'app',
++                        effective_chat_session_id,
++                        SendMessageRequest(text=text),
++                        _DirectStreamSink(),
++                        principal=Principal(uid),
++                        options=TurnOptions(
+                             platform=x_app_platform,
+-                        )
+-                        quota_recorded = True
+-                    except (binascii.Error, UnicodeDecodeError, ValueError, TypeError, json.JSONDecodeError) as exc:
+-                        logger.warning('Failed to record voice chat quota question: %s', exc)
+-                yield chunk
++                            headers=request.headers,
++                            request=request,
++                            external_agent_id=resolved_external_agent.id,
++                            thread_mode=effective_thread_mode,
++                            emit_user_message_frame=True,
++                            skip_quota_accounting=True,
++                        ),
++                    )
++                    async for chunk in voice_turn_stream:
++                        if chunk.startswith('message: '):
++                            attempt.finish(TranscriptionOutcome.SUCCESS)
++                        if not quota_recorded and chunk.startswith('message: '):
++                            payload = chunk.removeprefix('message: ').strip()
++                            try:
++                                message_data = json.loads(base64.b64decode(payload).decode('utf-8'))
++                                await run_blocking(
++                                    db_executor,
++                                    record_chat_quota_question_best_effort,
++                                    uid,
++                                    idempotency_key=f"v2_voice_messages:{message_data.get('id') or first_wav}",
++                                    source='v2_voice_messages',
++                                    message_id=message_data.get('id'),
++                                    chat_session_id=message_data.get('chat_session_id'),
++                                    platform=x_app_platform,
++                                )
++                                quota_recorded = True
++                            except (binascii.Error, UnicodeDecodeError, ValueError, TypeError, json.JSONDecodeError) as exc:
++                                logger.warning('Failed to record voice chat quota question: %s', exc)
++                        yield chunk
++            else:
++                async for chunk in process_voice_message_segment_stream(
++                    first_wav, uid, language=resolved_language, platform=x_app_platform
++                ):
++                    if chunk.startswith('message: '):
++                        attempt.finish(TranscriptionOutcome.SUCCESS)
++                    if not quota_recorded and chunk.startswith('message: '):
++                        payload = chunk.removeprefix('message: ').strip()
++                        try:
++                            message_data = json.loads(base64.b64decode(payload).decode('utf-8'))
++                            await run_blocking(
++                                db_executor,
++                                record_chat_quota_question_best_effort,
++                                uid,
++                                idempotency_key=f"v2_voice_messages:{message_data.get('id') or first_wav}",
++                                source='v2_voice_messages',
++                                message_id=message_data.get('id'),
++                                chat_session_id=message_data.get('chat_session_id'),
++                                platform=x_app_platform,
++                            )
++                            quota_recorded = True
++                        except (binascii.Error, UnicodeDecodeError, ValueError, TypeError, json.JSONDecodeError) as exc:
++                            logger.warning('Failed to record voice chat quota question: %s', exc)
++                    yield chunk
+             if not attempt.finished:
+                 attempt.finish(TranscriptionOutcome.EXPECTED_SILENCE)
+                 no_speech = {
 diff --git a/backend/routers/external_agents.py b/backend/routers/external_agents.py
 new file mode 100644
-index 00000000..9e2e6264
+index 0000000000..188bb270c6
 --- /dev/null
 +++ b/backend/routers/external_agents.py
-@@ -0,0 +1,560 @@
+@@ -0,0 +1,1010 @@
 +from __future__ import annotations
 +
 +import asyncio
++import base64
 +from datetime import datetime, timezone
 +import hashlib
 +from io import BytesIO
++import json
 +import logging
 +import os
 +import threading
 +import time
 +from typing import Any, Optional
 +from urllib.parse import urljoin, urlparse
++import uuid
++import wave
 +
 +from cachetools import TTLCache
-+from fastapi import APIRouter, Depends, HTTPException, Response
++from fastapi import APIRouter, Depends, HTTPException, Request, Response
++from fastapi.responses import StreamingResponse
 +import httpx
 +from PIL import Image, ImageOps
 +
@@ -605,9 +997,25 @@ index 00000000..9e2e6264
 +    ExternalAgentResponse,
 +    ExternalAgentTestResult,
 +    ExternalAgentUpdate,
++    ExternalAgentVoiceTurnResponse,
 +    validate_external_agent_url,
 +)
-+from utils.executors import db_executor, run_blocking
++from utils.chat import resolve_voice_message_language, transcribe_pcm_bytes
++from utils.chat_turn import (
++    finalize_external_agent_turn,
++    normalize_thread_mode,
++    prepare_external_agent_turn,
++    stream_external_agent_turn_events,
++)
++from utils.executors import db_executor, run_blocking, sync_executor
++from utils.external_agents import (
++    ExternalAgentError,
++    ExternalAgentTtsError,
++    create_external_agent_adapter,
++    safe_error_for_chat,
++    synthesize_external_agent_speech,
++)
++from utils.stt.outcomes import TranscriptionFailure
 +
 +logger = logging.getLogger(__name__)
 +
@@ -621,6 +1029,8 @@ index 00000000..9e2e6264
 +_AVATAR_TIMEOUT_SECONDS = 5.0
 +_MAX_MANIFEST_BYTES = 256 * 1024
 +_MAX_AVATAR_BYTES = 5 * 1024 * 1024
++_MAX_VOICE_TURN_AUDIO_BYTES = 25 * 1024 * 1024
++_DEFAULT_VOICE_AUDIO_TTL_SECONDS = 300.0
 +_AVATAR_SIZE = (240, 240)
 +
 +
@@ -646,12 +1056,20 @@ index 00000000..9e2e6264
 +    ttl=_float_env('EXTERNAL_AGENT_AVATAR_TTL_SECONDS', _DEFAULT_AVATAR_TTL_SECONDS),
 +)
 +
++_VOICE_AUDIO_CACHE_LOCK = threading.Lock()
++_VOICE_AUDIO_CACHE: TTLCache[tuple[str, str, str], tuple[bytes, str]] = TTLCache(
++    maxsize=128,
++    ttl=_float_env('EXTERNAL_AGENT_VOICE_AUDIO_TTL_SECONDS', _DEFAULT_VOICE_AUDIO_TTL_SECONDS),
++)
++
 +
 +def clear_external_agent_caches() -> None:
 +    with _DISCOVERY_CACHE_LOCK:
 +        _DISCOVERY_CACHE.clear()
 +    with _AVATAR_CACHE_LOCK:
 +        _AVATAR_CACHE.clear()
++    with _VOICE_AUDIO_CACHE_LOCK:
++        _VOICE_AUDIO_CACHE.clear()
 +
 +
 +def invalidate_agent_caches(uid: str, agent_id: str) -> None:
@@ -661,6 +1079,9 @@ index 00000000..9e2e6264
 +    with _AVATAR_CACHE_LOCK:
 +        for key in [k for k in _AVATAR_CACHE.keys() if k[0] == uid and k[1] == agent_id]:
 +            _AVATAR_CACHE.pop(key, None)
++    with _VOICE_AUDIO_CACHE_LOCK:
++        for key in [k for k in _VOICE_AUDIO_CACHE.keys() if k[0] == uid and k[1] == agent_id]:
++            _VOICE_AUDIO_CACHE.pop(key, None)
 +
 +
 +def _auth_fingerprint(encrypted_header: Optional[str]) -> str:
@@ -1137,9 +1558,425 @@ index 00000000..9e2e6264
 +        media_type='image/png',
 +        headers={'Cache-Control': 'private, max-age=300'},
 +    )
++
++
++def _parse_bool_flag(value: Optional[str], *, default: bool) -> bool:
++    if value is None:
++        return default
++    lowered = value.strip().lower()
++    if lowered in ('1', 'true', 'yes', 'on'):
++        return True
++    if lowered in ('0', 'false', 'no', 'off'):
++        return False
++    return default
++
++
++def _parse_int_param(value: Optional[str], *, default: int, minimum: int, maximum: int, name: str) -> int:
++    if value is None or not str(value).strip():
++        return default
++    try:
++        parsed = int(str(value).strip())
++    except ValueError as exc:
++        raise HTTPException(status_code=400, detail=f'Invalid {name}') from exc
++    if parsed < minimum or parsed > maximum:
++        raise HTTPException(status_code=400, detail=f'{name} must be between {minimum} and {maximum}')
++    return parsed
++
++
++async def _decode_voice_turn_audio_to_pcm(
++    audio_bytes: bytes,
++    *,
++    filename: Optional[str] = None,
++    content_type: str = '',
++    encoding: Optional[str] = None,
++    sample_rate: int = 16000,
++    channels: int = 1,
++) -> tuple[bytes, int, int]:
++    """Decode WAV, Ogg/Opus, WebM, or raw linear16 audio to linear16 PCM for STT."""
++    if not audio_bytes:
++        raise HTTPException(status_code=400, detail='No audio data provided')
++
++    normalized_encoding = (encoding or '').strip().lower()
++    normalized_ct = content_type.split(';', 1)[0].strip().lower()
++    suffix = os.path.splitext(filename or '')[1].lower()
++
++    is_wav = (
++        (len(audio_bytes) >= 12 and audio_bytes[:4] == b'RIFF' and audio_bytes[8:12] == b'WAVE')
++        or normalized_encoding == 'wav'
++        or normalized_ct in ('audio/wav', 'audio/x-wav', 'audio/wave')
++        or suffix == '.wav'
++    )
++    if normalized_encoding == 'linear16' and not is_wav:
++        return audio_bytes, sample_rate, channels
++
++    if is_wav:
++        try:
++            with wave.open(BytesIO(audio_bytes), 'rb') as wf:
++                wf_channels = wf.getnchannels()
++                wf_rate = wf.getframerate()
++                wf_width = wf.getsampwidth()
++                wf_comp = wf.getcomptype()
++                if wf_width == 2 and wf_comp == 'NONE' and 1 <= wf_channels <= 2 and 8000 <= wf_rate <= 48000:
++                    pcm = wf.readframes(wf.getnframes())
++                    if pcm:
++                        return pcm, wf_rate, wf_channels
++        except wave.Error:
++            pass
++
++    try:
++        proc = await asyncio.create_subprocess_exec(
++            'ffmpeg',
++            '-hide_banner',
++            '-loglevel',
++            'error',
++            '-i',
++            'pipe:0',
++            '-f',
++            's16le',
++            '-acodec',
++            'pcm_s16le',
++            '-ar',
++            '16000',
++            '-ac',
++            '1',
++            'pipe:1',
++            stdin=asyncio.subprocess.PIPE,
++            stdout=asyncio.subprocess.PIPE,
++            stderr=asyncio.subprocess.PIPE,
++        )
++        stdout, _stderr = await asyncio.wait_for(proc.communicate(input=audio_bytes), timeout=30.0)
++    except asyncio.TimeoutError as exc:
++        raise HTTPException(status_code=400, detail='Audio decoding timed out') from exc
++    except OSError as exc:
++        raise HTTPException(status_code=503, detail='Audio decoder unavailable') from exc
++
++    if proc.returncode != 0 or not stdout:
++        raise HTTPException(status_code=400, detail='Invalid or unsupported audio clip')
++    return stdout, 16000, 1
++
++
++def _sse_event(event: str, payload: dict[str, Any]) -> str:
++    return f"event: {event}\ndata: {json.dumps(payload, separators=(',', ':'))}\n\n"
++
++
++def _store_voice_audio(uid: str, agent_id: str, audio_bytes: bytes, content_type: str) -> str:
++    audio_id = str(uuid.uuid4())
++    with _VOICE_AUDIO_CACHE_LOCK:
++        _VOICE_AUDIO_CACHE[(uid, agent_id, audio_id)] = (audio_bytes, content_type)
++    return f'/v1/external-agents/{agent_id}/voice-audio/{audio_id}'
++
++
++@router.get('/v1/external-agents/{agent_id}/voice-audio/{audio_id}', tags=['external-agents'])
++async def get_external_agent_voice_audio_endpoint(
++    agent_id: str,
++    audio_id: str,
++    uid: str = Depends(get_current_user_id),
++) -> Response:
++    with _VOICE_AUDIO_CACHE_LOCK:
++        entry = _VOICE_AUDIO_CACHE.get((uid, agent_id, audio_id))
++    if entry is None:
++        raise HTTPException(status_code=404, detail='Synthesized voice audio not found or expired')
++    audio_bytes, content_type = entry
++    return Response(
++        content=audio_bytes,
++        media_type=content_type,
++        headers={'Cache-Control': 'private, max-age=300'},
++    )
++
++
++@router.post('/v1/external-agents/{agent_id}/voice-turn', tags=['external-agents'])
++async def external_agent_voice_turn_endpoint(
++    agent_id: str,
++    request: Request,
++    uid: str = Depends(get_current_user_id),
++):
++    """Accept an Opus/WAV audio clip, transcribe via configured STT, run an Option A
++    turn against the external agent, synthesize reply audio via 3-step TTS, and return
++    SSE (when `stream=true` or `Accept: text/event-stream`) or JSON."""
++    record = await run_blocking(db_executor, external_agents_db.get_external_agent, uid, agent_id)
++    if record is None:
++        raise HTTPException(status_code=404, detail='External agent not found')
++
++    qp = request.query_params
++    language: Optional[str] = qp.get('language')
++    chat_session_id: Optional[str] = qp.get('chat_session_id')
++    raw_thread_mode: Optional[str] = qp.get('thread_mode')
++    voice_id: Optional[str] = qp.get('voice_id')
++    raw_stream: Optional[str] = qp.get('stream')
++    raw_include_audio: Optional[str] = qp.get('include_audio')
++    encoding: Optional[str] = qp.get('encoding')
++    raw_sample_rate: Optional[str] = qp.get('sample_rate')
++    raw_channels: Optional[str] = qp.get('channels')
++    tts_format: str = (qp.get('response_format') or 'mp3').strip().lower()
++
++    content_type = request.headers.get('content-type', '')
++    filename: Optional[str] = None
++    audio_bytes: bytes = b''
++
++    if 'multipart/form-data' in content_type.lower():
++        form = await request.form()
++        upload = None
++        for field_name in ('file', 'audio', 'files'):
++            candidate = form.get(field_name)
++            if candidate is not None and hasattr(candidate, 'read'):
++                upload = candidate
++                break
++        if upload is None:
++            raise HTTPException(status_code=400, detail='No audio file provided')
++        filename = getattr(upload, 'filename', None)
++        content_type = getattr(upload, 'content_type', None) or ''
++        audio_bytes = await upload.read(_MAX_VOICE_TURN_AUDIO_BYTES + 1)
++        if len(audio_bytes) > _MAX_VOICE_TURN_AUDIO_BYTES:
++            raise HTTPException(status_code=413, detail='Audio clip exceeds maximum allowed size')
++
++        def _form_str(key: str, current: Optional[str]) -> Optional[str]:
++            val = form.get(key)
++            return val if isinstance(val, str) else current
++
++        language = _form_str('language', language)
++        chat_session_id = _form_str('chat_session_id', chat_session_id)
++        raw_thread_mode = _form_str('thread_mode', raw_thread_mode)
++        voice_id = _form_str('voice_id', voice_id)
++        raw_stream = _form_str('stream', raw_stream)
++        raw_include_audio = _form_str('include_audio', raw_include_audio)
++        encoding = _form_str('encoding', encoding)
++        raw_sample_rate = _form_str('sample_rate', raw_sample_rate)
++        raw_channels = _form_str('channels', raw_channels)
++        form_tts_fmt = _form_str('response_format', None)
++        if form_tts_fmt:
++            tts_format = form_tts_fmt.strip().lower()
++    else:
++        content_length = request.headers.get('content-length')
++        if content_length:
++            try:
++                if int(content_length) > _MAX_VOICE_TURN_AUDIO_BYTES:
++                    raise HTTPException(status_code=413, detail='Audio clip exceeds maximum allowed size')
++            except ValueError as exc:
++                raise HTTPException(status_code=400, detail='Invalid Content-Length header') from exc
++        audio_bytes = await request.body()
++        if len(audio_bytes) > _MAX_VOICE_TURN_AUDIO_BYTES:
++            raise HTTPException(status_code=413, detail='Audio clip exceeds maximum allowed size')
++
++    if not audio_bytes:
++        raise HTTPException(status_code=400, detail='No audio data provided')
++
++    if tts_format not in ('mp3', 'wav'):
++        raise HTTPException(status_code=422, detail='response_format must be mp3 or wav')
++
++    normalized_thread_mode = normalize_thread_mode(raw_thread_mode)
++    sample_rate = _parse_int_param(raw_sample_rate, default=16000, minimum=8000, maximum=48000, name='sample_rate')
++    channels = _parse_int_param(raw_channels, default=1, minimum=1, maximum=2, name='channels')
++    include_audio = _parse_bool_flag(raw_include_audio, default=True)
++    accept_header = request.headers.get('accept', '').lower()
++    wants_stream = _parse_bool_flag(raw_stream, default=('text/event-stream' in accept_header))
++
++    pcm_bytes, pcm_sr, pcm_ch = await _decode_voice_turn_audio_to_pcm(
++        audio_bytes,
++        filename=filename,
++        content_type=content_type,
++        encoding=encoding,
++        sample_rate=sample_rate,
++        channels=channels,
++    )
++    resolved_language = await run_blocking(db_executor, resolve_voice_message_language, uid, language)
++    try:
++        transcript, _detected_language = await run_blocking(
++            sync_executor,
++            transcribe_pcm_bytes,
++            pcm_bytes,
++            uid,
++            language=resolved_language,
++            encoding='linear16',
++            sample_rate=pcm_sr,
++            channels=pcm_ch,
++        )
++    except TranscriptionFailure as failure:
++        raise HTTPException(status_code=failure.status_code, detail=failure.as_detail()) from failure
++
++    cleaned_transcript = (transcript or '').strip()
++    if not cleaned_transcript:
++        if wants_stream:
++            async def _no_speech_stream():
++                yield _sse_event('error', {'error': 'no_speech', 'message': 'No speech was detected.'})
++
++            return StreamingResponse(_no_speech_stream(), media_type='text/event-stream')
++        raise HTTPException(status_code=422, detail='No speech detected')
++
++    ctx = await run_blocking(
++        db_executor,
++        prepare_external_agent_turn,
++        uid,
++        record,
++        cleaned_transcript,
++        chat_session_id=chat_session_id,
++        thread_mode_override=normalized_thread_mode,
++        persist_user_message=True,
++    )
++    adapter = create_external_agent_adapter(record, uid=uid)
++    discovered = await discover_agent_metadata(uid, record)
++
++    async def _synthesize_reply_audio(reply_text: str) -> tuple[Optional[str], Optional[str], Optional[str], Optional[str], Optional[str], Optional[str]]:
++        try:
++            speech = await synthesize_external_agent_speech(
++                uid,
++                reply_text,
++                record,
++                adapter,
++                discovered=discovered,
++                voice_override=voice_id,
++                response_format=tts_format,
++            )
++        except asyncio.CancelledError:
++            raise
++        except (ExternalAgentTtsError, Exception) as exc:
++            err_msg = str(exc) if isinstance(exc, ExternalAgentTtsError) else 'TTS synthesis failed.'
++            logger.warning('Voice-turn TTS failed for agent=%s uid=%s: %s', record.id, uid, err_msg)
++            return None, None, None, None, None, err_msg
++
++        audio_url = _store_voice_audio(uid, record.id, speech.audio, speech.content_type)
++        audio_b64 = base64.b64encode(speech.audio).decode('ascii') if include_audio else None
++        return audio_url, audio_b64, speech.content_type, speech.source, speech.voice_id, None
++
++    if wants_stream:
++        async def _voice_turn_sse():
++            yield _sse_event(
++                'transcript',
++                {
++                    'transcript': cleaned_transcript,
++                    'agent_id': record.id,
++                    'chat_session_id': ctx.chat_session.id,
++                    'user_message_id': ctx.user_message.id,
++                },
++            )
++            accumulated: list[str] = []
++            final_text: Optional[str] = None
++            returned_thread_id: Optional[str] = None
++            try:
++                async for event in stream_external_agent_turn_events(
++                    uid,
++                    ctx,
++                    platform='voice_turn',
++                    adapter=adapter,
++                ):
++                    if event.type == 'status' and event.text:
++                        yield _sse_event('status', {'text': event.text})
++                    elif event.type == 'tool':
++                        yield _sse_event(
++                            'tool',
++                            {
++                                'tool_name': event.tool_name,
++                                'tool_status': event.tool_status,
++                                'text': event.text,
++                            },
++                        )
++                    elif event.type == 'delta' and event.text:
++                        accumulated.append(event.text)
++                        yield _sse_event('delta', {'text': event.text})
++                    elif event.type == 'done':
++                        final_text = event.text if event.text is not None else ''.join(accumulated)
++                        returned_thread_id = event.external_thread_id
++
++                reply_text = final_text if final_text is not None else ''.join(accumulated)
++                if not reply_text.strip():
++                    raise ExternalAgentError('External agent returned an empty response.', code='empty_answer')
++
++                ai_message, resolved_thread_id = await run_blocking(
++                    db_executor,
++                    finalize_external_agent_turn,
++                    uid,
++                    ctx,
++                    reply_text,
++                    external_thread_id=returned_thread_id,
++                )
++                audio_url, audio_b64, audio_ct, tts_source, tts_voice, tts_error = await _synthesize_reply_audio(
++                    reply_text
++                )
++                if audio_url is not None:
++                    yield _sse_event(
++                        'audio',
++                        {
++                            'audio_url': audio_url,
++                            'audio_base64': audio_b64,
++                            'audio_content_type': audio_ct,
++                            'tts_source': tts_source,
++                            'tts_voice_id': tts_voice,
++                        },
++                    )
++                result = ExternalAgentVoiceTurnResponse(
++                    agent_id=record.id,
++                    chat_session_id=ctx.chat_session.id,
++                    external_thread_id=resolved_thread_id,
++                    user_message_id=ctx.user_message.id,
++                    ai_message_id=ai_message.id,
++                    transcript=cleaned_transcript,
++                    reply_text=reply_text,
++                    audio_url=audio_url,
++                    audio_base64=audio_b64,
++                    audio_content_type=audio_ct,
++                    tts_source=tts_source,
++                    tts_voice_id=tts_voice,
++                    tts_error=tts_error,
++                )
++                yield _sse_event('done', result.model_dump(mode='json'))
++            except asyncio.CancelledError:
++                raise
++            except Exception as exc:
++                yield _sse_event('error', {'error': 'external_agent_error', 'message': safe_error_for_chat(exc)})
++
++        return StreamingResponse(_voice_turn_sse(), media_type='text/event-stream')
++
++    accumulated_json: list[str] = []
++    final_text_json: Optional[str] = None
++    returned_thread_id_json: Optional[str] = None
++    try:
++        async for event in stream_external_agent_turn_events(
++            uid,
++            ctx,
++            platform='voice_turn',
++            adapter=adapter,
++        ):
++            if event.type == 'delta' and event.text:
++                accumulated_json.append(event.text)
++            elif event.type == 'done':
++                final_text_json = event.text if event.text is not None else ''.join(accumulated_json)
++                returned_thread_id_json = event.external_thread_id
++    except ExternalAgentError as exc:
++        status_code = exc.status_code if exc.status_code in (401, 403, 429, 504) else 502
++        raise HTTPException(status_code=status_code, detail=safe_error_for_chat(exc)) from exc
++    except Exception as exc:
++        raise HTTPException(status_code=502, detail=safe_error_for_chat(exc)) from exc
++
++    reply_text = final_text_json if final_text_json is not None else ''.join(accumulated_json)
++    if not reply_text.strip():
++        raise HTTPException(status_code=502, detail='External agent returned an empty response.')
++
++    ai_message, resolved_thread_id = await run_blocking(
++        db_executor,
++        finalize_external_agent_turn,
++        uid,
++        ctx,
++        reply_text,
++        external_thread_id=returned_thread_id_json,
++    )
++    audio_url, audio_b64, audio_ct, tts_source, tts_voice, tts_error = await _synthesize_reply_audio(reply_text)
++    return ExternalAgentVoiceTurnResponse(
++        agent_id=record.id,
++        chat_session_id=ctx.chat_session.id,
++        external_thread_id=resolved_thread_id,
++        user_message_id=ctx.user_message.id,
++        ai_message_id=ai_message.id,
++        transcript=cleaned_transcript,
++        reply_text=reply_text,
++        audio_url=audio_url,
++        audio_base64=audio_b64,
++        audio_content_type=audio_ct,
++        tts_source=tts_source,
++        tts_voice_id=tts_voice,
++        tts_error=tts_error,
++    )
 diff --git a/backend/tests/unit/test_selfhost_external_agent_adapters.py b/backend/tests/unit/test_selfhost_external_agent_adapters.py
 new file mode 100644
-index 00000000..e87441ca
+index 0000000000..e87441ca53
 --- /dev/null
 +++ b/backend/tests/unit/test_selfhost_external_agent_adapters.py
 @@ -0,0 +1,703 @@
@@ -1846,9 +2683,1119 @@ index 00000000..e87441ca
 +    assert 'internal.example.local' not in cleaned
 +    assert 'tok_abc123' not in cleaned
 +    assert 'https://' not in cleaned
+diff --git a/backend/tests/unit/test_selfhost_external_agent_routing.py b/backend/tests/unit/test_selfhost_external_agent_routing.py
+new file mode 100644
+index 0000000000..2ac9a19c1e
+--- /dev/null
++++ b/backend/tests/unit/test_selfhost_external_agent_routing.py
+@@ -0,0 +1,1104 @@
++"""Unit and mock-adapter E2E tests for Option A chat/voice routing, 3-step TTS, and /voice-turn."""
++
++from __future__ import annotations
++
++import asyncio
++import base64
++from datetime import datetime, timezone
++from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
++from io import BytesIO
++import json
++import math
++import struct
++import subprocess
++import threading
++from typing import Any, Optional
++import uuid
++import wave
++
++from fastapi import FastAPI
++from fastapi.testclient import TestClient
++from google.api_core.exceptions import NotFound
++from google.cloud import firestore
++import pytest
++
++import database.chat as chat_db
++import database.external_agents as external_agents_db
++import database.helpers as db_helpers
++import database.voice_preferences as voice_preferences
++from dependencies import get_current_user_id
++from models.chat import Message, SendMessageRequest
++from models.external_agent import (
++    ExternalAgentCreate,
++    ExternalAgentDiscoveredMetadata,
++)
++import routers.chat as chat_router
++import routers.external_agents as external_agents_router
++import utils.chat_turn as chat_turn
++from utils.external_agents import (
++    RemindAgentAdapter,
++    create_external_agent_adapter,
++    synthesize_external_agent_speech,
++)
++import utils.external_agents.voice as agent_voice
++from utils.other import endpoints as auth_endpoints
++
++
++class _FakeSnap:
++    def __init__(self, doc_id: str, data: dict[str, Any] | None):
++        self.id = doc_id
++        self._data = dict(data) if data is not None else None
++        self.exists = data is not None
++
++    def to_dict(self) -> dict[str, Any] | None:
++        return dict(self._data) if self._data is not None else None
++
++
++class _FakeDocRef:
++    def __init__(self, store: dict[tuple[str, ...], dict[str, Any]], path: tuple[str, ...]):
++        self._store = store
++        self._path = path
++        self.id = path[-1]
++
++    def get(self) -> _FakeSnap:
++        return _FakeSnap(self.id, self._store.get(self._path))
++
++    def set(self, data: dict[str, Any], merge: bool = False) -> None:
++        if merge and self._path in self._store:
++            self._store[self._path] = {**self._store[self._path], **dict(data)}
++        else:
++            self._store[self._path] = dict(data)
++
++    def update(self, values: dict[str, Any]) -> None:
++        if self._path not in self._store:
++            raise NotFound(f'Document {self._path} does not exist')
++        current = dict(self._store[self._path])
++        for key, val in values.items():
++            if isinstance(val, firestore.ArrayUnion):
++                existing = list(current.get(key) or [])
++                for item in val.values:
++                    if item not in existing:
++                        existing.append(item)
++                current[key] = existing
++            elif isinstance(val, firestore.Increment):
++                current[key] = (current.get(key) or 0) + val.value
++            else:
++                current[key] = val
++        self._store[self._path] = current
++
++    def delete(self) -> None:
++        self._store.pop(self._path, None)
++
++    def collection(self, name: str) -> '_FakeCollection':
++        return _FakeCollection(self._store, self._path + (name,))
++
++
++class _FakeQuery:
++    def __init__(
++        self,
++        store: dict[tuple[str, ...], dict[str, Any]],
++        prefix: tuple[str, ...],
++        filters: list[tuple[str, str, Any]] | None = None,
++        order_specs: list[tuple[str, Any]] | None = None,
++        limit_val: int | None = None,
++    ):
++        self._store = store
++        self._prefix = prefix
++        self._filters = list(filters or [])
++        self._order_specs = list(order_specs or [])
++        self._limit = limit_val
++
++    def where(self, field_path: str | None = None, op_string: str | None = None, value: Any = None, *, filter: Any = None) -> '_FakeQuery':
++        if filter is not None:
++            field_path = filter.field_path
++            op_string = filter.op_string
++            value = filter.value
++        assert field_path is not None and op_string is not None
++        return _FakeQuery(
++            self._store,
++            self._prefix,
++            self._filters + [(field_path, op_string, value)],
++            self._order_specs,
++            self._limit,
++        )
++
++    def order_by(self, field_path: str, direction: Any = None) -> '_FakeQuery':
++        return _FakeQuery(
++            self._store,
++            self._prefix,
++            self._filters,
++            self._order_specs + [(field_path, direction)],
++            self._limit,
++        )
++
++    def limit(self, count: int) -> '_FakeQuery':
++        return _FakeQuery(self._store, self._prefix, self._filters, self._order_specs, count)
++
++    def select(self, field_paths: Any) -> '_FakeQuery':
++        return self
++
++    def start_after(self, snapshot: Any) -> '_FakeQuery':
++        return self
++
++    def stream(self) -> list[_FakeSnap]:
++        depth = len(self._prefix) + 1
++        items: list[tuple[str, dict[str, Any]]] = []
++        for path, data in list(self._store.items()):
++            if len(path) != depth or path[:-1] != self._prefix:
++                continue
++            matched = True
++            for field_path, op_string, expected in self._filters:
++                actual = data.get(field_path)
++                if op_string == '==' and actual != expected:
++                    matched = False
++                    break
++            if matched:
++                items.append((path[-1], dict(data)))
++
++        for field_path, direction in reversed(self._order_specs):
++            reverse = direction == firestore.Query.DESCENDING
++            if field_path == '__name__':
++                items.sort(key=lambda pair: pair[0], reverse=reverse)
++            else:
++                epoch = datetime.min.replace(tzinfo=timezone.utc)
++                items.sort(
++                    key=lambda pair: (
++                        pair[1].get(field_path) is not None,
++                        pair[1].get(field_path) if pair[1].get(field_path) is not None else epoch,
++                    ),
++                    reverse=reverse,
++                )
++
++        if self._limit is not None:
++            items = items[: self._limit]
++        return [_FakeSnap(doc_id, data) for doc_id, data in items]
++
++
++class _FakeCollection(_FakeQuery):
++    def document(self, doc_id: str) -> _FakeDocRef:
++        return _FakeDocRef(self._store, self._prefix + (doc_id,))
++
++    def add(self, data: dict[str, Any]) -> tuple[Any, _FakeDocRef]:
++        doc_id = str(data.get('id') or uuid.uuid4())
++        ref = self.document(doc_id)
++        ref.set(data)
++        return None, ref
++
++
++class _FakeFirestore:
++    def __init__(self) -> None:
++        self._store: dict[tuple[str, ...], dict[str, Any]] = {}
++
++    def collection(self, name: str) -> _FakeCollection:
++        return _FakeCollection(self._store, (name,))
++
++    def get_all(self, refs: list[_FakeDocRef]) -> list[_FakeSnap]:
++        return [ref.get() for ref in refs]
++
++
++class _MockHttpServer:
++    def __init__(self, handler_fn):
++        self.requests: list[dict[str, Any]] = []
++        parent = self
++
++        class Handler(BaseHTTPRequestHandler):
++            protocol_version = 'HTTP/1.1'
++
++            def _handle(self, method: str) -> None:
++                length = int(self.headers.get('Content-Length', '0') or '0')
++                raw_body = self.rfile.read(length) if length > 0 else b''
++                parsed_body: Any = raw_body
++                if raw_body and 'application/json' in (self.headers.get('Content-Type') or '').lower():
++                    try:
++                        parsed_body = json.loads(raw_body.decode('utf-8'))
++                    except json.JSONDecodeError:
++                        parsed_body = raw_body
++                req_record = {
++                    'method': method,
++                    'path': self.path,
++                    'headers': {k.lower(): v for k, v in self.headers.items()},
++                    'body': parsed_body,
++                    'raw_body': raw_body,
++                }
++                parent.requests.append(req_record)
++                result = handler_fn(req_record)
++                status, headers, body = result
++                if isinstance(body, (dict, list)):
++                    payload = json.dumps(body).encode('utf-8')
++                elif isinstance(body, str):
++                    payload = body.encode('utf-8')
++                else:
++                    payload = body
++                self.send_response(status)
++                for key, val in headers.items():
++                    self.send_header(key, val)
++                self.send_header('Connection', 'close')
++                self.send_header('Content-Length', str(len(payload)))
++                self.end_headers()
++                if payload:
++                    self.wfile.write(payload)
++
++            def do_GET(self) -> None:  # noqa: N802
++                self._handle('GET')
++
++            def do_POST(self) -> None:  # noqa: N802
++                self._handle('POST')
++
++            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
++                return
++
++        self._server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
++        self.base_url = f'http://127.0.0.1:{self._server.server_port}'
++        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
++
++    def __enter__(self) -> '_MockHttpServer':
++        self._thread.start()
++        return self
++
++    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
++        self._server.shutdown()
++        self._server.server_close()
++        self._thread.join(timeout=2)
++
++
++def _make_sine_wav_bytes(duration_s: float = 0.25, sample_rate: int = 16000, freq: float = 440.0) -> bytes:
++    n_samples = int(duration_s * sample_rate)
++    samples = [int(12000 * math.sin(2.0 * math.pi * freq * i / sample_rate)) for i in range(n_samples)]
++    pcm = struct.pack(f'<{n_samples}h', *samples)
++    buf = BytesIO()
++    with wave.open(buf, 'wb') as wf:
++        wf.setnchannels(1)
++        wf.setsampwidth(2)
++        wf.setframerate(sample_rate)
++        wf.writeframes(pcm)
++    return buf.getvalue()
++
++
++def _make_ogg_opus_bytes(duration_s: float = 0.25) -> bytes:
++    wav_bytes = _make_sine_wav_bytes(duration_s=duration_s)
++    proc = subprocess.run(
++        [
++            'ffmpeg',
++            '-hide_banner',
++            '-loglevel',
++            'error',
++            '-f',
++            'wav',
++            '-i',
++            'pipe:0',
++            '-c:a',
++            'libopus',
++            '-b:a',
++            '24k',
++            '-f',
++            'ogg',
++            'pipe:1',
++        ],
++        input=wav_bytes,
++        capture_output=True,
++        check=True,
++    )
++    assert proc.stdout.startswith(b'OggS')
++    return proc.stdout
++
++
++def _make_gemini_tts_sse_body(duration_s: float = 0.15, sample_rate: int = 24000) -> str:
++    n_samples = int(duration_s * sample_rate)
++    pcm = struct.pack(f'<{n_samples}h', *[int(8000 * math.sin(2.0 * math.pi * 330.0 * i / sample_rate)) for i in range(n_samples)])
++    payload = {
++        'candidates': [
++            {
++                'content': {
++                    'role': 'model',
++                    'parts': [
++                        {
++                            'inlineData': {
++                                'mimeType': f'audio/L16;codec=pcm;rate={sample_rate}',
++                                'data': base64.b64encode(pcm).decode('ascii'),
++                            }
++                        }
++                    ],
++                }
++            }
++        ]
++    }
++    return f"data: {json.dumps(payload, separators=(',', ':'))}\n\n"
++
++
++def _parse_omi_chat_sse(raw_text: str) -> list[tuple[str, Any]]:
++    frames: list[tuple[str, Any]] = []
++    for block in raw_text.split('\n\n'):
++        line = block.strip('\r\n')
++        if not line.strip():
++            continue
++        if line.startswith('done: '):
++            encoded = line.removeprefix('done: ').strip()
++            frames.append(('done', json.loads(base64.b64decode(encoded).decode('utf-8'))))
++        elif line.startswith('message: '):
++            encoded = line.removeprefix('message: ').strip()
++            frames.append(('message', json.loads(base64.b64decode(encoded).decode('utf-8'))))
++        elif line.startswith('data: '):
++            frames.append(('data', line.removeprefix('data: ').replace('__CRLF__', '\n')))
++        elif line.startswith('think: '):
++            frames.append(('think', line.removeprefix('think: ').replace('__CRLF__', '\n')))
++        elif line.startswith('error: '):
++            frames.append(('error', line.removeprefix('error: ')))
++    return frames
++
++
++def _parse_named_sse(raw_text: str) -> list[tuple[str, dict[str, Any]]]:
++    events: list[tuple[str, dict[str, Any]]] = []
++    for block in raw_text.split('\n\n'):
++        if not block.strip():
++            continue
++        event_name = 'message'
++        data_lines: list[str] = []
++        for line in block.splitlines():
++            if line.startswith('event:'):
++                event_name = line[6:].strip()
++            elif line.startswith('data:'):
++                data_lines.append(line[5:].strip())
++        if data_lines:
++            events.append((event_name, json.loads('\n'.join(data_lines))))
++    return events
++
++
++@pytest.fixture
++def env_setup(monkeypatch: pytest.MonkeyPatch) -> _FakeFirestore:
++    monkeypatch.setenv('ENCRYPTION_SECRET', 'test_external_agents_routing_secret_at_least_48_chars')
++    fake_db = _FakeFirestore()
++    monkeypatch.setattr(external_agents_db, 'get_firestore_client', lambda: fake_db)
++    monkeypatch.setattr(chat_db, 'db', fake_db)
++    monkeypatch.setattr(chat_db, 'get_firestore_client', lambda: fake_db)
++    monkeypatch.setattr(db_helpers.redis_db, 'get_user_data_protection_level', lambda uid: 'standard')
++    monkeypatch.setattr(db_helpers.redis_db, 'set_user_data_protection_level', lambda uid, level: None)
++    monkeypatch.setattr(voice_preferences, 'get_data_plane_firestore_client', lambda: fake_db)
++    # Bypass Firestore-dependent quota/product/background side effects in unit tests.
++    monkeypatch.setattr(chat_turn, 'enforce_chat_quota', lambda *a, **kw: None)
++    monkeypatch.setattr(chat_turn, '_record_chat_quota_question', lambda *a, **kw: None)
++    monkeypatch.setattr(chat_turn, '_release_chat_quota_question_best_effort', lambda *a, **kw: asyncio.sleep(0))
++    monkeypatch.setattr(chat_turn, 'record_product_event', lambda *a, **kw: None)
++    monkeypatch.setattr(chat_turn, 'cohort_enabled', lambda *a, **kw: False)
++    monkeypatch.setattr(chat_turn, 'try_acquire_goal_extraction_lock', lambda *a, **kw: False)
++    monkeypatch.setattr(chat_turn, 'get_available_app_by_id', lambda *a, **kw: None)
++    monkeypatch.setattr(chat_router, 'enforce_chat_quota', lambda *a, **kw: None)
++    monkeypatch.setattr(chat_router, 'record_chat_quota_question_best_effort', lambda *a, **kw: None)
++    monkeypatch.setattr(chat_router, 'try_consume_budget', lambda uid, ms: (True, ms, 600_000))
++    monkeypatch.setattr(chat_router, 'get_prerecorded_service', lambda lang: ('parakeet', 'en', 'parakeet'))
++    monkeypatch.setattr(chat_router, 'resolve_voice_message_language', lambda uid, lang: lang or 'en')
++    monkeypatch.setattr(external_agents_router, 'resolve_voice_message_language', lambda uid, lang: lang or 'en')
++    external_agents_router.clear_external_agent_caches()
++    return fake_db
++
++
++def _build_test_client(uid: str = 'uid-routing-1') -> TestClient:
++    app = FastAPI()
++    app.include_router(chat_router.router)
++    app.include_router(external_agents_router.router)
++    app.dependency_overrides[get_current_user_id] = lambda: uid
++    app.dependency_overrides[auth_endpoints.get_current_user_uid] = lambda: uid
++    for route in app.routes:
++        dependant = getattr(route, 'dependant', None)
++        if dependant is None:
++            continue
++        for dep in dependant.dependencies:
++            if dep.call is not None and dep.call not in app.dependency_overrides:
++                if getattr(dep.call, '__name__', '').startswith('rate_limit') or 'with_rate_limit' in repr(dep.call):
++                    app.dependency_overrides[dep.call] = lambda: uid
++    return TestClient(app)
++
++
++def test_option_a_main_thread_mirroring_and_continuation(env_setup: _FakeFirestore) -> None:
++    turn_counter = {'n': 0}
++
++    def handle(req: dict[str, Any]):
++        if req['path'] == '/turns':
++            turn_counter['n'] += 1
++            body = req['body']
++            if turn_counter['n'] == 1:
++                assert body['thread_mode'] == 'main'
++                assert 'external_thread_id' not in body
++                sse = (
++                    'event: status\ndata: {"text":"Checking your notes..."}\n\n'
++                    'event: tool\ndata: {"name":"search_notes","status":"running","text":"Searching notes"}\n\n'
++                    'event: delta\ndata: {"text":"Hello "}\n\n'
++                    'event: delta\ndata: {"text":"from harness!"}\n\n'
++                    'event: done\ndata: {"text":"Hello from harness!","external_thread_id":"harness-thread-42"}\n\n'
++                )
++                return 200, {'Content-Type': 'text/event-stream'}, sse
++            assert body['thread_mode'] == 'main'
++            assert body['external_thread_id'] == 'harness-thread-42'
++            sse = (
++                'event: delta\ndata: {"text":"Continued reply"}\n\n'
++                'event: done\ndata: {"text":"Continued reply","external_thread_id":"harness-thread-42"}\n\n'
++            )
++            return 200, {'Content-Type': 'text/event-stream'}, sse
++        return 404, {'Content-Type': 'application/json'}, {'error': 'not found'}
++
++    uid = 'uid-routing-1'
++    with _MockHttpServer(handle) as mock_agent:
++        record = external_agents_db.create_external_agent(
++            uid,
++            ExternalAgentCreate(
++                name='Ops Harness',
++                adapter='remind_agent',
++                endpoint_url=mock_agent.base_url,
++                thread_mode='main',
++            ),
++        )
++        client = _build_test_client(uid)
++
++        r1 = client.post(f'/v2/messages?external_agent_id={record.id}', json={'text': 'First question'})
++        assert r1.status_code == 200
++        frames1 = _parse_omi_chat_sse(r1.text)
++        assert ('think', 'Checking your notes...') in frames1
++        assert ('think', 'Searching notes') in frames1
++        assert [val for kind, val in frames1 if kind == 'data'] == ['Hello ', 'from harness!']
++        done1 = [val for kind, val in frames1 if kind == 'done'][0]
++        assert done1['text'] == 'Hello from harness!'
++        assert done1['external_agent_id'] == record.id
++        assert done1['external_thread_id'] == 'harness-thread-42'
++        session_id = done1['chat_session_id']
++        assert session_id
++
++        stored_session = chat_db.get_chat_session_by_id(uid, session_id)
++        assert stored_session is not None
++        assert stored_session['external_agent_id'] == record.id
++        assert stored_session['external_thread_id'] == 'harness-thread-42'
++
++        mirrored = chat_db.get_messages(uid, limit=10, chat_session_id=session_id)
++        assert len(mirrored) == 2
++        senders = {m['sender']: m for m in mirrored}
++        assert senders['human']['text'] == 'First question'
++        assert senders['human']['external_agent_id'] == record.id
++        assert senders['human']['external_thread_id'] == 'harness-thread-42'
++        assert senders['ai']['text'] == 'Hello from harness!'
++        assert senders['ai']['external_agent_id'] == record.id
++        assert senders['ai']['external_thread_id'] == 'harness-thread-42'
++
++        r2 = client.post(f'/v2/messages?external_agent_id={record.id}', json={'text': 'Follow up'})
++        assert r2.status_code == 200
++        done2 = [val for kind, val in _parse_omi_chat_sse(r2.text) if kind == 'done'][0]
++        assert done2['chat_session_id'] == session_id
++        assert done2['external_thread_id'] == 'harness-thread-42'
++        assert done2['text'] == 'Continued reply'
++        assert len(chat_db.get_messages(uid, limit=10, chat_session_id=session_id)) == 4
++
++
++def test_option_a_dedicated_and_new_thread_modes(env_setup: _FakeFirestore) -> None:
++    seen_bodies: list[dict[str, Any]] = []
++
++    def handle(req: dict[str, Any]):
++        if req['path'] == '/turns':
++            body = req['body']
++            seen_bodies.append(body)
++            n = len(seen_bodies)
++            thread_id = body.get('external_thread_id') or f'thread-{n}'
++            sse = f'event: done\ndata: {{"text":"reply-{n}","external_thread_id":"{thread_id}"}}\n\n'
++            return 200, {'Content-Type': 'text/event-stream'}, sse
++        return 404, {'Content-Type': 'application/json'}, {}
++
++    uid = 'uid-modes'
++    with _MockHttpServer(handle) as mock_agent:
++        record = external_agents_db.create_external_agent(
++            uid,
++            ExternalAgentCreate(
++                name='Dedicated Agent',
++                adapter='remind_agent',
++                endpoint_url=mock_agent.base_url,
++                thread_mode='dedicated',
++            ),
++        )
++        client = _build_test_client(uid)
++
++        # Turn 1 creates dedicated session + thread-1
++        r1 = client.post(f'/v2/messages?external_agent_id={record.id}', json={'text': 'Dedicated turn 1'})
++        done1 = [v for k, v in _parse_omi_chat_sse(r1.text) if k == 'done'][0]
++        dedicated_sid = done1['chat_session_id']
++        assert done1['external_thread_id'] == 'thread-1'
++
++        # Turn 2 targeting explicit chat_session_id continues thread-1
++        r2 = client.post(
++            f'/v2/messages?external_agent_id={record.id}&chat_session_id={dedicated_sid}',
++            json={'text': 'Dedicated turn 2'},
++        )
++        done2 = [v for k, v in _parse_omi_chat_sse(r2.text) if k == 'done'][0]
++        assert done2['chat_session_id'] == dedicated_sid
++        assert done2['external_thread_id'] == 'thread-1'
++        assert seen_bodies[1]['thread_mode'] == 'dedicated'
++        assert seen_bodies[1]['external_thread_id'] == 'thread-1'
++
++        # Turn 3 with per-turn thread_mode=new omits old external_thread_id and creates a fresh session
++        r3 = client.post(
++            f'/v2/messages?external_agent_id={record.id}&thread_mode=new',
++            json={'text': 'Fresh topic'},
++        )
++        done3 = [v for k, v in _parse_omi_chat_sse(r3.text) if k == 'done'][0]
++        assert done3['chat_session_id'] != dedicated_sid
++        assert done3['external_thread_id'] == 'thread-3'
++        assert seen_bodies[2]['thread_mode'] == 'new'
++        assert 'external_thread_id' not in seen_bodies[2]
++
++
++def test_option_a_stateless_openai_adapter_mirroring_and_history(env_setup: _FakeFirestore) -> None:
++    captured_payloads: list[dict[str, Any]] = []
++
++    def handle(req: dict[str, Any]):
++        if req['path'] == '/v1/chat/completions':
++            captured_payloads.append(req['body'])
++            n = len(captured_payloads)
++            sse = (
++                f'data: {json.dumps({"choices": [{"delta": {"content": f"OpenAI answer {n}"}}]})}\n\n'
++                f'data: {json.dumps({"choices": [{"delta": {}, "finish_reason": "stop"}]})}\n\n'
++                'data: [DONE]\n\n'
++            )
++            return 200, {'Content-Type': 'text/event-stream'}, sse
++        return 404, {'Content-Type': 'application/json'}, {}
++
++    uid = 'uid-openai'
++    with _MockHttpServer(handle) as mock_openai:
++        record = external_agents_db.create_external_agent(
++            uid,
++            ExternalAgentCreate(
++                name='Stateless OpenAI',
++                adapter='openai',
++                endpoint_url=mock_openai.base_url,
++                model='gpt-test',
++                thread_mode='main',
++            ),
++        )
++        client = _build_test_client(uid)
++
++        r1 = client.post(f'/v2/messages?external_agent_id={record.id}', json={'text': 'Remember blue'})
++        done1 = [v for k, v in _parse_omi_chat_sse(r1.text) if k == 'done'][0]
++        assert done1['text'] == 'OpenAI answer 1'
++        assert captured_payloads[0]['messages'] == [{'role': 'user', 'content': 'Remember blue'}]
++
++        r2 = client.post(f'/v2/messages?external_agent_id={record.id}', json={'text': 'What color?'})
++        done2 = [v for k, v in _parse_omi_chat_sse(r2.text) if k == 'done'][0]
++        assert done2['chat_session_id'] == done1['chat_session_id']
++        assert captured_payloads[1]['messages'] == [
++            {'role': 'user', 'content': 'Remember blue'},
++            {'role': 'assistant', 'content': 'OpenAI answer 1'},
++            {'role': 'user', 'content': 'What color?'},
++        ]
++
++        # thread_mode=new does not leak prior history
++        r3 = client.post(
++            f'/v2/messages?external_agent_id={record.id}',
++            json={'text': 'Clean slate', 'thread_mode': 'new'},
++        )
++        done3 = [v for k, v in _parse_omi_chat_sse(r3.text) if k == 'done'][0]
++        assert done3['chat_session_id'] != done1['chat_session_id']
++        assert captured_payloads[2]['messages'] == [{'role': 'user', 'content': 'Clean slate'}]
++
++
++def test_default_agent_routing_and_builtin_chat_preservation(
++    env_setup: _FakeFirestore,
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    builtin_calls: list[dict[str, Any]] = []
++
++    async def fake_execute_chat_stream(uid, messages, app, *, callback_data=None, chat_session=None, **kwargs):
++        builtin_calls.append(
++            {
++                'uid': uid,
++                'last_text': messages[-1].text if messages else None,
++                'chat_session_id': chat_session.id if chat_session else None,
++            }
++        )
++        callback_data['answer'] = 'Built-in reMIND reply'
++        yield 'data: Built-in reMIND reply'
++        yield None
++
++    monkeypatch.setattr(chat_turn, 'execute_chat_stream', fake_execute_chat_stream)
++
++    external_calls: list[str] = []
++
++    def handle(req: dict[str, Any]):
++        if req['path'] == '/turns':
++            external_calls.append(req['body']['prompt'])
++            return 200, {'Content-Type': 'text/event-stream'}, 'event: done\ndata: {"text":"Default external reply","external_thread_id":"ext-main"}\n\n'
++        return 404, {'Content-Type': 'application/json'}, {}
++
++    uid = 'uid-default-vs-builtin'
++    client = _build_test_client(uid)
++
++    # 1. No external agents configured -> built-in chat runs untouched
++    r_no_agent = client.post('/v2/messages', json={'text': 'Plain built-in question'})
++    assert r_no_agent.status_code == 200
++    assert [v for k, v in _parse_omi_chat_sse(r_no_agent.text) if k == 'done'][0]['text'] == 'Built-in reMIND reply'
++    assert len(builtin_calls) == 1
++
++    with _MockHttpServer(handle) as mock_agent:
++        default_agent = external_agents_db.create_external_agent(
++            uid,
++            ExternalAgentCreate(
++                name='Default Agent',
++                adapter='remind_agent',
++                endpoint_url=mock_agent.base_url,
++                is_default=True,
++            ),
++        )
++
++        # 2. Default external agent active + plugin_id unset -> routes to default external agent
++        r_default = client.post('/v2/messages', json={'text': 'Should hit default external'})
++        assert r_default.status_code == 200
++        done_ext = [v for k, v in _parse_omi_chat_sse(r_default.text) if k == 'done'][0]
++        assert done_ext['text'] == 'Default external reply'
++        assert done_ext['external_agent_id'] == default_agent.id
++        assert external_calls == ['Should hit default external']
++        assert len(builtin_calls) == 1
++
++        # 3. plugin_id set -> routes to built-in plugin chat, NOT external agent
++        r_plugin = client.post('/v2/messages?plugin_id=mentor', json={'text': 'Plugin question'})
++        assert r_plugin.status_code == 200
++        assert [v for k, v in _parse_omi_chat_sse(r_plugin.text) if k == 'done'][0]['text'] == 'Built-in reMIND reply'
++        assert len(builtin_calls) == 2
++        assert len(external_calls) == 1
++
++        # 4. Explicit external_agent_id=builtin -> selects built-in chat even with default external agent,
++        # and does not write into the external agent's mirrored session.
++        r_builtin = client.post('/v2/messages?external_agent_id=builtin', json={'text': 'Explicit built-in'})
++        assert r_builtin.status_code == 200
++        assert [v for k, v in _parse_omi_chat_sse(r_builtin.text) if k == 'done'][0]['text'] == 'Built-in reMIND reply'
++        assert len(builtin_calls) == 3
++        assert builtin_calls[-1]['chat_session_id'] != done_ext['chat_session_id']
++        assert len(external_calls) == 1
++
++        # 5. Unknown explicit external_agent_id -> 404
++        r_404 = client.post('/v2/messages?external_agent_id=does-not-exist', json={'text': 'Nope'})
++        assert r_404.status_code == 404
++
++
++def test_v2_voice_messages_external_agent_and_builtin_preservation(
++    env_setup: _FakeFirestore,
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    wav_bytes = _make_sine_wav_bytes()
++
++    def fake_retrieve(files, uid):
++        return [f'/tmp/{uid}_fake.wav']
++
++    def fake_decode(paths):
++        return paths
++
++    monkeypatch.setattr(chat_router, 'retrieve_file_paths', fake_retrieve)
++    monkeypatch.setattr(chat_router, 'decode_files_to_wav', fake_decode)
++    monkeypatch.setattr(chat_router, 'read_wav_duration_ms', lambda path: 250)
++    monkeypatch.setattr(chat_router, '_cleanup_temp_voice_wavs', lambda paths, uid: None)
++    monkeypatch.setattr(
++        chat_router,
++        'transcribe_voice_message_segment',
++        lambda path, uid, lang='en': ('Check my deployment status', 'en'),
++    )
++
++    builtin_voice_called = {'count': 0}
++
++    async def fake_builtin_voice_stream(path, uid, language='en', platform=None):
++        builtin_voice_called['count'] += 1
++        user_msg = Message(
++            id=str(uuid.uuid4()),
++            text='Built-in voice prompt',
++            created_at=datetime.now(timezone.utc),
++            sender='human',
++            type='text',
++        )
++        ai_msg = Message(
++            id=str(uuid.uuid4()),
++            text='Built-in voice reply',
++            created_at=datetime.now(timezone.utc),
++            sender='ai',
++            type='text',
++        )
++        yield f"message: {base64.b64encode(user_msg.model_dump_json().encode()).decode()}\n\n"
++        yield f"done: {base64.b64encode(ai_msg.model_dump_json().encode()).decode()}\n\n"
++
++    monkeypatch.setattr(chat_router, 'process_voice_message_segment_stream', fake_builtin_voice_stream)
++
++    def handle(req: dict[str, Any]):
++        if req['path'] == '/turns':
++            assert req['body']['prompt'] == 'Check my deployment status'
++            return (
++                200,
++                {'Content-Type': 'text/event-stream'},
++                'event: delta\ndata: {"text":"All green!"}\n\n'
++                'event: done\ndata: {"text":"All green!","external_thread_id":"voice-thread-7"}\n\n',
++            )
++        return 404, {'Content-Type': 'application/json'}, {}
++
++    uid = 'uid-voice-msg'
++    client = _build_test_client(uid)
++
++    # Without external agents -> uses built-in process_voice_message_segment_stream
++    r_builtin = client.post(
++        '/v2/voice-messages',
++        files=[('files', ('clip.wav', wav_bytes, 'audio/wav'))],
++    )
++    assert r_builtin.status_code == 200
++    assert builtin_voice_called['count'] == 1
++
++    with _MockHttpServer(handle) as mock_agent:
++        agent = external_agents_db.create_external_agent(
++            uid,
++            ExternalAgentCreate(
++                name='Voice Ops',
++                adapter='remind_agent',
++                endpoint_url=mock_agent.base_url,
++                is_default=True,
++            ),
++        )
++
++        # Default external agent intercepts /v2/voice-messages when plugin_id is unset
++        r_ext = client.post(
++            '/v2/voice-messages',
++            files=[('files', ('clip.wav', wav_bytes, 'audio/wav'))],
++        )
++        assert r_ext.status_code == 200
++        frames = _parse_omi_chat_sse(r_ext.text)
++        msg_frame = [v for k, v in frames if k == 'message'][0]
++        done_frame = [v for k, v in frames if k == 'done'][0]
++        assert msg_frame['text'] == 'Check my deployment status'
++        assert done_frame['text'] == 'All green!'
++        assert done_frame['external_agent_id'] == agent.id
++        assert done_frame['external_thread_id'] == 'voice-thread-7'
++        assert builtin_voice_called['count'] == 1
++
++        # Explicit external_agent_id=builtin still reaches built-in voice stream
++        r_override = client.post(
++            '/v2/voice-messages',
++            files=[('files', ('clip.wav', wav_bytes, 'audio/wav'))],
++            data={'external_agent_id': 'builtin'},
++        )
++        assert r_override.status_code == 200
++        assert builtin_voice_called['count'] == 2
++
++
++def test_external_agent_chat_error_redacts_secrets_and_urls(env_setup: _FakeFirestore) -> None:
++    secret_val = 'Bearer top_secret_routing_token_xyz'
++
++    def handle(req: dict[str, Any]):
++        return 502, {'Content-Type': 'application/json'}, {'error': f'Failed using {secret_val} at http://10.9.9.9:8080/secret'}
++
++    uid = 'uid-redact'
++    with _MockHttpServer(handle) as mock_agent:
++        agent = external_agents_db.create_external_agent(
++            uid,
++            ExternalAgentCreate(
++                name='Failing Agent',
++                adapter='remind_agent',
++                endpoint_url=mock_agent.base_url,
++                auth_header=secret_val,
++            ),
++        )
++        client = _build_test_client(uid)
++        resp = client.post(f'/v2/messages?external_agent_id={agent.id}', json={'text': 'Trigger failure'})
++        assert resp.status_code == 200
++        assert 'top_secret_routing_token_xyz' not in resp.text
++        assert mock_agent.base_url not in resp.text
++        frames = _parse_omi_chat_sse(resp.text)
++        assert any(k == 'error' for k, _ in frames)
++        assert any(k == 'done' for k, _ in frames)
++
++
++def test_three_step_tts_resolution_all_paths(
++    env_setup: _FakeFirestore,
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    uid = 'uid-tts'
++    voice_preferences.set_assistant_voice(uid, 'Zephyr')
++
++    # Step 1: Adapter-native TTS pass-through
++    native_mp3 = b'ID3-native-adapter-audio-bytes'
++    native_tts_requests: list[dict[str, Any]] = []
++    native_mode = {'status': 200}
++
++    def agent_handler(req: dict[str, Any]):
++        if req['path'] == '/tts/speak':
++            native_tts_requests.append(req['body'])
++            if native_mode['status'] == 200:
++                return 200, {'Content-Type': 'audio/mpeg'}, native_mp3
++            return native_mode['status'], {'Content-Type': 'application/json'}, {'error': 'unsupported'}
++        return 404, {'Content-Type': 'application/json'}, {}
++
++    # Mock reMIND local tts-kokoro (Gemini SSE -> ffmpeg MP3)
++    kokoro_voices_seen: list[str] = []
++    kokoro_reject_voice = {'name': None}
++
++    def kokoro_handler(req: dict[str, Any]):
++        voice = req['body']['generationConfig']['speechConfig']['voiceConfig']['voice']
++        kokoro_voices_seen.append(voice)
++        if kokoro_reject_voice['name'] and voice == kokoro_reject_voice['name']:
++            return 400, {'Content-Type': 'application/json'}, {'error': {'code': 400, 'message': 'bad voice'}}
++        return 200, {'Content-Type': 'text/event-stream'}, _make_gemini_tts_sse_body()
++
++    # Mock external OpenAI /v1/audio/speech endpoint
++    openai_tts_requests: list[dict[str, Any]] = []
++
++    def openai_tts_handler(req: dict[str, Any]):
++        openai_tts_requests.append(req['body'])
++        if req['body'].get('voice') == 'rejected_voice':
++            return 400, {'Content-Type': 'application/json'}, {'error': 'unknown voice'}
++        return 200, {'Content-Type': 'audio/mpeg'}, b'ID3-openai-tts-bytes'
++
++    with (
++        _MockHttpServer(agent_handler) as mock_agent,
++        _MockHttpServer(kokoro_handler) as mock_kokoro,
++        _MockHttpServer(openai_tts_handler) as mock_openai_tts,
++    ):
++        monkeypatch.setenv(
++            'OMI_GEMINI_TTS_URL',
++            f'{mock_kokoro.base_url}/v1beta/models/gemini-3.8-flash-lite-tts:streamGenerateContent?alt=sse',
++        )
++        monkeypatch.delenv('TTS_EXTERNAL_URL', raising=False)
++        monkeypatch.delenv('OMI_TTS_SPEECH_URL', raising=False)
++        monkeypatch.delenv('TTS_MODE', raising=False)
++
++        record = external_agents_db.create_external_agent(
++            uid,
++            ExternalAgentCreate(
++                name='Voice Agent',
++                adapter='remind_agent',
++                endpoint_url=mock_agent.base_url,
++                voice_override_id='af_bella',
++            ),
++        )
++        adapter = create_external_agent_adapter(record, uid=uid)
++        assert isinstance(adapter, RemindAgentAdapter)
++
++        discovered_native = ExternalAgentDiscoveredMetadata(
++            native_tts=True,
++            voice_id='discovered_voice',
++            source='manifest',
++            reachable=True,
++        )
++
++        # Path 1: native_tts=True -> adapter.speak succeeds
++        res1 = asyncio.run(
++            synthesize_external_agent_speech(
++                uid,
++                'Hello from step one',
++                record,
++                adapter,
++                discovered=discovered_native,
++            )
++        )
++        assert res1.source == 'adapter_native'
++        assert res1.audio == native_mp3
++        assert res1.content_type == 'audio/mpeg'
++        assert res1.voice_id == 'af_bella'
++        assert native_tts_requests[-1]['voice_id'] == 'af_bella'
++        assert kokoro_voices_seen == []
++
++        # Path 1 -> 2 fallback: native_tts=True but adapter.speak returns 501 -> falls back to tts-kokoro with voice_override_id
++        native_mode['status'] = 501
++        res2 = asyncio.run(
++            synthesize_external_agent_speech(
++                uid,
++                'Fallback to agent voice',
++                record,
++                adapter,
++                discovered=discovered_native,
++            )
++        )
++        assert res2.source == 'remind_agent_voice'
++        assert res2.voice_id == 'af_bella'
++        assert res2.content_type == 'audio/mpeg'
++        assert len(res2.audio) > 100
++        assert kokoro_voices_seen == ['af_bella']
++
++        # Path 2 -> 3 fallback: agent voice rejected -> falls back to reMIND global default voice ('Zephyr')
++        kokoro_reject_voice['name'] = 'af_bella'
++        res3 = asyncio.run(
++            synthesize_external_agent_speech(
++                uid,
++                'Fallback to global default',
++                record,
++                adapter,
++                discovered=ExternalAgentDiscoveredMetadata(native_tts=False, source='manifest'),
++            )
++        )
++        assert res3.source == 'remind_default_voice'
++        assert res3.voice_id == 'Zephyr'
++        assert res3.content_type == 'audio/mpeg'
++        assert kokoro_voices_seen[-2:] == ['af_bella', 'Zephyr']
++
++        # Path 3 direct: no native_tts, no voice_override_id, no discovered voice_id -> straight to global default
++        record_no_voice = external_agents_db.create_external_agent(
++            uid,
++            ExternalAgentCreate(
++                name='Plain Agent',
++                adapter='openai',
++                endpoint_url=mock_agent.base_url,
++            ),
++        )
++        res3_direct = asyncio.run(
++            synthesize_external_agent_speech(
++                uid,
++                'Direct global default',
++                record_no_voice,
++                create_external_agent_adapter(record_no_voice, uid=uid),
++                discovered=ExternalAgentDiscoveredMetadata(native_tts=False, voice_id=None, source='default'),
++            )
++        )
++        assert res3_direct.source == 'remind_default_voice'
++        assert res3_direct.voice_id == 'Zephyr'
++
++        # Path 2 via external /v1/audio/speech (TTS_MODE=external + TTS_EXTERNAL_URL)
++        monkeypatch.setenv('TTS_MODE', 'external')
++        monkeypatch.setenv('TTS_EXTERNAL_URL', mock_openai_tts.base_url)
++        monkeypatch.setenv('TTS_EXTERNAL_VOICE', 'alloy')
++        res_ext = asyncio.run(
++            synthesize_external_agent_speech(
++                uid,
++                'External speech test',
++                record_no_voice,
++                create_external_agent_adapter(record_no_voice, uid=uid),
++                discovered=ExternalAgentDiscoveredMetadata(native_tts=False, voice_id='nova', source='manifest'),
++            )
++        )
++        assert res_ext.source == 'remind_agent_voice'
++        assert res_ext.voice_id == 'nova'
++        assert res_ext.audio == b'ID3-openai-tts-bytes'
++        assert openai_tts_requests[-1]['voice'] == 'nova'
++
++        # Path 2 -> 3 fallback on external /v1/audio/speech uses TTS_EXTERNAL_VOICE ('alloy')
++        res_ext_fallback = asyncio.run(
++            synthesize_external_agent_speech(
++                uid,
++                'External speech fallback',
++                record_no_voice,
++                create_external_agent_adapter(record_no_voice, uid=uid),
++                discovered=ExternalAgentDiscoveredMetadata(native_tts=False, voice_id='rejected_voice', source='manifest'),
++            )
++        )
++        assert res_ext_fallback.source == 'remind_default_voice'
++        assert res_ext_fallback.voice_id == 'alloy'
++        assert openai_tts_requests[-1]['voice'] == 'alloy'
++
++
++def test_voice_turn_endpoint_wav_json_and_opus_sse_e2e(
++    env_setup: _FakeFirestore,
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    uid = 'uid-voice-turn'
++    other_uid = 'uid-other-user'
++    stt_calls: list[dict[str, Any]] = []
++    stt_response = {'text': 'Status report on sector seven'}
++
++    def fake_transcribe_pcm_bytes(audio_bytes, uid_arg, *, language='en', encoding='linear16', sample_rate=16000, channels=1):
++        stt_calls.append({'len': len(audio_bytes), 'sample_rate': sample_rate, 'channels': channels, 'language': language})
++        return stt_response['text'], 'en'
++
++    monkeypatch.setattr(external_agents_router, 'transcribe_pcm_bytes', fake_transcribe_pcm_bytes)
++
++    native_audio = b'ID3-codec-reply-audio'
++    turn_bodies: list[dict[str, Any]] = []
++
++    def agent_handler(req: dict[str, Any]):
++        if req['path'] == '/agent.json':
++            return 200, {'Content-Type': 'application/json'}, {
++                'name': 'Codec Ops',
++                'voice_id': 'codec_voice',
++                'capabilities': {'streaming': True, 'native_tts': True, 'threads': True},
++            }
++        if req['path'] == '/turns':
++            turn_bodies.append(req['body'])
++            thread_id = req['body'].get('external_thread_id') or 'codec-thread-99'
++            sse = (
++                'event: status\ndata: {"text":"Opening codec channel..."}\n\n'
++                'event: tool\ndata: {"name":"telemetry","status":"running","text":"Reading telemetry"}\n\n'
++                'event: delta\ndata: {"text":"Sector seven "}\n\n'
++                'event: delta\ndata: {"text":"is clear."}\n\n'
++                f'event: done\ndata: {{"text":"Sector seven is clear.","external_thread_id":"{thread_id}"}}\n\n'
++            )
++            return 200, {'Content-Type': 'text/event-stream'}, sse
++        if req['path'] == '/tts/speak':
++            return 200, {'Content-Type': 'audio/mpeg'}, native_audio
++        return 404, {'Content-Type': 'application/json'}, {}
++
++    with _MockHttpServer(agent_handler) as mock_agent:
++        agent = external_agents_db.create_external_agent(
++            uid,
++            ExternalAgentCreate(
++                name='Codec Ops',
++                adapter='remind_agent',
++                endpoint_url=mock_agent.base_url,
++                thread_mode='main',
++            ),
++        )
++        client = _build_test_client(uid)
++        other_client = _build_test_client(other_uid)
++
++        # 1. WAV multipart upload -> JSON response
++        wav_bytes = _make_sine_wav_bytes()
++        r_json = client.post(
++            f'/v1/external-agents/{agent.id}/voice-turn',
++            files={'file': ('watch.wav', wav_bytes, 'audio/wav')},
++            data={'language': 'en'},
++        )
++        assert r_json.status_code == 200
++        payload = r_json.json()
++        assert payload['agent_id'] == agent.id
++        assert payload['transcript'] == 'Status report on sector seven'
++        assert payload['reply_text'] == 'Sector seven is clear.'
++        assert payload['external_thread_id'] == 'codec-thread-99'
++        assert payload['tts_source'] == 'adapter_native'
++        assert payload['tts_voice_id'] == 'codec_voice'
++        assert payload['audio_content_type'] == 'audio/mpeg'
++        assert base64.b64decode(payload['audio_base64']) == native_audio
++        assert payload['audio_url'].startswith(f'/v1/external-agents/{agent.id}/voice-audio/')
++
++        # Owner can fetch cached audio_url; other user gets 404
++        r_audio = client.get(payload['audio_url'])
++        assert r_audio.status_code == 200
++        assert r_audio.content == native_audio
++        assert r_audio.headers['content-type'].startswith('audio/mpeg')
++        assert other_client.get(payload['audio_url']).status_code == 404
++
++        # Mirrored pair persisted in chat_sessions
++        mirrored = chat_db.get_messages(uid, limit=10, chat_session_id=payload['chat_session_id'])
++        assert len(mirrored) == 2
++
++        # 2. Real Ogg/Opus clip (raw binary body) -> SSE response, continuing codec-thread-99
++        opus_bytes = _make_ogg_opus_bytes()
++        r_sse = client.post(
++            f'/v1/external-agents/{agent.id}/voice-turn?stream=true',
++            content=opus_bytes,
++            headers={'Content-Type': 'audio/ogg'},
++        )
++        assert r_sse.status_code == 200
++        assert r_sse.headers['content-type'].startswith('text/event-stream')
++        events = _parse_named_sse(r_sse.text)
++        event_names = [name for name, _ in events]
++        assert event_names == ['transcript', 'status', 'tool', 'delta', 'delta', 'audio', 'done']
++        done_payload = events[-1][1]
++        assert done_payload['external_thread_id'] == 'codec-thread-99'
++        assert done_payload['chat_session_id'] == payload['chat_session_id']
++        assert done_payload['reply_text'] == 'Sector seven is clear.'
++        assert base64.b64decode(done_payload['audio_base64']) == native_audio
++        assert turn_bodies[1]['external_thread_id'] == 'codec-thread-99'
++        assert stt_calls[-1]['sample_rate'] == 16000
++        assert stt_calls[-1]['channels'] == 1
++        assert stt_calls[-1]['len'] > 0
++
++        # 3. Edge cases: unknown agent -> 404, empty audio -> 400, silence -> 422 / SSE error
++        assert client.post('/v1/external-agents/unknown-id/voice-turn', content=wav_bytes).status_code == 404
++        assert client.post(f'/v1/external-agents/{agent.id}/voice-turn', content=b'').status_code == 400
++
++        stt_response['text'] = None
++        assert client.post(
++            f'/v1/external-agents/{agent.id}/voice-turn',
++            content=wav_bytes,
++            headers={'Content-Type': 'audio/wav'},
++        ).status_code == 422
++
++        r_silent_sse = client.post(
++            f'/v1/external-agents/{agent.id}/voice-turn?stream=true',
++            content=wav_bytes,
++            headers={'Content-Type': 'audio/wav'},
++        )
++        assert r_silent_sse.status_code == 200
++        silent_events = _parse_named_sse(r_silent_sse.text)
++        assert silent_events[0][0] == 'error'
++        assert silent_events[0][1]['error'] == 'no_speech'
 diff --git a/backend/tests/unit/test_selfhost_external_agents.py b/backend/tests/unit/test_selfhost_external_agents.py
 new file mode 100644
-index 00000000..d83ebcf1
+index 0000000000..d83ebcf1cf
 --- /dev/null
 +++ b/backend/tests/unit/test_selfhost_external_agents.py
 @@ -0,0 +1,491 @@
@@ -2343,12 +4290,626 @@ index 00000000..d83ebcf1
 +    all_keys = {m.key for m in app_roles.mounts_for(AppRole.ALL)}
 +    assert 'external_agents.router' in api_keys
 +    assert 'external_agents.router' in all_keys
+diff --git a/backend/utils/chat_turn.py b/backend/utils/chat_turn.py
+index e3e90501cb..ccb87aec57 100644
+--- a/backend/utils/chat_turn.py
++++ b/backend/utils/chat_turn.py
+@@ -9,6 +9,7 @@ from dataclasses import dataclass, field, replace
+ from typing import Any, Mapping, cast
+ import logging
+ import asyncio
++import sys
+ import time
+ import json
+ import uuid
+@@ -27,6 +28,7 @@ from utils.chat_session_target import resolve_chat_target
+ import database.llm_usage as llm_usage_db
+ from database.apps import record_app_usage
+ from models.app import App, UsageHistoryType
++from models.external_agent import ExternalAgentRecord, ExternalAgentThreadMode
+ from models.chat import (
+     ChatEvidenceEnvelope,
+     ChatSession,
+@@ -40,6 +42,12 @@ from models.chat import (
+ from utils.apps import get_available_app_by_id
+ from utils.conversation_helpers import extract_memory_ids
+ from utils.chat import acquire_chat_session, emit_stream_error_fallback
++from utils.external_agents.base import (
++    ExternalAgentAdapter,
++    ExternalAgentError,
++    ExternalAgentEvent,
++    safe_error_for_chat,
++)
+ from utils.llm.goals import extract_and_update_goal_progress
+ from database.redis_db import try_acquire_goal_extraction_lock
+ from utils.llm.gateway_client import CHAT_AGENT_ROUTE_DIRECT, get_chat_agent_route
+@@ -62,6 +70,10 @@ from utils.observability.reasons import (
+ logger = logging.getLogger(__name__)
+ 
+ 
++_BUILTIN_CHAT_SELECTORS = frozenset({'builtin', 'built_in', 'built-in', 'remind', 'omi', 'none'})
++_VALID_THREAD_MODES = frozenset({'main', 'dedicated', 'new'})
++
++
+ @dataclass(frozen=True)
+ class TurnOptions:
+     plugin_id: str | None = None
+@@ -71,6 +83,277 @@ class TurnOptions:
+     app_store: Any = None
+     app_lease: str | None = None
+     request: Any = None  # Optional analytics context; never required by background callers.
++    external_agent_id: str | None = None
++    thread_mode: ExternalAgentThreadMode | None = None
++    emit_user_message_frame: bool = False
++    skip_quota_accounting: bool = False
++
++
++@dataclass
++class ExternalAgentTurnContext:
++    agent: ExternalAgentRecord
++    chat_session: ChatSession
++    user_message: Message
++    thread_mode: ExternalAgentThreadMode
++    stored_external_thread_id: Optional[str]
++    history: list[dict[str, str]]
++
++
++def normalize_thread_mode(value: Optional[str]) -> Optional[ExternalAgentThreadMode]:
++    if value is None:
++        return None
++    cleaned = value.strip().lower()
++    if not cleaned:
++        return None
++    if cleaned not in _VALID_THREAD_MODES:
++        raise HTTPException(status_code=422, detail='thread_mode must be one of: main, dedicated, new')
++    return cast(ExternalAgentThreadMode, cleaned)
++
++
++def is_builtin_chat_selector(value: Optional[str]) -> bool:
++    return isinstance(value, str) and value.strip().lower() in _BUILTIN_CHAT_SELECTORS
++
++
++def _external_agents_db():
++    import database.external_agents as mod
++
++    return mod
++
++
++def _create_external_agent_adapter(record: ExternalAgentRecord, *, uid: str) -> ExternalAgentAdapter:
++    from utils.external_agents import create_external_agent_adapter
++
++    return create_external_agent_adapter(record, uid=uid)
++
++
++def resolve_external_agent_for_turn(
++    uid: str,
++    *,
++    requested_external_agent_id: Optional[str],
++    compat_app_id: Optional[str],
++    chat_session: Optional[dict[str, Any]] = None,
++    surface: str = 'app',
++) -> Optional[ExternalAgentRecord]:
++    cleaned_requested = requested_external_agent_id.strip() if isinstance(requested_external_agent_id, str) else None
++    if cleaned_requested in ('', 'null'):
++        cleaned_requested = None
++
++    if is_builtin_chat_selector(cleaned_requested):
++        return None
++
++    if cleaned_requested is not None:
++        record = _external_agents_db().get_external_agent(uid, cleaned_requested)
++        if record is None:
++            raise HTTPException(status_code=404, detail='External agent not found')
++        return record
++
++    if compat_app_id is not None:
++        return None
++
++    session_agent_id = chat_session.get('external_agent_id') if isinstance(chat_session, dict) else None
++    if isinstance(session_agent_id, str) and session_agent_id.strip():
++        try:
++            record = _external_agents_db().get_external_agent(uid, session_agent_id.strip())
++            if record is not None:
++                return record
++        except Exception as exc:
++            logger.debug('External agent session lookup skipped for uid=%s: %s', uid, type(exc).__name__)
++
++    if surface != 'app':
++        return None
++
++    if getattr(chat_db, '__file__', None) is None and 'database.external_agents' not in sys.modules:
++        return None
++
++    try:
++        return _external_agents_db().get_default_external_agent(uid)
++    except Exception as exc:
++        logger.debug('Default external agent lookup skipped for uid=%s: %s', uid, type(exc).__name__)
++        return None
++
++
++def _load_mirrored_openai_history(uid: str, chat_session_id: str, *, limit: int = 20) -> list[dict[str, str]]:
++    try:
++        raw_rows = chat_db.get_messages(uid, limit=limit, chat_session_id=chat_session_id)
++    except Exception as exc:
++        logger.debug('Mirrored history load skipped for uid=%s session=%s: %s', uid, chat_session_id, type(exc).__name__)
++        return []
++    parsed = Message.deserialize_many_safe(raw_rows or [])
++    parsed.sort(key=lambda item: item.created_at)
++    history: list[dict[str, str]] = []
++    for item in parsed:
++        if not item.text:
++            continue
++        role = 'user' if item.sender == MessageSender.human else 'assistant'
++        history.append({'role': role, 'content': item.text})
++    return history
++
++
++def prepare_external_agent_turn(
++    uid: str,
++    agent: ExternalAgentRecord,
++    text: str,
++    *,
++    chat_session_id: Optional[str] = None,
++    thread_mode_override: Optional[ExternalAgentThreadMode] = None,
++    file_ids: Optional[list[str]] = None,
++    persist_user_message: bool = True,
++) -> ExternalAgentTurnContext:
++    effective_mode: ExternalAgentThreadMode = thread_mode_override or agent.thread_mode
++    stored_thread_id: Optional[str] = None
++    session_dict: Optional[dict[str, Any]] = None
++
++    if chat_session_id:
++        session_dict = chat_db.get_chat_session_by_id(uid, chat_session_id)
++        if session_dict is None:
++            raise HTTPException(status_code=404, detail='Chat session not found')
++        existing_agent_id = session_dict.get('external_agent_id')
++        if existing_agent_id and existing_agent_id != agent.id:
++            raise HTTPException(status_code=409, detail='Chat session belongs to a different external agent')
++        if effective_mode != 'new':
++            raw_thread = session_dict.get('external_thread_id')
++            stored_thread_id = raw_thread.strip() if isinstance(raw_thread, str) and raw_thread.strip() else None
++            if not stored_thread_id and effective_mode == 'main':
++                existing_main = chat_db.get_external_agent_chat_session(uid, agent.id)
++                if existing_main:
++                    main_thread = existing_main.get('external_thread_id')
++                    if isinstance(main_thread, str) and main_thread.strip():
++                        stored_thread_id = main_thread.strip()
++    elif effective_mode == 'new':
++        session_dict = chat_db.create_external_agent_chat_session(
++            uid,
++            agent.id,
++            title=agent.name,
++            external_thread_id=None,
++        )
++        stored_thread_id = None
++    else:
++        session_dict = chat_db.get_external_agent_chat_session(uid, agent.id)
++        if session_dict is None:
++            session_dict = chat_db.create_external_agent_chat_session(
++                uid,
++                agent.id,
++                title=agent.name,
++                external_thread_id=None,
++            )
++        raw_thread = session_dict.get('external_thread_id')
++        stored_thread_id = raw_thread.strip() if isinstance(raw_thread, str) and raw_thread.strip() else None
++
++    chat_session = ChatSession(**session_dict)
++    history: list[dict[str, str]] = []
++    if agent.adapter == 'openai' and effective_mode != 'new':
++        history = _load_mirrored_openai_history(uid, chat_session.id)
++
++    user_message = Message(
++        id=str(uuid.uuid4()),
++        text=text,
++        created_at=datetime.now(timezone.utc),
++        sender=MessageSender.human,
++        type=MessageType.text,
++        app_id=None,
++        chat_session_id=chat_session.id,
++        session_id=chat_session.id,
++        external_agent_id=agent.id,
++        external_thread_id=stored_thread_id,
++    )
++
++    if file_ids:
++        new_file_ids = chat_session.retrieve_new_file(file_ids)
++        chat_session.add_file_ids(file_ids)
++        chat_db.add_files_to_chat_session(uid, chat_session.id, file_ids)
++        if new_file_ids:
++            user_message.files_id = new_file_ids
++            files = chat_db.get_chat_files(uid, new_file_ids)
++            user_message.files = safe_file_chats([f for f in files if f])
++
++    if persist_user_message:
++        chat_db.add_message_to_chat_session(uid, chat_session.id, user_message.id)
++        _persist_message(uid, user_message.model_dump())
++
++    return ExternalAgentTurnContext(
++        agent=agent,
++        chat_session=chat_session,
++        user_message=user_message,
++        thread_mode=effective_mode,
++        stored_external_thread_id=stored_thread_id,
++        history=history,
++    )
++
++
++def finalize_external_agent_turn(
++    uid: str,
++    ctx: ExternalAgentTurnContext,
++    reply_text: str,
++    *,
++    external_thread_id: Optional[str] = None,
++) -> tuple[Message, Optional[str]]:
++    cleaned_returned = external_thread_id.strip() if isinstance(external_thread_id, str) and external_thread_id.strip() else None
++    resolved_thread_id = cleaned_returned or ctx.stored_external_thread_id
++
++    ai_message = Message(
++        id=str(uuid.uuid4()),
++        text=reply_text,
++        created_at=datetime.now(timezone.utc),
++        sender=MessageSender.ai,
++        app_id=None,
++        type=MessageType.text,
++        chat_session_id=ctx.chat_session.id,
++        session_id=ctx.chat_session.id,
++        external_agent_id=ctx.agent.id,
++        external_thread_id=resolved_thread_id,
++    )
++    chat_db.add_message_to_chat_session(uid, ctx.chat_session.id, ai_message.id)
++    _persist_message(uid, ai_message.model_dump())
++    chat_db.update_chat_session_external_thread(
++        uid,
++        ctx.chat_session.id,
++        external_agent_id=ctx.agent.id,
++        external_thread_id=resolved_thread_id,
++        preview=reply_text,
++        increment_messages=2,
++    )
++    if resolved_thread_id and resolved_thread_id != ctx.user_message.external_thread_id:
++        chat_db.update_message_external_thread(
++            uid,
++            ctx.user_message.id,
++            external_agent_id=ctx.agent.id,
++            external_thread_id=resolved_thread_id,
++        )
++        ctx.user_message.external_thread_id = resolved_thread_id
++    ctx.chat_session.external_agent_id = ctx.agent.id
++    ctx.chat_session.external_thread_id = resolved_thread_id
++    return ai_message, resolved_thread_id
++
++
++async def stream_external_agent_turn_events(
++    uid: str,
++    ctx: ExternalAgentTurnContext,
++    *,
++    platform: Optional[str] = None,
++    extra_metadata: Optional[Mapping[str, Any]] = None,
++    adapter: Optional[ExternalAgentAdapter] = None,
++):
++    active_adapter = adapter or _create_external_agent_adapter(ctx.agent, uid=uid)
++    metadata: dict[str, Any] = {
++        'uid': uid,
++        'agent_id': ctx.agent.id,
++        'chat_session_id': ctx.chat_session.id,
++    }
++    if platform:
++        metadata['platform'] = platform
++    if ctx.history:
++        metadata['history'] = ctx.history
++    if extra_metadata:
++        metadata.update(dict(extra_metadata))
++
++    async for event in active_adapter.stream_turn(
++        ctx.user_message.text,
++        session_id=ctx.chat_session.id,
++        external_thread_id=ctx.stored_external_thread_id,
++        thread_mode=ctx.thread_mode,
++        metadata=metadata,
++    ):
++        yield event
+ 
+ 
+ class MobileReplySink:
+@@ -280,42 +563,43 @@ def _run_chat_turn(uid, surface, session, message, reply_sink, *, principal, opt
+     # Catalog overage plans return normally. Desktop pre-checks via
+     # /v1/users/me/usage-quota and never reaches this path when over.
+     typed_failures = options.headers.get('X-Omi-Chat-Failure-Protocol') == '1'
+-    try:
+-        enforce_chat_quota(uid, platform=x_app_platform, required_llm_provider=_required_chat_quota_provider())
+-    except HTTPException as exc:
+-        if exc.status_code != 402 or not isinstance(exc.detail, dict):
+-            raise
+-        if exc.detail.get('error') != 'quota_exceeded':
+-            raise
+-        _compat_id = app_id or plugin_id
+-        if _compat_id in ['null', '']:
+-            _compat_id = None
+-        # Resolved here rather than at the happy path's `_resolve_chat_session`
+-        # below: quota enforcement returns before that line is ever reached, and
+-        # the canned reply still belongs in the session the request named.
+-        _quota_target = resolve_chat_target(uid, _compat_id, chat_session_id)
+-        _assert_target_surface(surface, _quota_target.session, runtime)
+-        response_msg = _build_quota_exceeded_reply(
+-            uid,
+-            data,
+-            _quota_target.app_id,
+-            exc.detail,
+-            ChatSession(**_quota_target.session) if _quota_target.session else None,
+-        )
+-
+-        def _quota_exceeded_stream():
+-            if typed_failures:
+-                yield 'error: {"error":"quota_exceeded","message":"quota_exceeded"}\n\n'
+-            encoded = base64.b64encode(bytes(response_msg.model_dump_json(), 'utf-8')).decode('utf-8')
+-            yield f"done: {encoded}\n\n"
++    if not options.skip_quota_accounting:
++        try:
++            enforce_chat_quota(uid, platform=x_app_platform, required_llm_provider=_required_chat_quota_provider())
++        except HTTPException as exc:
++            if exc.status_code != 402 or not isinstance(exc.detail, dict):
++                raise
++            if exc.detail.get('error') != 'quota_exceeded':
++                raise
++            _compat_id = app_id or plugin_id
++            if _compat_id in ['null', '']:
++                _compat_id = None
++            # Resolved here rather than at the happy path's `_resolve_chat_session`
++            # below: quota enforcement returns before that line is ever reached, and
++            # the canned reply still belongs in the session the request named.
++            _quota_target = resolve_chat_target(uid, _compat_id, chat_session_id)
++            _assert_target_surface(surface, _quota_target.session, runtime)
++            response_msg = _build_quota_exceeded_reply(
++                uid,
++                data,
++                _quota_target.app_id,
++                exc.detail,
++                ChatSession(**_quota_target.session) if _quota_target.session else None,
++            )
+ 
+-        record_product_event(
+-            'chat_message_sent',
+-            request=request,
+-            uid=uid,
+-            outcome='quota_exceeded',
+-        )
+-        return reply_sink.response(_quota_exceeded_stream(), media_type="text/event-stream")
++            def _quota_exceeded_stream():
++                if typed_failures:
++                    yield 'error: {"error":"quota_exceeded","message":"quota_exceeded"}\n\n'
++                encoded = base64.b64encode(bytes(response_msg.model_dump_json(), 'utf-8')).decode('utf-8')
++                yield f"done: {encoded}\n\n"
++
++            record_product_event(
++                'chat_message_sent',
++                request=request,
++                uid=uid,
++                outcome='quota_exceeded',
++            )
++            return reply_sink.response(_quota_exceeded_stream(), media_type="text/event-stream")
+ 
+     compat_app_id = app_id or plugin_id
+     logger.info(f'send_message {sanitize_pii(data.text)} {compat_app_id} {uid}')
+@@ -323,11 +607,49 @@ def _run_chat_turn(uid, surface, session, message, reply_sink, *, principal, opt
+     if compat_app_id in ['null', '']:
+         compat_app_id = None
+ 
++    requested_external_agent_id = (
++        options.external_agent_id
++        if options.external_agent_id is not None
++        else getattr(data, 'external_agent_id', None)
++    )
++    requested_thread_mode = normalize_thread_mode(
++        options.thread_mode if options.thread_mode is not None else getattr(data, 'thread_mode', None)
++    )
++    named_session: Optional[dict[str, Any]] = None
++    if chat_session_id:
++        named_session = chat_db.get_chat_session_by_id(uid, chat_session_id)
++        if named_session is None:
++            raise HTTPException(status_code=404, detail='Chat session not found')
++        _assert_target_surface(surface, named_session, runtime)
++
++    external_agent = resolve_external_agent_for_turn(
++        uid,
++        requested_external_agent_id=requested_external_agent_id,
++        compat_app_id=compat_app_id,
++        chat_session=named_session,
++        surface=surface,
++    )
++    if external_agent is not None:
++        return _run_external_agent_chat_turn(
++            uid,
++            external_agent,
++            data,
++            reply_sink,
++            chat_session_id=chat_session_id,
++            thread_mode_override=requested_thread_mode,
++            platform=x_app_platform,
++            options=options,
++            typed_failures=typed_failures,
++        )
++
+     # get chat session — a named session also decides which app this turn runs as
+     target = resolve_chat_target(uid, compat_app_id, chat_session_id)
+     _assert_target_surface(surface, target.session, runtime)
+     compat_app_id = target.app_id
+-    chat_session = ChatSession(**target.session) if target.session else None
++    if not chat_session_id and isinstance(target.session, dict) and target.session.get('external_agent_id'):
++        chat_session = None
++    else:
++        chat_session = ChatSession(**target.session) if target.session else None
+ 
+     message = Message(
+         id=str(uuid.uuid4()),
+@@ -751,6 +1073,161 @@ def _run_chat_turn(uid, surface, session, message, reply_sink, *, principal, opt
+     return reply_sink.response(observed_stream, media_type="text/event-stream")
+ 
+ 
++def _run_external_agent_chat_turn(
++    uid: str,
++    agent: ExternalAgentRecord,
++    data: SendMessageRequest,
++    reply_sink: Any,
++    *,
++    chat_session_id: Optional[str],
++    thread_mode_override: Optional[ExternalAgentThreadMode],
++    platform: Optional[str],
++    options: TurnOptions,
++    typed_failures: bool,
++):
++    ctx = prepare_external_agent_turn(
++        uid,
++        agent,
++        data.text,
++        chat_session_id=chat_session_id,
++        thread_mode_override=thread_mode_override,
++        file_ids=data.file_ids,
++        persist_user_message=False,
++    )
++
++    quota_idempotency_key = f'v2_messages:{ctx.user_message.id}'
++    if not options.skip_quota_accounting:
++        try:
++            _record_chat_quota_question(
++                uid,
++                idempotency_key=quota_idempotency_key,
++                source='v2_messages',
++                message_id=ctx.user_message.id,
++                chat_session_id=ctx.chat_session.id,
++                platform=platform,
++            )
++        except Exception:
++            logger.exception('Failed to record chat quota question source=v2_messages uid=%s', uid)
++            response_msg = _build_quota_accounting_unavailable_reply(None)
++
++            def _quota_accounting_unavailable_stream():
++                if typed_failures:
++                    yield 'error: {"error":"server_error","message":"quota_accounting_unavailable"}\n\n'
++                encoded = base64.b64encode(bytes(response_msg.model_dump_json(), 'utf-8')).decode('utf-8')
++                yield f"done: {encoded}\n\n"
++
++            record_product_event('chat_message_sent', request=options.request, uid=uid, outcome='error')
++            return reply_sink.response(_quota_accounting_unavailable_stream(), media_type="text/event-stream")
++
++    chat_db.add_message_to_chat_session(uid, ctx.chat_session.id, ctx.user_message.id)
++    _persist_message(uid, ctx.user_message.model_dump())
++
++    mobile_journey_attempt = ClientJourneyAttempt(
++        'mobile_chat',
++        resolve_client_kind_from_headers(options.headers),
++    )
++
++    async def generate_stream():
++        journey_attempt = JourneyAttempt('chat_response')
++        accumulated: list[str] = []
++        final_text: Optional[str] = None
++        returned_thread_id: Optional[str] = None
++        try:
++            if options.emit_user_message_frame:
++                user_payload = base64.b64encode(ctx.user_message.model_dump_json().encode('utf-8')).decode('utf-8')
++                yield f'message: {user_payload}\n\n'
++
++            async for event in stream_external_agent_turn_events(uid, ctx, platform=platform):
++                if event.type == 'status' and event.text:
++                    msg = f'think: {event.text}'.replace('\n', '__CRLF__')
++                    yield f'{msg}\n\n'
++                elif event.type == 'tool':
++                    tool_label = event.text or (f'Using {event.tool_name}...' if event.tool_name else 'Running tool...')
++                    msg = f'think: {tool_label}'.replace('\n', '__CRLF__')
++                    yield f'{msg}\n\n'
++                elif event.type == 'delta' and event.text:
++                    accumulated.append(event.text)
++                    msg = f'data: {event.text}'.replace('\n', '__CRLF__')
++                    yield f'{msg}\n\n'
++                elif event.type == 'done':
++                    final_text = event.text if event.text is not None else ''.join(accumulated)
++                    returned_thread_id = event.external_thread_id
++
++            answer = final_text if final_text is not None else ''.join(accumulated)
++            if not answer.strip():
++                raise ExternalAgentError('External agent returned an empty response.', code='empty_answer')
++
++            ai_message, _resolved_thread_id = await run_blocking(
++                db_executor,
++                finalize_external_agent_turn,
++                uid,
++                ctx,
++                answer,
++                external_thread_id=returned_thread_id,
++            )
++            response_message = ResponseMessage(**ai_message.model_dump(), ask_for_nps=False)
++            encoded_response = base64.b64encode(response_message.model_dump_json().encode('utf-8')).decode('utf-8')
++            journey_attempt.finish('success')
++            yield f'done: {encoded_response}\n\n'
++        except (asyncio.CancelledError, GeneratorExit):
++            if not journey_attempt.finished:
++                journey_attempt.finish('cancelled')
++            raise
++        except Exception as exc:
++            safe_msg = safe_error_for_chat(exc)
++            if not journey_attempt.finished:
++                journey_attempt.finish(
++                    'failure',
++                    failure_reason=chat_response_failure_reason(type(exc).__name__),
++                    error_type=type(exc).__name__,
++                )
++            if not options.skip_quota_accounting:
++                await _release_chat_quota_question_best_effort(uid, idempotency_key=quota_idempotency_key)
++            if typed_failures:
++                err_payload = json.dumps({'error': 'external_agent_error', 'message': safe_msg}, separators=(',', ':'))
++                yield f'error: {err_payload}\n\n'
++            else:
++                yield f'error: {safe_msg}\n\n'
++            try:
++                ai_message, _ = await run_blocking(
++                    db_executor,
++                    finalize_external_agent_turn,
++                    uid,
++                    ctx,
++                    safe_msg,
++                    external_thread_id=returned_thread_id,
++                )
++            except Exception:
++                ai_message = Message(
++                    id=str(uuid.uuid4()),
++                    text=safe_msg,
++                    created_at=datetime.now(timezone.utc),
++                    sender=MessageSender.ai,
++                    app_id=None,
++                    type=MessageType.text,
++                    chat_session_id=ctx.chat_session.id,
++                    session_id=ctx.chat_session.id,
++                    external_agent_id=ctx.agent.id,
++                    external_thread_id=ctx.stored_external_thread_id,
++                )
++            response_message = ResponseMessage(**ai_message.model_dump(), ask_for_nps=False)
++            encoded_response = base64.b64encode(response_message.model_dump_json().encode('utf-8')).decode('utf-8')
++            yield f'done: {encoded_response}\n\n'
++        finally:
++            if not journey_attempt.finished:
++                journey_attempt.finish('failure')
++
++    observed_stream = mobile_journey_attempt.observe_stream(
++        generate_stream(),
++        success_when=_mobile_chat_stream_succeeded,
++        failure_when=_mobile_chat_stream_failed,
++        failure_class='provider_error',
++        missing_success_class='empty_answer',
++    )
++    record_product_event('chat_message_sent', request=options.request, uid=uid, outcome='ok')
++    return reply_sink.response(observed_stream, media_type="text/event-stream")
++
++
+ def _persist_message(uid, document):
+     runtime = surface_runtime.get()
+     if runtime is not None and runtime.surface != 'app':
 diff --git a/backend/utils/external_agents/__init__.py b/backend/utils/external_agents/__init__.py
 new file mode 100644
-index 00000000..bc8dcc6c
+index 0000000000..676236269a
 --- /dev/null
 +++ b/backend/utils/external_agents/__init__.py
-@@ -0,0 +1,105 @@
+@@ -0,0 +1,119 @@
 +from __future__ import annotations
 +
 +from typing import Any, Mapping, Optional
@@ -2389,6 +4950,14 @@ index 00000000..bc8dcc6c
 +    resolve_openai_chat_completions_url,
 +)
 +from utils.external_agents.remind_adapter import RemindAgentAdapter
++from utils.external_agents.voice import (
++    ExternalAgentSpeechResult,
++    ExternalAgentTtsError,
++    resolve_global_default_tts_voice,
++    resolve_openai_speech_url,
++    synthesize_external_agent_speech,
++    synthesize_remind_tts,
++)
 +
 +
 +def create_external_agent_adapter(
@@ -2437,7 +5006,9 @@ index 00000000..bc8dcc6c
 +    'ExternalAgentEvent',
 +    'ExternalAgentEventType',
 +    'ExternalAgentProtocolError',
++    'ExternalAgentSpeechResult',
 +    'ExternalAgentTimeoutError',
++    'ExternalAgentTtsError',
 +    'ExternalAgentUpstreamError',
 +    'OpenAICompatibleAdapter',
 +    'RemindAgentAdapter',
@@ -2449,14 +5020,18 @@ index 00000000..bc8dcc6c
 +    'openai_baseline_metadata',
 +    'parse_agent_manifest',
 +    'remind_fallback_metadata',
++    'resolve_global_default_tts_voice',
 +    'resolve_manifest_avatar_url',
 +    'resolve_openai_chat_completions_url',
++    'resolve_openai_speech_url',
 +    'safe_error_for_chat',
 +    'sanitize_error_message',
++    'synthesize_external_agent_speech',
++    'synthesize_remind_tts',
 +]
 diff --git a/backend/utils/external_agents/base.py b/backend/utils/external_agents/base.py
 new file mode 100644
-index 00000000..71811022
+index 0000000000..718110223d
 --- /dev/null
 +++ b/backend/utils/external_agents/base.py
 @@ -0,0 +1,524 @@
@@ -2986,7 +5561,7 @@ index 00000000..71811022
 +        """Optionally synthesize audio using the harness's native TTS endpoint."""
 diff --git a/backend/utils/external_agents/openai_adapter.py b/backend/utils/external_agents/openai_adapter.py
 new file mode 100644
-index 00000000..56438654
+index 0000000000..5643865453
 --- /dev/null
 +++ b/backend/utils/external_agents/openai_adapter.py
 @@ -0,0 +1,290 @@
@@ -3282,7 +5857,7 @@ index 00000000..56438654
 +        return None
 diff --git a/backend/utils/external_agents/remind_adapter.py b/backend/utils/external_agents/remind_adapter.py
 new file mode 100644
-index 00000000..a89757c8
+index 0000000000..a89757c8bf
 --- /dev/null
 +++ b/backend/utils/external_agents/remind_adapter.py
 @@ -0,0 +1,343 @@
@@ -3629,3 +6204,411 @@ index 00000000..a89757c8
 +            raise
 +        except Exception as exc:
 +            raise map_transport_error(exc, phase='tts') from exc
+diff --git a/backend/utils/external_agents/voice.py b/backend/utils/external_agents/voice.py
+new file mode 100644
+index 0000000000..3cf89e68a5
+--- /dev/null
++++ b/backend/utils/external_agents/voice.py
+@@ -0,0 +1,390 @@
++from __future__ import annotations
++
++import asyncio
++from contextlib import aclosing
++from dataclasses import dataclass
++from io import BytesIO
++import logging
++import os
++from typing import AsyncIterator, Callable, Optional
++import wave
++
++import httpx
++
++from config.assistant_voices import DEFAULT_ASSISTANT_VOICE
++from models.external_agent import (
++    ExternalAgentDiscoveredMetadata,
++    ExternalAgentRecord,
++    ExternalAgentTtsSource,
++)
++from utils.executors import db_executor, run_blocking
++from utils.external_agents.base import (
++    DEFAULT_MAX_TTS_BYTES,
++    DEFAULT_TTS_TIMEOUT_SECONDS,
++    ExternalAgentAdapter,
++    safe_error_for_chat,
++)
++from utils.tts import (
++    GEMINI_SAMPLE_RATE,
++    GEMINI_TTS_URL,
++    _iter_gemini_pcm,
++    build_gemini_request,
++    map_gemini_voice,
++    transcode_pcm_to_mp3,
++)
++
++logger = logging.getLogger(__name__)
++
++_NON_AUDIO_CONTENT_TYPES = {
++    'application/json',
++    'application/problem+json',
++    'text/plain',
++    'text/html',
++    'application/xml',
++    'text/xml',
++}
++
++
++@dataclass(frozen=True)
++class ExternalAgentSpeechResult:
++    """Synthesized speech audio along with the 3-step TTS provenance."""
++
++    audio: bytes
++    content_type: str
++    source: ExternalAgentTtsSource
++    voice_id: Optional[str] = None
++
++
++class ExternalAgentTtsError(RuntimeError):
++    """Safe, user-presentable TTS failure without raw URLs or credentials."""
++
++
++def resolve_openai_speech_url(raw_url: str) -> str:
++    base = raw_url.strip().rstrip('/')
++    if base.endswith('/audio/speech'):
++        return base
++    if base.endswith('/v1'):
++        return f'{base}/audio/speech'
++    return f'{base}/v1/audio/speech'
++
++
++def _external_speech_endpoint_from_env() -> Optional[str]:
++    explicit = os.getenv('OMI_TTS_SPEECH_URL', '').strip()
++    if explicit:
++        return resolve_openai_speech_url(explicit)
++    external_url = os.getenv('TTS_EXTERNAL_URL', '').strip()
++    if not external_url:
++        return None
++    tts_mode = os.getenv('TTS_MODE', '').strip().lower()
++    gemini_url = os.getenv('OMI_GEMINI_TTS_URL', '').strip()
++    if tts_mode == 'external' or not gemini_url:
++        return resolve_openai_speech_url(external_url)
++    return None
++
++
++def _pcm_to_wav(pcm: bytes, sample_rate: int = GEMINI_SAMPLE_RATE) -> bytes:
++    buf = BytesIO()
++    with wave.open(buf, 'wb') as wf:
++        wf.setnchannels(1)
++        wf.setsampwidth(2)
++        wf.setframerate(sample_rate)
++        wf.writeframes(pcm)
++    return buf.getvalue()
++
++
++def _make_client(
++    timeout: float,
++    client_factory: Optional[Callable[[httpx.Timeout], httpx.AsyncClient]] = None,
++) -> httpx.AsyncClient:
++    http_timeout = httpx.Timeout(connect=10.0, read=timeout, write=10.0, pool=10.0)
++    if client_factory is not None:
++        return client_factory(http_timeout)
++    return httpx.AsyncClient(timeout=http_timeout, follow_redirects=False)
++
++
++async def _synthesize_via_openai_speech(
++    text: str,
++    *,
++    voice_id: str,
++    speech_url: str,
++    response_format: str = 'mp3',
++    timeout: float = DEFAULT_TTS_TIMEOUT_SECONDS,
++    max_bytes: int = DEFAULT_MAX_TTS_BYTES,
++    client_factory: Optional[Callable[[httpx.Timeout], httpx.AsyncClient]] = None,
++) -> tuple[bytes, str]:
++    api_key = os.getenv('TTS_EXTERNAL_API_KEY', '').strip()
++    model = os.getenv('TTS_EXTERNAL_MODEL', 'kokoro').strip() or 'kokoro'
++    headers: dict[str, str] = {
++        'Content-Type': 'application/json',
++        'Accept': 'audio/*',
++    }
++    if api_key:
++        headers['Authorization'] = f'Bearer {api_key}'
++
++    formats_to_try = [response_format]
++    if response_format == 'mp3':
++        formats_to_try.append('wav')
++
++    async with _make_client(timeout, client_factory=client_factory) as client:
++        last_status: Optional[int] = None
++        for idx, fmt in enumerate(formats_to_try):
++            payload = {
++                'model': model,
++                'input': text,
++                'voice': voice_id,
++                'response_format': fmt,
++            }
++            try:
++                resp = await client.post(speech_url, headers=headers, json=payload)
++            except asyncio.CancelledError:
++                raise
++            except httpx.TimeoutException as exc:
++                raise ExternalAgentTtsError('TTS service timed out.') from exc
++            except httpx.HTTPError as exc:
++                raise ExternalAgentTtsError('Unable to reach TTS service.') from exc
++
++            last_status = resp.status_code
++            if resp.status_code == 400 and idx == 0 and len(formats_to_try) > 1:
++                body_hint = (resp.text or '').lower()
++                if 'response_format' in body_hint or 'wav' in body_hint or 'pcm' in body_hint:
++                    continue
++
++            if resp.status_code != 200:
++                raise ExternalAgentTtsError(f'TTS service returned HTTP {resp.status_code}.')
++
++            raw_ct = (resp.headers.get('content-type') or '').split(';', 1)[0].strip().lower()
++            if raw_ct in _NON_AUDIO_CONTENT_TYPES:
++                raise ExternalAgentTtsError('TTS service returned non-audio content.')
++
++            audio = resp.content
++            if not audio:
++                raise ExternalAgentTtsError('TTS service returned empty audio.')
++            if len(audio) > max_bytes:
++                raise ExternalAgentTtsError('TTS audio exceeds maximum allowed size.')
++
++            if raw_ct == 'audio/pcm' or (not raw_ct and fmt == 'pcm'):
++                return _pcm_to_wav(audio), 'audio/wav'
++            default_ct = 'audio/wav' if fmt == 'wav' else 'audio/mpeg'
++            media_type = raw_ct or default_ct
++            if not (media_type.startswith('audio/') or media_type == 'application/octet-stream'):
++                raise ExternalAgentTtsError('TTS service returned an unsupported content type.')
++            return audio, media_type
++
++    raise ExternalAgentTtsError(f'TTS service returned HTTP {last_status or 502}.')
++
++
++async def _synthesize_via_gemini_tts(
++    text: str,
++    *,
++    voice_id: str,
++    response_format: str = 'mp3',
++    timeout: float = DEFAULT_TTS_TIMEOUT_SECONDS,
++    max_bytes: int = DEFAULT_MAX_TTS_BYTES,
++    client_factory: Optional[Callable[[httpx.Timeout], httpx.AsyncClient]] = None,
++) -> tuple[bytes, str]:
++    tts_url = os.getenv('OMI_GEMINI_TTS_URL', '').strip() or GEMINI_TTS_URL
++    is_local_adapter = tts_url != GEMINI_TTS_URL
++    api_key = 'local' if is_local_adapter else os.getenv('GEMINI_API_KEY', '').strip()
++    if not api_key:
++        raise ExternalAgentTtsError('TTS service is not configured.')
++
++    # Local tts-kokoro resolves both Gemini names and direct Kokoro IDs; Google's endpoint needs Gemini names.
++    effective_voice = voice_id if is_local_adapter else map_gemini_voice(voice_id, 'desktop')
++    body = build_gemini_request(text=text, voice=effective_voice)
++    headers = {'Content-Type': 'application/json', 'x-goog-api-key': api_key}
++
++    try:
++        async with _make_client(timeout, client_factory=client_factory) as client:
++            async with client.stream('POST', tts_url, json=body, headers=headers) as resp:
++                if resp.status_code >= 400:
++                    raise ExternalAgentTtsError(f'TTS service returned HTTP {resp.status_code}.')
++
++                if response_format == 'wav':
++                    pcm_parts: list[bytes] = []
++                    total_pcm = 0
++                    async for pcm_chunk in _iter_gemini_pcm(resp):
++                        total_pcm += len(pcm_chunk)
++                        if total_pcm > max_bytes:
++                            raise ExternalAgentTtsError('TTS audio exceeds maximum allowed size.')
++                        pcm_parts.append(pcm_chunk)
++                    wav_bytes = _pcm_to_wav(b''.join(pcm_parts))
++                    if len(wav_bytes) > max_bytes:
++                        raise ExternalAgentTtsError('TTS audio exceeds maximum allowed size.')
++                    return wav_bytes, 'audio/wav'
++
++                async def _bounded_pcm() -> AsyncIterator[bytes]:
++                    total_pcm = 0
++                    async for pcm_chunk in _iter_gemini_pcm(resp):
++                        total_pcm += len(pcm_chunk)
++                        if total_pcm > max_bytes * 4:
++                            raise ExternalAgentTtsError('TTS audio exceeds maximum allowed size.')
++                        yield pcm_chunk
++
++                mp3_parts: list[bytes] = []
++                total_mp3 = 0
++                async with aclosing(transcode_pcm_to_mp3(_bounded_pcm())) as mp3_stream:
++                    async for mp3_chunk in mp3_stream:
++                        total_mp3 += len(mp3_chunk)
++                        if total_mp3 > max_bytes:
++                            raise ExternalAgentTtsError('TTS audio exceeds maximum allowed size.')
++                        mp3_parts.append(mp3_chunk)
++                mp3_bytes = b''.join(mp3_parts)
++                if not mp3_bytes:
++                    raise ExternalAgentTtsError('TTS service returned empty audio.')
++                return mp3_bytes, 'audio/mpeg'
++    except asyncio.CancelledError:
++        raise
++    except ExternalAgentTtsError:
++        raise
++    except httpx.TimeoutException as exc:
++        raise ExternalAgentTtsError('TTS service timed out.') from exc
++    except httpx.HTTPError as exc:
++        raise ExternalAgentTtsError('Unable to reach TTS service.') from exc
++    except Exception as exc:
++        raise ExternalAgentTtsError('TTS synthesis failed.') from exc
++
++
++async def synthesize_remind_tts(
++    text: str,
++    *,
++    voice_id: str,
++    response_format: str = 'mp3',
++    timeout: float = DEFAULT_TTS_TIMEOUT_SECONDS,
++    max_bytes: int = DEFAULT_MAX_TTS_BYTES,
++    client_factory: Optional[Callable[[httpx.Timeout], httpx.AsyncClient]] = None,
++) -> tuple[bytes, str]:
++    speech_url = _external_speech_endpoint_from_env()
++    if speech_url:
++        return await _synthesize_via_openai_speech(
++            text,
++            voice_id=voice_id,
++            speech_url=speech_url,
++            response_format=response_format,
++            timeout=timeout,
++            max_bytes=max_bytes,
++            client_factory=client_factory,
++        )
++    return await _synthesize_via_gemini_tts(
++        text,
++        voice_id=voice_id,
++        response_format=response_format,
++        timeout=timeout,
++        max_bytes=max_bytes,
++        client_factory=client_factory,
++    )
++
++
++async def resolve_global_default_tts_voice(uid: str) -> str:
++    if _external_speech_endpoint_from_env():
++        env_voice = os.getenv('TTS_EXTERNAL_VOICE', '').strip()
++        if env_voice:
++            return env_voice
++    try:
++        import database.voice_preferences as voice_preferences
++
++        preferred = await run_blocking(db_executor, voice_preferences.get_assistant_voice, uid)
++        if isinstance(preferred, str) and preferred.strip():
++            return preferred.strip()
++    except Exception as exc:
++        logger.debug('Falling back to default TTS voice for uid=%s: %s', uid, type(exc).__name__)
++    return DEFAULT_ASSISTANT_VOICE
++
++
++def _clean_voice(value: Optional[str]) -> Optional[str]:
++    if isinstance(value, str) and value.strip():
++        return value.strip()
++    return None
++
++
++async def synthesize_external_agent_speech(
++    uid: str,
++    text: str,
++    record: ExternalAgentRecord,
++    adapter: ExternalAgentAdapter,
++    *,
++    discovered: Optional[ExternalAgentDiscoveredMetadata] = None,
++    voice_override: Optional[str] = None,
++    response_format: str = 'mp3',
++    timeout: float = DEFAULT_TTS_TIMEOUT_SECONDS,
++    client_factory: Optional[Callable[[httpx.Timeout], httpx.AsyncClient]] = None,
++) -> ExternalAgentSpeechResult:
++    """Resolve and synthesize speech for an external agent reply using 3-step fallback:
++
++    1. Adapter-native TTS pass-through (`adapter.speak`) when discovered `native_tts=true`.
++    2. reMIND TTS (`tts-kokoro` or external `/v1/audio/speech`) with agent's `voice_override_id` / discovered `voice_id`.
++    3. reMIND global default TTS voice.
++    """
++    cleaned_text = text.strip()
++    if not cleaned_text:
++        raise ExternalAgentTtsError('Cannot synthesize empty text.')
++
++    resolved_discovered = discovered
++    if resolved_discovered is None:
++        resolved_discovered = await adapter.discover()
++
++    agent_voice = (
++        _clean_voice(voice_override)
++        or _clean_voice(record.voice_override_id)
++        or _clean_voice(resolved_discovered.voice_id if resolved_discovered else None)
++    )
++
++    # Step 1: Adapter-native TTS pass-through
++    if resolved_discovered is not None and resolved_discovered.native_tts:
++        try:
++            native_audio = await adapter.speak(cleaned_text, voice_id=agent_voice)
++            if native_audio is not None and native_audio.audio:
++                return ExternalAgentSpeechResult(
++                    audio=native_audio.audio,
++                    content_type=native_audio.content_type,
++                    source='adapter_native',
++                    voice_id=agent_voice,
++                )
++        except asyncio.CancelledError:
++            raise
++        except Exception as exc:
++            logger.warning(
++                'Adapter-native TTS failed for agent=%s; falling back to reMIND TTS: %s',
++                record.id,
++                safe_error_for_chat(exc),
++            )
++
++    # Step 2: reMIND TTS with agent's voice_override_id / discovered voice_id
++    if agent_voice is not None:
++        try:
++            audio_bytes, content_type = await synthesize_remind_tts(
++                cleaned_text,
++                voice_id=agent_voice,
++                response_format=response_format,
++                timeout=timeout,
++                client_factory=client_factory,
++            )
++            return ExternalAgentSpeechResult(
++                audio=audio_bytes,
++                content_type=content_type,
++                source='remind_agent_voice',
++                voice_id=agent_voice,
++            )
++        except asyncio.CancelledError:
++            raise
++        except Exception as exc:
++            logger.warning(
++                'reMIND TTS failed with agent voice for agent=%s; falling back to global default voice: %s',
++                record.id,
++                type(exc).__name__,
++            )
++
++    # Step 3: reMIND global default TTS voice
++    default_voice = await resolve_global_default_tts_voice(uid)
++    audio_bytes, content_type = await synthesize_remind_tts(
++        cleaned_text,
++        voice_id=default_voice,
++        response_format=response_format,
++        timeout=timeout,
++        client_factory=client_factory,
++    )
++    return ExternalAgentSpeechResult(
++        audio=audio_bytes,
++        content_type=content_type,
++        source='remind_default_voice',
++        voice_id=default_voice,
++    )
+diff --git a/backend/utils/other/response_gzip.py b/backend/utils/other/response_gzip.py
+index b353726976..2ecff7c2e0 100644
+--- a/backend/utils/other/response_gzip.py
++++ b/backend/utils/other/response_gzip.py
+@@ -53,6 +53,7 @@ def _is_exempt(path: str) -> bool:
+         path in _EXEMPT_PATHS
+         or path.startswith(_EXEMPT_PREFIXES)
+         or (path.startswith('/v1/conversations/') and path.endswith(_EXEMPT_CONVERSATION_SUFFIXES))
++        or (path.startswith('/v1/external-agents/') and path.endswith('/voice-turn'))
+     )
+ 
+ 
