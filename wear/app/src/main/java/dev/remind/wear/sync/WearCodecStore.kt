@@ -199,4 +199,35 @@ object WearCodecStore {
             )
         }
     }
+
+    fun applyPendingApprovals(approvalsJson: String): List<CodecApprovalItem> {
+        val parsed = CodecApprovalParser.parseApprovalsJson(approvalsJson)
+        val prevIds = _state.value.pendingApprovals.map { it.id }.toSet()
+        _state.update { CodecApprovalReducer.applyPendingApprovals(it, parsed) }
+        return parsed.filter { it.id !in prevIds }
+    }
+
+    fun onIncomingRing(ring: CodecRingAlert) {
+        _state.update { CodecApprovalReducer.applyIncomingRing(it, ring) }
+    }
+
+    fun focusApproval(approvalId: String?) {
+        _state.update { it.copy(focusedApprovalId = approvalId) }
+    }
+
+    fun markApprovalSubmitting(approvalId: String) {
+        _state.update { CodecApprovalReducer.markApprovalSubmitting(it, approvalId) }
+    }
+
+    fun applyApprovalResult(result: CodecApprovalResult) {
+        _state.update { CodecApprovalReducer.applyApprovalResult(it, result) }
+    }
+
+    fun dismissRing(ringId: String) {
+        _state.update { CodecApprovalReducer.dismissRing(it, ringId) }
+    }
+
+    fun clearApprovalStatus() {
+        _state.update { it.copy(approvalStatusMessage = null) }
+    }
 }

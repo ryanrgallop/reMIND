@@ -38,6 +38,11 @@ object WearCodecBridge {
     const val PATH_CODEC_TURN_EVENT = "/remind/codec/turn-event"
     const val PATH_CODEC_TURN_CANCEL = "/remind/codec/turn-cancel"
     const val PATH_CODEC_REPLY_AUDIO_PREFIX = "/remind/codec/reply-audio/"
+    const val PATH_CODEC_APPROVALS_DATA = "/remind/codec/approvals"
+    const val PATH_CODEC_RING = "/remind/codec/ring"
+    const val PATH_CODEC_RING_ACK = "/remind/codec/ring-ack"
+    const val PATH_CODEC_APPROVAL_DECISION = "/remind/codec/approval-decision"
+    const val PATH_CODEC_APPROVAL_RESULT = "/remind/codec/approval-result"
 
     private const val TURN_TIMEOUT_MS = 90_000L
     private const val MAX_AVATAR_READ_BYTES = 512 * 1024
@@ -92,7 +97,10 @@ object WearCodecBridge {
             try {
                 for (item in items) {
                     val path = item.uri.path ?: continue
-                    if (path == PATH_CODEC_AGENTS_DATA || path.startsWith(PATH_CODEC_AVATAR_DATA_PREFIX)) {
+                    if (path == PATH_CODEC_AGENTS_DATA ||
+                        path == PATH_CODEC_APPROVALS_DATA ||
+                        path.startsWith(PATH_CODEC_AVATAR_DATA_PREFIX)
+                    ) {
                         val map = DataMapItem.fromDataItem(item).dataMap
                         handleDataMap(context, path, map)
                     }
@@ -127,6 +135,13 @@ object WearCodecBridge {
                 val json = dataMap.getString("agentsJson").orEmpty()
                 val updatedAt = dataMap.getLong("updatedAtMs", System.currentTimeMillis())
                 WearCodecStore.applyRoster(context, json, updatedAt)
+            }
+            path == PATH_CODEC_APPROVALS_DATA -> {
+                val json = dataMap.getString("approvalsJson").orEmpty()
+                val newlyAdded = WearCodecStore.applyPendingApprovals(json)
+                if (newlyAdded.isNotEmpty() && WearCodecStore.state.value.activeRing == null) {
+                    WearCodecRingNotifier.buzzWrist(context, urgent = true)
+                }
             }
             path.startsWith(PATH_CODEC_AVATAR_DATA_PREFIX) -> {
                 val agentId = path.removePrefix(PATH_CODEC_AVATAR_DATA_PREFIX).trim()
@@ -367,6 +382,82 @@ object WearCodecBridge {
                 turnTimeoutJob?.cancel()
                 turnTimeoutJob = null
                 releasePassiveGate()
+            }
+        }
+    }
+
+    fun handleIncomingRing(context: Context, payloadJson: String) {
+        val ring = CodecApprovalParser.parseRingJson(payloadJson) ?: return
+        val appContext = context.applicationContext
+        WearCodecStore.onIncomingRing(ring)
+        WearCodecRingNotifier.notifyRing(appContext, ring)
+        launchSyncAgents(appContext)
+    }
+
+    fun handleApprovalResult(context: Context, payloadJson: String) {
+        val result = CodecApprovalParser.parseApprovalResultJson(payloadJson) ?: return
+        WearCodecStore.applyApprovalResult(result)
+        if (result.ok) {
+            WearCodecRingNotifier.cancelRingNotification(context.applicationContext)
+        }
+    }
+
+    fun submitApprovalDecision(
+        context: Context,
+        approvalId: String,
+        decision: WristApprovalDecision,
+    ) {
+        val appContext = context.applicationContext
+        if (!CodecRosterParser.isValidId(approvalId)) return
+        WearCodecStore.markApprovalSubmitting(approvalId)
+        val payload = CodecApprovalParser.buildDecisionPayload(approvalId, decision)
+            .toByteArray(Charsets.UTF_8)
+        scope.launch {
+            val phone = WearSyncManager.refreshPhoneConnection(appContext)
+            if (phone == null) {
+                WearCodecStore.applyApprovalResult(
+                    CodecApprovalResult(
+                        approvalId = approvalId,
+                        ok = false,
+                        decision = decision.wireValue,
+                        message = "Phone not connected",
+                    ),
+                )
+                return@launch
+            }
+            try {
+                Wearable.getMessageClient(appContext)
+                    .sendMessage(phone.id, PATH_CODEC_APPROVAL_DECISION, payload)
+                    .await()
+            } catch (t: Throwable) {
+                Log.w(TAG, "Failed sending approval decision ($approvalId): ${t.message}")
+                WearCodecStore.applyApprovalResult(
+                    CodecApprovalResult(
+                        approvalId = approvalId,
+                        ok = false,
+                        decision = decision.wireValue,
+                        message = "Send failed",
+                    ),
+                )
+            }
+        }
+    }
+
+    fun ackRing(context: Context, ringId: String, dismiss: Boolean = false) {
+        val appContext = context.applicationContext
+        WearCodecStore.dismissRing(ringId)
+        WearCodecRingNotifier.cancelRingNotification(appContext)
+        if (!CodecRosterParser.isValidId(ringId)) return
+        val payload = CodecApprovalParser.buildRingAckPayload(ringId, dismiss)
+            .toByteArray(Charsets.UTF_8)
+        scope.launch {
+            val phone = WearSyncManager.refreshPhoneConnection(appContext) ?: return@launch
+            try {
+                Wearable.getMessageClient(appContext)
+                    .sendMessage(phone.id, PATH_CODEC_RING_ACK, payload)
+                    .await()
+            } catch (t: Throwable) {
+                Log.w(TAG, "Failed sending ring ack ($ringId): ${t.message}")
             }
         }
     }

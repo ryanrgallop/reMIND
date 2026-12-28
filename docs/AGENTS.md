@@ -38,6 +38,12 @@ All endpoints require a standard reMIND Bearer JWT (`Authorization: Bearer <toke
 | `GET /v1/external-agents/{agent_id}/avatar` | Fetch and cache a watch-safe 240x240 PNG thumbnail (forwards `auth_header` only on same-origin avatar URLs) |
 | `POST /v1/external-agents/{agent_id}/voice-turn` | Transcribe an audio clip, run an Option A turn, and synthesize reply audio via 3-step TTS (SSE or JSON) |
 | `GET /v1/external-agents/{agent_id}/voice-audio/{audio_id}` | Fetch synthesized audio bytes produced by `/voice-turn` (300 s cache TTL) |
+| `POST /v1/external-agents/{agent_id}/approval-requests` | Enqueue an out-of-band external agent approval request (accepts user JWT or MCP API key) and ring the watch |
+| `POST /v1/external-agents/{agent_id}/ring` | Send a proactive agent-to-watch Codec ring (`completed_work`, `approval_pending`, or `alert`; accepts user JWT or MCP API key) |
+| `GET /v1/approvals` | List approval requests (`?status=pending|approved|denied|expired|failed`) |
+| `GET /v1/approvals/watch-inbox` | Fetch pending approvals and pending proactive rings for the Wear OS companion bridge |
+| `POST /v1/approvals/{approval_id}/decision` | Resolve a pending approval with `allow_once` or `deny` (user JWT only; executes gated MCP mutation or delivers agent callback) |
+| `POST /v1/agent-rings/{ring_id}/ack` | Mark a proactive watch ring as `acked` or `dismissed` |
 
 ### Registration Payload Fields
 
@@ -228,6 +234,7 @@ You may also return `X-External-Thread-Id` (or `X-Thread-Id`) as an HTTP respons
 | --- | --- | --- |
 | `status` | `{"text": "Checking memories...", "external_thread_id": "..."}` | Intermediate thinking or status line |
 | `tool` | `{"name": "search_memories", "status": "running", "text": "Searching memories"}` | Tool invocation progress |
+| `approval_request` | `{"approval_id": "ext-42", "title": "Send invite", "summary": "...", "action_type": "calendar_invite", "arguments": {}, "callback_url": "/approvals/ext-42/decision"}` | Enqueues a pending wrist/phone approval and rings the watch |
 | `delta` | `{"text": "Alex asked you to "}` | Incremental reply text chunk (also accepts `delta` or `content`) |
 | `done` | `{"text": "<full reply>", "external_thread_id": "thread-main", "finish_reason": "stop"}` | Final event; if `text` is omitted, reMIND joins prior `delta` chunks |
 | `error` | `{"code": "upstream_error", "message": "...", "retryable": false}` | Terminal failure (`code: "timeout"` and `"cancelled"` map to typed errors) |
@@ -263,6 +270,34 @@ Called only when `GET /agent.json` advertises `native_tts: true`.
 
 - **`200 OK`** with `Content-Type: audio/wav`, `audio/mpeg`, `audio/ogg`, or `application/octet-stream` and raw audio bytes (up to 15 MiB).
 - **`204 No Content`, `404 Not Found`, or `501 Not Implemented`**: Tells reMIND that native TTS is unavailable for this request and triggers automatic fallback to reMIND TTS.
+
+### 4. `POST /approvals/{approval_id}/decision` (Optional Approval Callbacks)
+
+When an agent advertises `capabilities.approvals: true` and emits an `approval_request` SSE event (or calls `POST /v1/external-agents/{agent_id}/approval-requests`), reMIND queues the proposed action and buzzes the user's watch Codec screen. Once the user taps **Allow once** or **Deny** (never "Always" from the watch), `omi-backend` posts the decision to `callback_url` (or `{endpoint_url}/approvals/{approval_id}/decision` by default, attaching `auth_header` only on same-origin callback URLs):
+
+```json
+{
+  "approval_id": "ext-42",
+  "remind_approval_id": "c7a1e8f0-...",
+  "decision": "allow_once",
+  "decided_via": "watch"
+}
+```
+
+### 5. Proactive Agent-to-Watch Ring (`POST /v1/external-agents/{agent_id}/ring`)
+
+Agents can proactively buzz the wrist Codec screen when background work finishes or confirmation is needed (authenticated with either a user JWT or a scoped `omi_mcp_...` API key):
+
+```json
+{
+  "reason": "completed_work",
+  "title": "Digest Ready",
+  "message": "Summarized 4 calls from this afternoon.",
+  "priority": "normal"
+}
+```
+
+Approval **decisions** (`POST /v1/approvals/{approval_id}/decision`) strictly require a user JWT and reject MCP API keys so an external agent can never approve its own requests.
 
 ## Option A Thread Model & Chat/Voice Routing
 
@@ -320,6 +355,7 @@ python3 scripts/mock-agent-server.py --port 8765 --auth-token dev-secret
 
 Useful flags:
 - `--no-native-tts`: Advertises `native_tts: false` and returns `501` on `POST /tts/speak` so you can verify Step 2 (`remind_agent_voice`) and Step 3 (`remind_default_voice`) fallback.
+- `--enable-approvals`: Advertises `capabilities.approvals: true`, emits an `approval_request` SSE event whenever a prompt contains `"approve"`, and accepts decision callbacks at `POST /approvals/{approval_id}/decision` (inspect recorded callbacks via `GET /approvals`).
 - `--voice-id af_heart`: Sets the manifest `voice_id` (any Kokoro voice ID such as `af_heart`, `am_michael`, `am_puck`, or `af_kore`).
 - `--name "Lab Agent"`: Customizes `display_name` in `/agent.json`.
 - `--auth-header "X-Agent-Key: secret"`: Tests custom header authentication instead of `Authorization: Bearer`.

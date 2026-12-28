@@ -12,6 +12,50 @@ enum class CodecTurnState {
     ERROR,
 }
 
+/**
+ * Watch-surface approval decisions are intentionally restricted to one-time allow or deny.
+ * Persistent "Always" grants are never permitted from the wrist.
+ */
+enum class WristApprovalDecision(val wireValue: String) {
+    ALLOW_ONCE("allow_once"),
+    DENY("deny"),
+}
+
+data class CodecApprovalItem(
+    val id: String,
+    val kind: String = "mcp_mutation",
+    val agentId: String = "",
+    val agentName: String = "Agent",
+    val title: String = "",
+    val summary: String = "",
+    val actionType: String = "",
+    val scope: String = "",
+    val argumentsSummary: String = "",
+    val expiresAtMs: Long = 0L,
+    val createdAtMs: Long = 0L,
+    val submitting: Boolean = false,
+)
+
+data class CodecRingAlert(
+    val id: String,
+    val agentId: String = "",
+    val agentName: String = "Agent",
+    val reason: String = "completed_work",
+    val title: String = "",
+    val message: String = "",
+    val approvalId: String? = null,
+    val priority: String = "normal",
+    val createdAtMs: Long = 0L,
+)
+
+data class CodecApprovalResult(
+    val approvalId: String,
+    val ok: Boolean,
+    val decision: String = "",
+    val status: String = "",
+    val message: String = "",
+)
+
 data class CodecAgent(
     val id: String,
     val name: String,
@@ -60,6 +104,10 @@ data class CodecUiState(
     val avatarRevision: Int = 0,
     val staticBurstNonce: Int = 0,
     val lastSyncedAtMs: Long = 0L,
+    val pendingApprovals: List<CodecApprovalItem> = emptyList(),
+    val focusedApprovalId: String? = null,
+    val activeRing: CodecRingAlert? = null,
+    val approvalStatusMessage: String? = null,
 ) {
     val selectedIndex: Int
         get() = CodecRosterParser.resolveSelectedAgentIndex(agents, selectedAgentId)
@@ -69,6 +117,19 @@ data class CodecUiState(
 
     val activeFrequency: String
         get() = CodecRosterParser.frequencyForIndex(selectedIndex)
+
+    val activeApproval: CodecApprovalItem?
+        get() {
+            if (pendingApprovals.isEmpty()) return null
+            val ringApprovalId = activeRing?.approvalId
+            if (!ringApprovalId.isNullOrBlank()) {
+                pendingApprovals.firstOrNull { it.id == ringApprovalId }?.let { return it }
+            }
+            if (!focusedApprovalId.isNullOrBlank()) {
+                pendingApprovals.firstOrNull { it.id == focusedApprovalId }?.let { return it }
+            }
+            return pendingApprovals.firstOrNull()
+        }
 
     val isTurnActive: Boolean
         get() = turnState == CodecTurnState.CONNECTING ||
@@ -281,5 +342,204 @@ object CodecTurnReducer {
             )
             else -> state
         }
+    }
+}
+
+object CodecApprovalParser {
+    fun formatArgumentsSummary(args: JSONObject?): String {
+        if (args == null || args.length() == 0) return ""
+        val keys = mutableListOf<String>()
+        val iter = args.keys()
+        while (iter.hasNext()) {
+            val k = iter.next()
+            if (k == "dry_run" || k == "operation") continue
+            keys += k
+        }
+        keys.sort()
+        val parts = mutableListOf<String>()
+        for (k in keys) {
+            if (parts.size >= 4) break
+            val raw = args.opt(k) ?: continue
+            val valueStr = when (raw) {
+                is JSONArray -> "[${raw.length()} items]"
+                is JSONObject -> "{${raw.length()} fields}"
+                else -> raw.toString().replace('\n', ' ').trim()
+            }
+            if (valueStr.isEmpty()) continue
+            val clipped = if (valueStr.length > 48) valueStr.take(45) + "..." else valueStr
+            parts += "$k=$clipped"
+        }
+        return parts.joinToString(" · ")
+    }
+
+    fun parseApprovalsJson(raw: String): List<CodecApprovalItem> {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return emptyList()
+        return try {
+            val arr = JSONArray(trimmed)
+            val parsed = mutableListOf<CodecApprovalItem>()
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val id = obj.optString("id", "").trim()
+                if (!CodecRosterParser.isValidId(id)) continue
+                val explicitArgs = obj.optString("argumentsSummary", "").trim()
+                val computedArgs = if (explicitArgs.isNotEmpty()) {
+                    explicitArgs
+                } else {
+                    formatArgumentsSummary(obj.optJSONObject("arguments"))
+                }
+                val title = obj.optString("title", "").trim().ifEmpty {
+                    obj.optString("actionType", "Action").trim().ifEmpty { "Action" }
+                }
+                val summary = obj.optString("summary", "").trim().ifEmpty { title }
+                parsed += CodecApprovalItem(
+                    id = id,
+                    kind = obj.optString("kind", "mcp_mutation").trim().ifEmpty { "mcp_mutation" },
+                    agentId = obj.optString("agentId", "").trim(),
+                    agentName = obj.optString("agentName", "Agent").trim().ifEmpty { "Agent" },
+                    title = title,
+                    summary = summary,
+                    actionType = obj.optString("actionType", "").trim(),
+                    scope = obj.optString("scope", "").trim(),
+                    argumentsSummary = computedArgs,
+                    expiresAtMs = obj.optLong("expiresAtMs", 0L),
+                    createdAtMs = obj.optLong("createdAtMs", 0L),
+                )
+            }
+            parsed
+        } catch (_: Throwable) {
+            emptyList()
+        }
+    }
+
+    fun parseRingJson(raw: String): CodecRingAlert? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return null
+        return try {
+            val obj = JSONObject(trimmed)
+            val id = obj.optString("id", "").trim()
+            if (!CodecRosterParser.isValidId(id)) return null
+            val rawApprovalId = obj.optString("approvalId", "").trim().ifEmpty { null }
+            val approvalId = rawApprovalId?.takeIf { CodecRosterParser.isValidId(it) }
+            val title = obj.optString("title", "").trim().ifEmpty { "Incoming Codec" }
+            val message = obj.optString("message", "").trim().ifEmpty { title }
+            CodecRingAlert(
+                id = id,
+                agentId = obj.optString("agentId", "").trim(),
+                agentName = obj.optString("agentName", "Agent").trim().ifEmpty { "Agent" },
+                reason = obj.optString("reason", "completed_work").trim().ifEmpty { "completed_work" },
+                title = title,
+                message = message,
+                approvalId = approvalId,
+                priority = obj.optString("priority", "normal").trim().ifEmpty { "normal" },
+                createdAtMs = obj.optLong("createdAtMs", 0L),
+            )
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    fun parseApprovalResultJson(raw: String): CodecApprovalResult? {
+        return try {
+            val obj = JSONObject(raw)
+            val approvalId = obj.optString("approvalId", "").trim()
+            if (!CodecRosterParser.isValidId(approvalId)) return null
+            CodecApprovalResult(
+                approvalId = approvalId,
+                ok = obj.optBoolean("ok", false),
+                decision = obj.optString("decision", "").trim(),
+                status = obj.optString("status", "").trim(),
+                message = obj.optString("message", "").trim(),
+            )
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    fun buildDecisionPayload(approvalId: String, decision: WristApprovalDecision): String =
+        JSONObject()
+            .put("approvalId", approvalId)
+            .put("decision", decision.wireValue)
+            .put("decidedVia", "watch")
+            .toString()
+
+    fun buildRingAckPayload(ringId: String, dismiss: Boolean): String =
+        JSONObject()
+            .put("ringId", ringId)
+            .put("status", if (dismiss) "dismissed" else "acked")
+            .toString()
+}
+
+object CodecApprovalReducer {
+    fun applyPendingApprovals(state: CodecUiState, incoming: List<CodecApprovalItem>): CodecUiState {
+        val submittingIds = state.pendingApprovals.filter { it.submitting }.map { it.id }.toSet()
+        val merged = incoming.map { item ->
+            if (item.id in submittingIds) item.copy(submitting = true) else item
+        }
+        val nextFocused = state.focusedApprovalId?.takeIf { id -> merged.any { it.id == id } }
+        val nextRing = state.activeRing?.let { ring ->
+            val linkedId = ring.approvalId
+            if (linkedId != null && merged.none { it.id == linkedId }) null else ring
+        }
+        return state.copy(
+            pendingApprovals = merged,
+            focusedApprovalId = nextFocused,
+            activeRing = nextRing,
+        )
+    }
+
+    fun applyIncomingRing(state: CodecUiState, ring: CodecRingAlert): CodecUiState {
+        val matchedAgent = if (ring.agentId.isNotEmpty() && state.agents.any { it.id == ring.agentId }) {
+            ring.agentId
+        } else {
+            state.selectedAgentId
+        }
+        return state.copy(
+            selectedAgentId = matchedAgent,
+            activeRing = ring,
+            focusedApprovalId = ring.approvalId ?: state.focusedApprovalId,
+            staticBurstNonce = state.staticBurstNonce + 1,
+            approvalStatusMessage = null,
+        )
+    }
+
+    fun markApprovalSubmitting(state: CodecUiState, approvalId: String): CodecUiState {
+        val updated = state.pendingApprovals.map { item ->
+            if (item.id == approvalId) item.copy(submitting = true) else item
+        }
+        return state.copy(pendingApprovals = updated, approvalStatusMessage = null)
+    }
+
+    fun applyApprovalResult(state: CodecUiState, result: CodecApprovalResult): CodecUiState {
+        if (!result.ok) {
+            val restored = state.pendingApprovals.map { item ->
+                if (item.id == result.approvalId) item.copy(submitting = false) else item
+            }
+            return state.copy(
+                pendingApprovals = restored,
+                approvalStatusMessage = result.message.ifEmpty { "Decision failed" },
+            )
+        }
+        val remaining = state.pendingApprovals.filterNot { it.id == result.approvalId }
+        val nextRing = if (state.activeRing?.approvalId == result.approvalId) null else state.activeRing
+        val nextFocused = if (state.focusedApprovalId == result.approvalId) null else state.focusedApprovalId
+        val statusText = result.message.ifEmpty {
+            when (result.decision) {
+                WristApprovalDecision.ALLOW_ONCE.wireValue -> "Allowed once"
+                WristApprovalDecision.DENY.wireValue -> "Denied"
+                else -> "Resolved"
+            }
+        }
+        return state.copy(
+            pendingApprovals = remaining,
+            focusedApprovalId = nextFocused,
+            activeRing = nextRing,
+            approvalStatusMessage = statusText,
+        )
+    }
+
+    fun dismissRing(state: CodecUiState, ringId: String): CodecUiState {
+        val nextRing = if (state.activeRing?.id == ringId) null else state.activeRing
+        return state.copy(activeRing = nextRing)
     }
 }

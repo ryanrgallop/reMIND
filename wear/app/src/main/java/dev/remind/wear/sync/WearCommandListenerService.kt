@@ -37,6 +37,7 @@ class WearCommandListenerService : WearableListenerService() {
                         WearSyncManager.schedulePendingDrainWork(applicationContext)
                     }
                 } else if (path == WearCodecBridge.PATH_CODEC_AGENTS_DATA ||
+                    path == WearCodecBridge.PATH_CODEC_APPROVALS_DATA ||
                     path.startsWith(WearCodecBridge.PATH_CODEC_AVATAR_DATA_PREFIX)
                 ) {
                     val dataMap = DataMapItem.fromDataItem(event.dataItem).dataMap
@@ -101,6 +102,18 @@ class WearCommandListenerService : WearableListenerService() {
             }
             path == WearCodecBridge.PATH_CODEC_TURN_EVENT -> {
                 WearCodecBridge.handleIncomingTurnEvent(
+                    applicationContext,
+                    String(event.data, Charsets.UTF_8),
+                )
+            }
+            path == WearCodecBridge.PATH_CODEC_RING -> {
+                WearCodecBridge.handleIncomingRing(
+                    applicationContext,
+                    String(event.data, Charsets.UTF_8),
+                )
+            }
+            path == WearCodecBridge.PATH_CODEC_APPROVAL_RESULT -> {
+                WearCodecBridge.handleApprovalResult(
                     applicationContext,
                     String(event.data, Charsets.UTF_8),
                 )

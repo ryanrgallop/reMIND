@@ -25,8 +25,10 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -63,9 +65,12 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.wear.compose.material.Text
+import dev.remind.wear.sync.CodecApprovalItem
+import dev.remind.wear.sync.CodecRingAlert
 import dev.remind.wear.sync.CodecTurnState
 import dev.remind.wear.sync.CodecUiState
 import dev.remind.wear.sync.WearPortraitCache
+import dev.remind.wear.sync.WristApprovalDecision
 import kotlinx.coroutines.delay
 import kotlin.math.PI
 import kotlin.math.abs
@@ -92,6 +97,8 @@ fun CodecScreen(
     onFinishPushToTalk: () -> Unit,
     onCancelTurn: () -> Unit,
     onRefreshAgents: () -> Unit,
+    onApprovalDecision: (String, WristApprovalDecision) -> Unit = { _, _ -> },
+    onAckRing: (String, Boolean) -> Unit = { _, _ -> },
     onBack: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -159,6 +166,9 @@ fun CodecScreen(
         CodecTurnState.ERROR -> CodecRed
     }
 
+    val activeApproval = state.activeApproval
+    val activeRing = state.activeRing
+
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -169,7 +179,7 @@ fun CodecScreen(
             )
             .focusRequester(focusRequester)
             .onRotaryScrollEvent { event ->
-                if (!state.isTurnActive && state.agents.size > 1) {
+                if (activeApproval == null && activeRing == null && !state.isTurnActive && state.agents.size > 1) {
                     rotaryAccum += event.verticalScrollPixels
                     if (abs(rotaryAccum) >= 48f) {
                         onStepAgent(if (rotaryAccum > 0f) 1 else -1)
@@ -181,14 +191,14 @@ fun CodecScreen(
                 }
             }
             .focusable()
-            .pointerInput(state.isTurnActive, state.agents.size) {
+            .pointerInput(activeApproval?.id, activeRing?.id, state.isTurnActive, state.agents.size) {
                 detectHorizontalDragGestures(
                     onDragStart = { dragAccum = 0f },
                     onHorizontalDrag = { _, dragAmount ->
                         dragAccum += dragAmount
                     },
                     onDragEnd = {
-                        if (!state.isTurnActive && state.agents.size > 1 && abs(dragAccum) >= 36f) {
+                        if (activeApproval == null && activeRing == null && !state.isTurnActive && state.agents.size > 1 && abs(dragAccum) >= 36f) {
                             onStepAgent(if (dragAccum < 0f) 1 else -1)
                         }
                         dragAccum = 0f
@@ -196,6 +206,32 @@ fun CodecScreen(
                 )
             },
     ) {
+        if (activeApproval != null) {
+            CodecApprovalCard(
+                approval = activeApproval,
+                pendingCount = state.pendingApprovals.size,
+                statusMessage = state.approvalStatusMessage,
+                onAllowOnce = { onApprovalDecision(activeApproval.id, WristApprovalDecision.ALLOW_ONCE) },
+                onDeny = { onApprovalDecision(activeApproval.id, WristApprovalDecision.DENY) },
+                onBack = onBack,
+            )
+            return@Box
+        }
+
+        if (activeRing != null) {
+            CodecIncomingRingCard(
+                ring = activeRing,
+                bitmap = portraitBitmap,
+                pulsePhase = pulsePhase,
+                onReply = {
+                    onAckRing(activeRing.id, false)
+                    onStartPushToTalk()
+                },
+                onDismiss = { onAckRing(activeRing.id, true) },
+            )
+            return@Box
+        }
+
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -752,8 +788,278 @@ private fun buildCodecCaptionLine(
     CodecTurnState.SPEAKING -> state.captionText.ifEmpty { "Receiving voice..." }
     CodecTurnState.ERROR -> state.errorMessage ?: "Codec link error"
     CodecTurnState.IDLE -> when {
+        !state.approvalStatusMessage.isNullOrBlank() -> state.approvalStatusMessage
         state.agents.isEmpty() -> if (phoneConnected) "Add an agent on phone" else "Phone disconnected"
         state.captionText.isNotEmpty() -> state.captionText
         else -> "Hold or tap TALK"
+    }
+}
+
+@Composable
+private fun CodecApprovalCard(
+    approval: CodecApprovalItem,
+    pendingCount: Int,
+    statusMessage: String?,
+    onAllowOnce: () -> Unit,
+    onDeny: () -> Unit,
+    onBack: () -> Unit,
+) {
+    val scrollState = rememberScrollState()
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(scrollState)
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text(
+                text = "x",
+                color = CodecTextDim,
+                fontSize = 11.sp,
+                fontFamily = FontFamily.Monospace,
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .clickable(onClick = onBack)
+                    .padding(horizontal = 6.dp, vertical = 2.dp),
+            )
+            Spacer(modifier = Modifier.width(4.dp))
+            Text(
+                text = if (pendingCount > 1) "APPROVAL 1/$pendingCount" else "APPROVAL",
+                color = CodecAmber,
+                fontSize = 10.sp,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 1.sp,
+            )
+        }
+
+        Text(
+            text = approval.agentName.uppercase(),
+            color = CodecPhosphor,
+            fontSize = 10.sp,
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .background(CodecPanel)
+                .border(1.dp, CodecAmber.copy(alpha = 0.75f), RoundedCornerShape(10.dp))
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            Text(
+                text = approval.title,
+                color = CodecText,
+                fontSize = 11.sp,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Bold,
+            )
+            val metaLine = buildString {
+                if (approval.actionType.isNotEmpty()) append(approval.actionType)
+                if (approval.scope.isNotEmpty()) {
+                    if (isNotEmpty()) append(" · ")
+                    append(approval.scope)
+                }
+            }
+            if (metaLine.isNotEmpty()) {
+                Text(
+                    text = metaLine,
+                    color = CodecAmber,
+                    fontSize = 9.sp,
+                    fontFamily = FontFamily.Monospace,
+                )
+            }
+            Text(
+                text = approval.summary,
+                color = CodecTextDim,
+                fontSize = 10.sp,
+                lineHeight = 12.sp,
+                fontFamily = FontFamily.Monospace,
+            )
+            if (approval.argumentsSummary.isNotEmpty()) {
+                Text(
+                    text = approval.argumentsSummary,
+                    color = CodecCyan,
+                    fontSize = 9.sp,
+                    lineHeight = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                )
+            }
+        }
+
+        if (!statusMessage.isNullOrBlank()) {
+            Text(
+                text = statusMessage,
+                color = CodecRed,
+                fontSize = 9.sp,
+                fontFamily = FontFamily.Monospace,
+                textAlign = TextAlign.Center,
+            )
+        }
+
+        // Wrist approvals intentionally offer only Allow once or Deny (never "Always").
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .weight(1f)
+                    .height(34.dp)
+                    .clip(RoundedCornerShape(17.dp))
+                    .background(CodecRed.copy(alpha = if (approval.submitting) 0.08f else 0.18f))
+                    .border(1.5.dp, CodecRed.copy(alpha = if (approval.submitting) 0.4f else 0.9f), RoundedCornerShape(17.dp))
+                    .clickable(enabled = !approval.submitting, onClick = onDeny),
+            ) {
+                Text(
+                    text = "DENY",
+                    color = CodecRed,
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .weight(1.35f)
+                    .height(34.dp)
+                    .clip(RoundedCornerShape(17.dp))
+                    .background(CodecPhosphor.copy(alpha = if (approval.submitting) 0.08f else 0.22f))
+                    .border(1.5.dp, CodecPhosphor.copy(alpha = if (approval.submitting) 0.4f else 0.95f), RoundedCornerShape(17.dp))
+                    .clickable(enabled = !approval.submitting, onClick = onAllowOnce),
+            ) {
+                Text(
+                    text = if (approval.submitting) "SENDING..." else "ALLOW ONCE",
+                    color = CodecPhosphor,
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CodecIncomingRingCard(
+    ring: CodecRingAlert,
+    bitmap: Bitmap?,
+    pulsePhase: Float,
+    onReply: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val ringAccent = if (ring.priority == "urgent" || ring.reason == "approval_pending") CodecAmber else CodecPhosphor
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Text(
+            text = "CALL · ${ring.agentName.uppercase()}",
+            color = ringAccent,
+            fontSize = 11.sp,
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = 1.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+
+        CodecPortraitViewport(
+            bitmap = bitmap,
+            turnState = CodecTurnState.CONNECTING,
+            amplitude = 0.6f,
+            amplitudeHistory = List(CodecUiState.AMPLITUDE_HISTORY_SIZE) { 0.45f },
+            pulsePhase = pulsePhase,
+            staticBurstAlpha = 0f,
+            staticBurstSeed = 1,
+            accentColor = ringAccent,
+            passivePaused = false,
+            modifier = Modifier.size(width = 86.dp, height = 68.dp),
+        )
+
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp),
+        ) {
+            Text(
+                text = ring.title,
+                color = CodecText,
+                fontSize = 11.sp,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Bold,
+                textAlign = TextAlign.Center,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = ring.message,
+                color = CodecTextDim,
+                fontSize = 9.sp,
+                lineHeight = 11.sp,
+                fontFamily = FontFamily.Monospace,
+                textAlign = TextAlign.Center,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(0.9f),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .weight(1f)
+                    .height(32.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(CodecPanel)
+                    .border(1.dp, CodecTextDim, RoundedCornerShape(16.dp))
+                    .clickable(onClick = onDismiss),
+            ) {
+                Text(
+                    text = "OK",
+                    color = CodecTextDim,
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .weight(1.2f)
+                    .height(32.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(ringAccent.copy(alpha = 0.22f))
+                    .border(1.5.dp, ringAccent, RoundedCornerShape(16.dp))
+                    .clickable(onClick = onReply),
+            ) {
+                Text(
+                    text = "REPLY",
+                    color = ringAccent,
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+        }
     }
 }

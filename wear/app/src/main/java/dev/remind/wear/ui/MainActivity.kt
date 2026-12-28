@@ -104,11 +104,7 @@ class MainActivity : ComponentActivity() {
         WearChunkQueue.refreshState(this)
         WearCodecStore.init(this)
 
-        if (intent?.getBooleanExtra(EXTRA_OPEN_CODEC, false) == true) {
-            showCodecScreen.value = true
-        } else if (intent?.getBooleanExtra(EXTRA_AUTO_START, false) == true) {
-            ensureMicAndStart()
-        }
+        applyLaunchIntent(intent)
 
         setContent {
             MaterialTheme {
@@ -141,6 +137,12 @@ class MainActivity : ComponentActivity() {
                         onRefreshAgents = {
                             WearCodecBridge.launchSyncAgents(applicationContext)
                         },
+                        onApprovalDecision = { approvalId, decision ->
+                            WearCodecBridge.submitApprovalDecision(applicationContext, approvalId, decision)
+                        },
+                        onAckRing = { ringId, dismiss ->
+                            WearCodecBridge.ackRing(applicationContext, ringId, dismiss)
+                        },
                         onBack = {
                             WearCodecBridge.onCodecScreenClosed(applicationContext)
                             showCodecScreen.value = false
@@ -150,6 +152,8 @@ class MainActivity : ComponentActivity() {
                     RemindWatchScreen(
                         state = state,
                         activeAgentName = codecState.activeAgent?.label,
+                        pendingApprovalsCount = codecState.pendingApprovals.size,
+                        hasIncomingRing = codecState.activeRing != null,
                         onOpenCodec = {
                             WearCodecBridge.launchSyncAgents(applicationContext)
                             showCodecScreen.value = true
@@ -205,10 +209,23 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        if (intent.getBooleanExtra(EXTRA_OPEN_CODEC, false)) {
+        applyLaunchIntent(intent)
+    }
+
+    private fun applyLaunchIntent(launchIntent: Intent?) {
+        if (launchIntent == null) return
+        val agentId = launchIntent.getStringExtra(EXTRA_AGENT_ID)?.trim().orEmpty()
+        val approvalId = launchIntent.getStringExtra(EXTRA_APPROVAL_ID)?.trim().orEmpty()
+        if (agentId.isNotEmpty()) {
+            WearCodecStore.selectAgent(applicationContext, agentId)
+        }
+        if (approvalId.isNotEmpty()) {
+            WearCodecStore.focusApproval(approvalId)
+        }
+        if (launchIntent.getBooleanExtra(EXTRA_OPEN_CODEC, false) || approvalId.isNotEmpty()) {
             showCodecScreen.value = true
             WearCodecBridge.launchSyncAgents(applicationContext)
-        } else if (intent.getBooleanExtra(EXTRA_AUTO_START, false)) {
+        } else if (launchIntent.getBooleanExtra(EXTRA_AUTO_START, false)) {
             showCodecScreen.value = false
             ensureMicAndStart()
         }
@@ -247,6 +264,9 @@ class MainActivity : ComponentActivity() {
     companion object {
         const val EXTRA_AUTO_START = "dev.remind.wear.EXTRA_AUTO_START"
         const val EXTRA_OPEN_CODEC = "dev.remind.wear.EXTRA_OPEN_CODEC"
+        const val EXTRA_AGENT_ID = "dev.remind.wear.EXTRA_AGENT_ID"
+        const val EXTRA_APPROVAL_ID = "dev.remind.wear.EXTRA_APPROVAL_ID"
+        const val EXTRA_RING_ID = "dev.remind.wear.EXTRA_RING_ID"
     }
 }
 
@@ -254,6 +274,8 @@ class MainActivity : ComponentActivity() {
 private fun RemindWatchScreen(
     state: WearUiState,
     activeAgentName: String?,
+    pendingApprovalsCount: Int,
+    hasIncomingRing: Boolean,
     onOpenCodec: () -> Unit,
     onToggleRecord: () -> Unit,
     onToggleChargingOnly: (Boolean) -> Unit,
@@ -341,12 +363,20 @@ private fun RemindWatchScreen(
             }
 
             item {
+                val codecAttention = pendingApprovalsCount > 0 || hasIncomingRing
+                val codecAccent = if (codecAttention) HermesOrange else CodecGreen
+                val codecSubtitle = when {
+                    pendingApprovalsCount == 1 -> "1 approval waiting"
+                    pendingApprovalsCount > 1 -> "$pendingApprovalsCount approvals waiting"
+                    hasIncomingRing -> "Incoming call"
+                    else -> activeAgentName?.ifBlank { null } ?: "Ask Agent"
+                }
                 Chip(
                     onClick = onOpenCodec,
                     label = {
                         Text(
-                            text = "CODEC",
-                            color = CodecGreen,
+                            text = if (pendingApprovalsCount > 0) "CODEC · APPROVE" else "CODEC",
+                            color = codecAccent,
                             fontSize = 12.sp,
                             fontFamily = FontFamily.Monospace,
                             fontWeight = FontWeight.Bold,
@@ -355,15 +385,15 @@ private fun RemindWatchScreen(
                     },
                     secondaryLabel = {
                         Text(
-                            text = activeAgentName?.ifBlank { null } ?: "Ask Agent",
-                            color = TextSecondary,
+                            text = codecSubtitle,
+                            color = if (codecAttention) TextPrimary else TextSecondary,
                             fontSize = 10.sp,
                         )
                     },
                     colors = ChipDefaults.chipColors(backgroundColor = Color(0xFF081A13)),
                     modifier = Modifier
                         .fillMaxWidth(0.88f)
-                        .border(1.dp, CodecGreen.copy(alpha = 0.65f), RoundedCornerShape(24.dp)),
+                        .border(1.dp, codecAccent.copy(alpha = 0.75f), RoundedCornerShape(24.dp)),
                 )
             }
 

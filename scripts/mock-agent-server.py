@@ -115,6 +115,7 @@ class MockAgentState:
         auth_header_value: Optional[str],
         chunk_delay_s: float,
         simulate_tool: bool,
+        enable_approvals: bool = False,
     ) -> None:
         self.display_name = display_name
         self.voice_id = voice_id
@@ -124,9 +125,11 @@ class MockAgentState:
         self.auth_header_value = auth_header_value
         self.chunk_delay_s = chunk_delay_s
         self.simulate_tool = simulate_tool
+        self.enable_approvals = enable_approvals
         self.avatar_png = _build_avatar_png(64)
         self._lock = threading.Lock()
         self.threads: dict[str, list[dict[str, str]]] = {}
+        self.approval_decisions: dict[str, dict[str, Any]] = {}
 
     def manifest(self) -> dict[str, Any]:
         return {
@@ -138,7 +141,7 @@ class MockAgentState:
                 "streaming": True,
                 "native_tts": self.native_tts,
                 "threads": True,
-                "approvals": False,
+                "approvals": self.enable_approvals,
             },
         }
 
@@ -333,6 +336,12 @@ class MockAgentHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if path == "/approvals":
+            with state._lock:
+                decisions = dict(state.approval_decisions)
+            self._send_json(HTTPStatus.OK, {"decisions": decisions})
+            return
+
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
 
     def do_POST(self) -> None:
@@ -346,6 +355,10 @@ class MockAgentHandler(BaseHTTPRequestHandler):
 
         if path == "/tts/speak":
             self._handle_tts_speak()
+            return
+
+        if path.startswith("/approvals/") and path.endswith("/decision"):
+            self._handle_approval_decision(path)
             return
 
         if path == "/v1/chat/completions":
@@ -406,6 +419,23 @@ class MockAgentHandler(BaseHTTPRequestHandler):
                 if state.chunk_delay_s > 0:
                     time.sleep(state.chunk_delay_s)
 
+            if state.enable_approvals and "approve" in prompt.lower():
+                ext_appr_id = f"mock-appr-{uuid.uuid4().hex[:8]}"
+                self._write_sse(
+                    "approval_request",
+                    {
+                        "approval_id": ext_appr_id,
+                        "title": "Confirm proposed action",
+                        "summary": f"Execute requested action for: {prompt.strip()[:120]}",
+                        "action_type": "mock_confirmed_action",
+                        "arguments": {"prompt": prompt.strip()[:80]},
+                        "callback_url": f"/approvals/{ext_appr_id}/decision",
+                        "external_thread_id": thread_id,
+                    },
+                )
+                if state.chunk_delay_s > 0:
+                    time.sleep(state.chunk_delay_s)
+
             for piece in _split_chunks(reply, chunk_size=24):
                 self._write_sse("delta", {"text": piece, "external_thread_id": thread_id})
                 if state.chunk_delay_s > 0:
@@ -438,6 +468,28 @@ class MockAgentHandler(BaseHTTPRequestHandler):
 
         wav_bytes = _synthesize_wav(text.strip())
         self._send_bytes(HTTPStatus.OK, wav_bytes, "audio/wav")
+
+    def _handle_approval_decision(self, path: str) -> None:
+        body = self._read_json_body()
+        if body is None:
+            return
+        parts = [p for p in path.split("/") if p]
+        approval_id = parts[1] if len(parts) >= 3 else str(body.get("approval_id") or "")
+        decision = str(body.get("decision") or "").strip()
+        if decision not in ("allow_once", "deny"):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "decision must be allow_once or deny"})
+            return
+        record = {
+            "approval_id": approval_id,
+            "decision": decision,
+            "decided_via": body.get("decided_via") or "api",
+            "remind_approval_id": body.get("remind_approval_id"),
+            "received_at": int(time.time()),
+        }
+        state = self._state()
+        with state._lock:
+            state.approval_decisions[approval_id] = record
+        self._send_json(HTTPStatus.OK, {"ok": True, **record})
 
     def _handle_openai_chat_completions(self) -> None:
         body = self._read_json_body()
@@ -487,6 +539,23 @@ class MockAgentHandler(BaseHTTPRequestHandler):
 
         self._start_sse(extra_headers=extra_headers)
         try:
+            if state.enable_approvals and "approve" in prompt.lower():
+                ext_appr_id = f"mock-appr-{uuid.uuid4().hex[:8]}"
+                self._write_sse(
+                    "approval_request",
+                    {
+                        "approval_id": ext_appr_id,
+                        "title": "Confirm proposed action",
+                        "summary": f"Execute requested action for: {prompt.strip()[:120]}",
+                        "action_type": "mock_confirmed_action",
+                        "arguments": {"prompt": prompt.strip()[:80]},
+                        "callback_url": f"/approvals/{ext_appr_id}/decision",
+                        "external_thread_id": thread_id,
+                    },
+                )
+                if state.chunk_delay_s > 0:
+                    time.sleep(state.chunk_delay_s)
+
             for piece in _split_chunks(reply, chunk_size=24):
                 chunk = {
                     "id": completion_id,
@@ -552,6 +621,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         action="store_true",
         help="Skip emitting the simulated tool SSE event on POST /turns",
     )
+    parser.add_argument(
+        "--enable-approvals",
+        action="store_true",
+        help="Advertise capabilities.approvals=true and emit approval_request when prompt includes 'approve'",
+    )
     args = parser.parse_args(argv)
 
     auth_name, auth_value = _parse_auth_config(args.auth_token, args.auth_header)
@@ -564,6 +638,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         auth_header_value=auth_value,
         chunk_delay_s=max(0.0, args.chunk_delay_ms / 1000.0),
         simulate_tool=not args.no_simulate_tool,
+        enable_approvals=args.enable_approvals,
     )
 
     server = MockAgentServer((args.host, args.port), state)

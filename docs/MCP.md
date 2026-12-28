@@ -139,6 +139,24 @@ curl -sS -X POST "http://localhost:8000/v1/mcp/keys" \
   }'
 ```
 
-## Roadmap: Server-Side Approval Queue (Phase 2)
+## Server-Side Approval Queue (Phase 2)
 
-The current model enforces per-key granular scopes plus `dry_run` previews. The scope and tool schemas are structured so a future Phase 2 server-side approval queue (where selected scopes write pending proposals to the Review inbox instead of mutating live data directly) can layer on top without changing tool names or breaking existing API keys.
+Any MCP API key can optionally require human confirmation for selected mutating scopes via `approval_required_scopes` on `POST /v1/mcp/keys` or `PATCH /v1/mcp/keys/{key_id}/approval-scopes`:
+
+```bash
+curl -sS -X POST "http://localhost:8000/v1/mcp/keys" \
+  -H "Authorization: Bearer <your-jwt>" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "triage-with-approvals",
+    "scopes": ["memories.read", "memories.delete", "speakers.assign", "speakers.train"],
+    "approval_required_scopes": ["memories.delete", "speakers.train"]
+  }'
+```
+
+When a key invokes a mutating tool whose scope is listed in `approval_required_scopes` (and `dry_run` is not `true`):
+1. The server validates arguments via `dry_run`, performs **zero** live writes, and skips write rate-limit charges.
+2. It enqueues a pending proposal in the server-side approval queue (`GET /v1/approvals`) with the exact proposed action and `would_apply` preview, and triggers a proactive watch ring.
+3. The MCP tool returns `{"approval_required": true, "approval_id": "...", "status": "pending", "scope": "...", "expires_at": "...", "would_apply": {...}}`.
+4. The agent can poll `GET /v1/approvals/{approval_id}` using its MCP key to observe `pending`, `approved`, `denied`, or `expired`.
+5. Only the user (via JWT on phone or Wear OS watch **Allow once** / **Deny** card) can resolve `POST /v1/approvals/{approval_id}/decision`. `allow_once` executes the validated mutation atomically once; replays return `409 Conflict`, expired items return `410 Gone`, and `"always"` is rejected (`422`).

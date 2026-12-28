@@ -3,6 +3,9 @@ package dev.remind.wear
 import dev.remind.wear.audio.CodecPcmUtils
 import dev.remind.wear.audio.PassiveRecordingGate
 import dev.remind.wear.sync.CodecAgent
+import dev.remind.wear.sync.CodecApprovalParser
+import dev.remind.wear.sync.CodecApprovalReducer
+import dev.remind.wear.sync.CodecApprovalResult
 import dev.remind.wear.sync.CodecRosterParser
 import dev.remind.wear.sync.CodecTurnEvent
 import dev.remind.wear.sync.CodecTurnReducer
@@ -10,6 +13,8 @@ import dev.remind.wear.sync.CodecTurnState
 import dev.remind.wear.sync.CodecUiState
 import dev.remind.wear.sync.WearCodecBridge
 import dev.remind.wear.sync.WearPortraitCache
+import dev.remind.wear.sync.WristApprovalDecision
+import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -229,5 +234,86 @@ class WearCodecTests {
             "/remind/codec/turn-audio/turn_1/agent_1/ogg",
             WearCodecBridge.buildTurnAudioPath("turn_1", "agent_1", "ogg"),
         )
+    }
+
+    @Test
+    fun wristApprovalDecisionRestrictsToAllowOnceOrDenyNeverAlways() {
+        val values = WristApprovalDecision.entries.map { it.wireValue }
+        assertEquals(listOf("allow_once", "deny"), values)
+        assertFalse(values.any { it.contains("always", ignoreCase = true) })
+
+        val allowPayload = JSONObject(CodecApprovalParser.buildDecisionPayload("appr_1", WristApprovalDecision.ALLOW_ONCE))
+        assertEquals("appr_1", allowPayload.getString("approvalId"))
+        assertEquals("allow_once", allowPayload.getString("decision"))
+        assertEquals("watch", allowPayload.getString("decidedVia"))
+
+        val denyPayload = JSONObject(CodecApprovalParser.buildDecisionPayload("appr_2", WristApprovalDecision.DENY))
+        assertEquals("deny", denyPayload.getString("decision"))
+    }
+
+    @Test
+    fun approvalParserAndReducerHandleIncomingRingAndLifecycle() {
+        val approvalsRaw = """
+            [
+              {"id":"../bad","title":"Ignore"},
+              {
+                "id":"appr_101",
+                "kind":"mcp_mutation",
+                "agentId":"agent_a",
+                "agentName":"Triage Bot",
+                "title":"Delete memory",
+                "summary":"delete_memory(memory_id: m-9)",
+                "actionType":"delete_memory",
+                "scope":"memories.delete",
+                "arguments":{"memory_id":"m-9","dry_run":false}
+              }
+            ]
+        """.trimIndent()
+        val parsed = CodecApprovalParser.parseApprovalsJson(approvalsRaw)
+        assertEquals(1, parsed.size)
+        assertEquals("appr_101", parsed[0].id)
+        assertEquals("memories.delete", parsed[0].scope)
+        assertEquals("memory_id=m-9", parsed[0].argumentsSummary)
+
+        val ringRaw = """
+            {
+              "id":"ring_55",
+              "agentId":"agent_b",
+              "agentName":"Colonel",
+              "reason":"approval_pending",
+              "title":"Delete memory",
+              "message":"Confirm deleting memory m-9",
+              "approvalId":"appr_101",
+              "priority":"urgent"
+            }
+        """.trimIndent()
+        val ring = CodecApprovalParser.parseRingJson(ringRaw)
+        assertNotNull(ring)
+        assertEquals("ring_55", ring?.id)
+        assertEquals("appr_101", ring?.approvalId)
+
+        var state = CodecUiState(
+            agents = listOf(
+                CodecAgent(id = "agent_a", name = "Alpha", isDefault = true),
+                CodecAgent(id = "agent_b", name = "Colonel", isDefault = false),
+            ),
+            selectedAgentId = "agent_a",
+        )
+        state = CodecApprovalReducer.applyPendingApprovals(state, parsed)
+        state = CodecApprovalReducer.applyIncomingRing(state, ring!!)
+        assertEquals("agent_b", state.selectedAgentId)
+        assertEquals("appr_101", state.activeApproval?.id)
+        assertEquals(1, state.staticBurstNonce)
+
+        state = CodecApprovalReducer.markApprovalSubmitting(state, "appr_101")
+        assertTrue(state.activeApproval?.submitting == true)
+
+        state = CodecApprovalReducer.applyApprovalResult(
+            state,
+            CodecApprovalResult(approvalId = "appr_101", ok = true, decision = "allow_once", status = "approved"),
+        )
+        assertTrue(state.pendingApprovals.isEmpty())
+        assertNull(state.activeRing)
+        assertEquals("Allowed once", state.approvalStatusMessage)
     }
 }
