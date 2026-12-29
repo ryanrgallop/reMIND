@@ -5,22 +5,24 @@ import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.MediaPlayer
-import android.media.audiofx.Visualizer
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import java.io.File
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.sin
-import kotlin.math.sqrt
 
 class CodecAudioPlayer(private val context: Context) {
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val lock = Any()
     private val meterExecutor = Executors.newSingleThreadScheduledExecutor()
     private var mediaPlayer: MediaPlayer? = null
-    private var visualizer: Visualizer? = null
     private var fallbackMeter: ScheduledFuture<*>? = null
+    private var completionWatchdog: Runnable? = null
     private var focusRequest: AudioFocusRequest? = null
     private var activeFile: File? = null
 
@@ -30,7 +32,21 @@ class CodecAudioPlayer(private val context: Context) {
         onCompleted: () -> Unit,
         onError: (String) -> Unit,
     ) {
-        stop()
+        // MediaPlayer binds its internal EventHandler to the creating thread's Looper.
+        // Always construct and control it on the main Looper so OnCompletionListener
+        // never gets dropped when called from a short-lived GMS WearableListenerService thread.
+        mainHandler.post {
+            playOnMainThread(audioFile, onAmplitude, onCompleted, onError)
+        }
+    }
+
+    private fun playOnMainThread(
+        audioFile: File,
+        onAmplitude: (Float) -> Unit,
+        onCompleted: () -> Unit,
+        onError: (String) -> Unit,
+    ) {
+        cleanupPlaybackOnMain(deleteFile = true)
         if (!audioFile.isFile || audioFile.length() <= 0L) {
             onError("Reply audio unavailable")
             return
@@ -41,29 +57,44 @@ class CodecAudioPlayer(private val context: Context) {
             .build()
         requestFocus(attrs)
 
+        val finished = AtomicBoolean(false)
         val player = MediaPlayer()
         try {
             player.setAudioAttributes(attrs)
             player.setDataSource(audioFile.absolutePath)
             player.setOnCompletionListener {
-                cleanupPlayback(deleteFile = true)
+                if (!finished.compareAndSet(false, true)) return@setOnCompletionListener
+                Log.i(TAG, "MediaPlayer onCompletion fired")
+                cleanupPlaybackOnMain(deleteFile = true)
                 onAmplitude(0f)
                 onCompleted()
             }
             player.setOnErrorListener { _, what, extra ->
+                if (!finished.compareAndSet(false, true)) return@setOnErrorListener true
                 Log.w(TAG, "MediaPlayer error what=$what extra=$extra")
-                cleanupPlayback(deleteFile = true)
+                cleanupPlaybackOnMain(deleteFile = true)
                 onAmplitude(0f)
                 onError("Audio playback failed")
                 true
             }
             player.prepare()
+            val durationMs = player.duration.coerceIn(500, 180_000).toLong()
             synchronized(lock) {
                 mediaPlayer = player
                 activeFile = audioFile
             }
-            attachAmplitudeMeter(player, onAmplitude)
+            startCadenceMeter(onAmplitude)
+            val watchdog = Runnable {
+                if (!finished.compareAndSet(false, true)) return@Runnable
+                Log.w(TAG, "MediaPlayer completion watchdog fired after ${durationMs}ms")
+                cleanupPlaybackOnMain(deleteFile = true)
+                onAmplitude(0f)
+                onCompleted()
+            }
+            synchronized(lock) { completionWatchdog = watchdog }
+            mainHandler.postDelayed(watchdog, durationMs + 1_200L)
             player.start()
+            Log.i(TAG, "MediaPlayer started (bytes=${audioFile.length()} durationMs=$durationMs)")
         } catch (t: Throwable) {
             Log.e(TAG, "Unable to play TTS audio: ${t.message}", t)
             try {
@@ -72,63 +103,21 @@ class CodecAudioPlayer(private val context: Context) {
             }
             audioFile.delete()
             abandonFocus()
-            onError("Unable to play voice reply")
+            if (finished.compareAndSet(false, true)) {
+                onError("Unable to play voice reply")
+            }
         }
     }
 
     fun stop() {
-        cleanupPlayback(deleteFile = true)
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            cleanupPlaybackOnMain(deleteFile = true)
+        } else {
+            mainHandler.post { cleanupPlaybackOnMain(deleteFile = true) }
+        }
     }
 
-    private fun attachAmplitudeMeter(player: MediaPlayer, onAmplitude: (Float) -> Unit) {
-        val attachedVisualizer = try {
-            val sessionId = player.audioSessionId
-            if (sessionId != 0) {
-                val range = Visualizer.getCaptureSizeRange()
-                Visualizer(sessionId).apply {
-                    captureSize = range[0]
-                    setDataCaptureListener(
-                        object : Visualizer.OnDataCaptureListener {
-                            override fun onWaveFormDataCapture(
-                                v: Visualizer?,
-                                waveform: ByteArray?,
-                                samplingRate: Int,
-                            ) {
-                                if (waveform == null || waveform.isEmpty()) return
-                                var sumSq = 0.0
-                                for (b in waveform) {
-                                    val centered = ((b.toInt() and 0xFF) - 128) / 128.0
-                                    sumSq += centered * centered
-                                }
-                                val level = (sqrt(sumSq / waveform.size) * 3.2).toFloat().coerceIn(0f, 1f)
-                                onAmplitude(level)
-                            }
-
-                            override fun onFftDataCapture(
-                                v: Visualizer?,
-                                fft: ByteArray?,
-                                samplingRate: Int,
-                            ) = Unit
-                        },
-                        Visualizer.getMaxCaptureRate() / 2,
-                        true,
-                        false,
-                    )
-                    enabled = true
-                }
-            } else {
-                null
-            }
-        } catch (t: Throwable) {
-            Log.d(TAG, "Visualizer unavailable, using cadence fallback meter: ${t.message}")
-            null
-        }
-
-        if (attachedVisualizer != null) {
-            synchronized(lock) { visualizer = attachedVisualizer }
-            return
-        }
-
+    private fun startCadenceMeter(onAmplitude: (Float) -> Unit) {
         var tick = 0
         val scheduled = meterExecutor.scheduleAtFixedRate(
             {
@@ -152,27 +141,23 @@ class CodecAudioPlayer(private val context: Context) {
         synchronized(lock) { fallbackMeter = scheduled }
     }
 
-    private fun cleanupPlayback(deleteFile: Boolean) {
+    private fun cleanupPlaybackOnMain(deleteFile: Boolean) {
         val oldPlayer: MediaPlayer?
-        val oldVis: Visualizer?
         val oldMeter: ScheduledFuture<*>?
+        val oldWatchdog: Runnable?
         val oldFile: File?
         synchronized(lock) {
             oldPlayer = mediaPlayer
             mediaPlayer = null
-            oldVis = visualizer
-            visualizer = null
             oldMeter = fallbackMeter
             fallbackMeter = null
+            oldWatchdog = completionWatchdog
+            completionWatchdog = null
             oldFile = activeFile
             activeFile = null
         }
+        oldWatchdog?.let { mainHandler.removeCallbacks(it) }
         oldMeter?.cancel(false)
-        try {
-            oldVis?.enabled = false
-            oldVis?.release()
-        } catch (_: Throwable) {
-        }
         try {
             if (oldPlayer?.isPlaying == true) {
                 oldPlayer.stop()

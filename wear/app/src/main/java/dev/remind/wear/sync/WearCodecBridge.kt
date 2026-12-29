@@ -682,6 +682,10 @@ object WearCodecBridge {
                     !snap.lastTurnDelegated &&
                     snap.activeRing == null &&
                     snap.activeApproval == null
+                Log.i(
+                    TAG,
+                    "Playback completed turn=$turnId shouldRearm=$shouldRearm open=$codecScreenOpen call=$continuousCallActive mode=${snap.inputMode} delegated=${snap.lastTurnDelegated}",
+                )
                 WearCodecStore.onPlaybackFinished(turnId)
                 if (shouldRearm) {
                     rearmJob?.cancel()
@@ -694,6 +698,7 @@ object WearCodecBridge {
                             cur.activeRing == null &&
                             cur.activeApproval == null
                         ) {
+                            Log.i(TAG, "Auto-rearming mic for next continuous call turn")
                             startPushToTalk(context.applicationContext, fromAutoRearm = true)
                         } else {
                             releasePassiveGate()
