@@ -137,6 +137,12 @@ class MainActivity : ComponentActivity() {
                         onCancelTurn = {
                             WearCodecBridge.cancelActiveTurn(applicationContext)
                         },
+                        onDetachTurn = {
+                            WearCodecBridge.detachActiveTurn(applicationContext)
+                        },
+                        onScreenClosed = {
+                            WearCodecBridge.onCodecScreenClosed(applicationContext)
+                        },
                         onRefreshAgents = {
                             WearCodecBridge.launchSyncAgents(applicationContext)
                         },
@@ -145,6 +151,9 @@ class MainActivity : ComponentActivity() {
                         },
                         onAckRing = { ringId, dismiss ->
                             WearCodecBridge.ackRing(applicationContext, ringId, dismiss)
+                        },
+                        onAnswerCallbackRing = { ring ->
+                            WearCodecBridge.answerCallbackRing(applicationContext, ring)
                         },
                         onBack = {
                             WearCodecBridge.onCodecScreenClosed(applicationContext)

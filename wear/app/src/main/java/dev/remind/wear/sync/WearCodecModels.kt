@@ -61,9 +61,17 @@ data class CodecRingAlert(
     val title: String = "",
     val message: String = "",
     val approvalId: String? = null,
+    val audioUrl: String = "",
+    val audioContentType: String = "",
+    val chatSessionId: String = "",
+    val messageId: String = "",
+    val replyText: String = "",
     val priority: String = "normal",
     val createdAtMs: Long = 0L,
-)
+) {
+    val isCallbackReady: Boolean
+        get() = reason == "callback_ready"
+}
 
 data class CodecApprovalResult(
     val approvalId: String,
@@ -97,6 +105,8 @@ data class CodecTurnEvent(
     val statusText: String = "",
     val replyText: String = "",
     val hasAudio: Boolean = false,
+    val delegated: Boolean = false,
+    val jobId: String? = null,
     val ttsSource: String? = null,
     val ttsVoiceId: String? = null,
     val ttsError: String? = null,
@@ -264,6 +274,8 @@ object CodecRosterParser {
                 statusText = obj.optString("statusText", "").trim(),
                 replyText = obj.optString("replyText", "").trim(),
                 hasAudio = obj.optBoolean("hasAudio", false),
+                delegated = obj.optBoolean("delegated", false),
+                jobId = obj.optString("jobId", "").trim().ifEmpty { null },
                 ttsSource = obj.optString("ttsSource", "").trim().ifEmpty { null },
                 ttsVoiceId = obj.optString("ttsVoiceId", "").trim().ifEmpty { null },
                 ttsError = obj.optString("ttsError", "").trim().ifEmpty { null },
@@ -363,7 +375,11 @@ object CodecTurnReducer {
                         transcript = transcript,
                         captionText = caption,
                         captionsByAgent = updatedCaptions,
-                        statusText = event.ttsError?.let { "Text only" } ?: "",
+                        statusText = when {
+                            event.delegated -> "Working in background"
+                            event.ttsError != null -> "Text only"
+                            else -> ""
+                        },
                         ttsSource = event.ttsSource ?: state.ttsSource,
                         errorMessage = null,
                     )
@@ -489,6 +505,11 @@ object CodecApprovalParser {
                 title = title,
                 message = message,
                 approvalId = approvalId,
+                audioUrl = obj.optString("audioUrl", "").trim(),
+                audioContentType = obj.optString("audioContentType", "").trim(),
+                chatSessionId = obj.optString("chatSessionId", "").trim(),
+                messageId = obj.optString("messageId", "").trim(),
+                replyText = obj.optString("replyText", "").trim(),
                 priority = obj.optString("priority", "normal").trim().ifEmpty { "normal" },
                 createdAtMs = obj.optLong("createdAtMs", 0L),
             )
@@ -525,6 +546,21 @@ object CodecApprovalParser {
         JSONObject()
             .put("ringId", ringId)
             .put("status", if (dismiss) "dismissed" else "acked")
+            .toString()
+
+    fun buildRingAnswerPayload(ring: CodecRingAlert): String =
+        JSONObject()
+            .put("ringId", ring.id)
+            .put("agentId", ring.agentId)
+            .put("audioUrl", ring.audioUrl)
+            .put("audioContentType", ring.audioContentType)
+            .put("replyText", ring.replyText.ifEmpty { ring.message })
+            .toString()
+
+    fun buildTurnDetachPayload(turnId: String, agentId: String): String =
+        JSONObject()
+            .put("turnId", turnId)
+            .put("agentId", agentId)
             .toString()
 }
 

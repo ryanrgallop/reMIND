@@ -98,9 +98,12 @@ fun CodecScreen(
     onStartPushToTalk: () -> Unit,
     onFinishPushToTalk: () -> Unit,
     onCancelTurn: () -> Unit,
+    onDetachTurn: () -> Unit = {},
+    onScreenClosed: () -> Unit = onCancelTurn,
     onRefreshAgents: () -> Unit,
     onApprovalDecision: (String, WristApprovalDecision) -> Unit = { _, _ -> },
     onAckRing: (String, Boolean) -> Unit = { _, _ -> },
+    onAnswerCallbackRing: (CodecRingAlert) -> Unit = {},
     onBack: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -117,7 +120,7 @@ fun CodecScreen(
 
     DisposableEffect(Unit) {
         onDispose {
-            onCancelTurn()
+            onScreenClosed()
         }
     }
 
@@ -226,8 +229,12 @@ fun CodecScreen(
                 bitmap = portraitBitmap,
                 pulsePhase = pulsePhase,
                 onReply = {
-                    onAckRing(activeRing.id, false)
-                    onStartPushToTalk()
+                    if (activeRing.isCallbackReady) {
+                        onAnswerCallbackRing(activeRing)
+                    } else {
+                        onAckRing(activeRing.id, false)
+                        onStartPushToTalk()
+                    }
                 },
                 onDismiss = { onAckRing(activeRing.id, true) },
             )
@@ -347,6 +354,7 @@ fun CodecScreen(
                 onStartPushToTalk = onStartPushToTalk,
                 onFinishPushToTalk = onFinishPushToTalk,
                 onCancelTurn = onCancelTurn,
+                onDetachTurn = onDetachTurn,
                 onRefreshAgents = onRefreshAgents,
             )
         }
@@ -738,8 +746,55 @@ private fun CodecPttControl(
     onStartPushToTalk: () -> Unit,
     onFinishPushToTalk: () -> Unit,
     onCancelTurn: () -> Unit,
+    onDetachTurn: () -> Unit,
     onRefreshAgents: () -> Unit,
 ) {
+    if (hasAgent && turnState == CodecTurnState.THINKING) {
+        Row(
+            modifier = Modifier.fillMaxWidth(0.84f),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .weight(1.25f)
+                    .height(34.dp)
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(CodecCyan.copy(alpha = 0.16f))
+                    .border(1.5.dp, CodecCyan, RoundedCornerShape(18.dp))
+                    .clickable(onClick = onDetachTurn),
+            ) {
+                Text(
+                    text = "BG · RING ME",
+                    color = CodecCyan,
+                    fontSize = 9.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 0.6.sp,
+                )
+            }
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .weight(0.75f)
+                    .height(34.dp)
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(CodecPanel)
+                    .border(1.dp, CodecTextDim, RoundedCornerShape(18.dp))
+                    .clickable(onClick = onCancelTurn),
+            ) {
+                Text(
+                    text = "STOP",
+                    color = CodecTextDim,
+                    fontSize = 9.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+        }
+        return
+    }
+
     val label = when {
         !hasAgent -> "SYNC AGENTS"
         turnState == CodecTurnState.LISTENING -> when (inputMode) {
@@ -1023,7 +1078,7 @@ private fun CodecIncomingRingCard(
         verticalArrangement = Arrangement.SpaceBetween,
     ) {
         Text(
-            text = "CALL · ${ring.agentName.uppercase()}",
+            text = "${if (ring.isCallbackReady) "CALLBACK" else "CALL"} · ${ring.agentName.uppercase()}",
             color = ringAccent,
             fontSize = 11.sp,
             fontFamily = FontFamily.Monospace,
@@ -1087,7 +1142,7 @@ private fun CodecIncomingRingCard(
                     .clickable(onClick = onDismiss),
             ) {
                 Text(
-                    text = "OK",
+                    text = if (ring.isCallbackReady) "LATER" else "OK",
                     color = CodecTextDim,
                     fontSize = 10.sp,
                     fontFamily = FontFamily.Monospace,
@@ -1105,7 +1160,7 @@ private fun CodecIncomingRingCard(
                     .clickable(onClick = onReply),
             ) {
                 Text(
-                    text = "REPLY",
+                    text = if (ring.isCallbackReady) "ANSWER" else "REPLY",
                     color = ringAccent,
                     fontSize = 10.sp,
                     fontFamily = FontFamily.Monospace,

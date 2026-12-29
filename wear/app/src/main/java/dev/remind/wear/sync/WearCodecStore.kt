@@ -237,6 +237,65 @@ object WearCodecStore {
         }
     }
 
+    fun detachToBackground() {
+        _state.update {
+            val msg = "Working in background · will ring"
+            val updatedCaptions = if (it.selectedAgentId != null) {
+                it.captionsByAgent + (it.selectedAgentId to msg)
+            } else {
+                it.captionsByAgent
+            }
+            it.copy(
+                turnState = CodecTurnState.IDLE,
+                activeTurnId = null,
+                awaitingAudioTurnId = null,
+                speechDetected = false,
+                amplitude = 0f,
+                amplitudeHistory = List(CodecUiState.AMPLITUDE_HISTORY_SIZE) { 0f },
+                statusText = "",
+                errorMessage = null,
+                captionText = msg,
+                captionsByAgent = updatedCaptions,
+                passivePausedForCodec = false,
+            )
+        }
+    }
+
+    fun beginAwaitingRingAudio(
+        turnId: String,
+        agentId: String,
+        caption: String,
+        passivePaused: Boolean,
+    ) {
+        _state.update {
+            val targetId = if (agentId.isNotEmpty() && it.agents.any { a -> a.id == agentId }) {
+                agentId
+            } else {
+                it.selectedAgentId
+            }
+            val updatedCaptions = if (targetId != null && caption.isNotEmpty()) {
+                it.captionsByAgent + (targetId to caption)
+            } else {
+                it.captionsByAgent
+            }
+            it.copy(
+                selectedAgentId = targetId,
+                activeRing = null,
+                turnState = CodecTurnState.CONNECTING,
+                activeTurnId = turnId,
+                awaitingAudioTurnId = turnId,
+                speechDetected = false,
+                amplitude = 0f,
+                statusText = "Answering...",
+                captionText = caption,
+                captionsByAgent = updatedCaptions,
+                errorMessage = null,
+                passivePausedForCodec = passivePaused,
+                staticBurstNonce = it.staticBurstNonce + 1,
+            )
+        }
+    }
+
     fun applyPendingApprovals(approvalsJson: String): List<CodecApprovalItem> {
         val parsed = CodecApprovalParser.parseApprovalsJson(approvalsJson)
         val prevIds = _state.value.pendingApprovals.map { it.id }.toSet()

@@ -1,0 +1,1904 @@
+diff --git a/app/android/app/src/main/kotlin/com/friend/ios/wear/WearAudioSyncService.kt b/app/android/app/src/main/kotlin/com/friend/ios/wear/WearAudioSyncService.kt
+index caa8f86..ffe3c6f 100644
+--- a/app/android/app/src/main/kotlin/com/friend/ios/wear/WearAudioSyncService.kt
++++ b/app/android/app/src/main/kotlin/com/friend/ios/wear/WearAudioSyncService.kt
+@@ -47,6 +47,12 @@ class WearAudioSyncService : WearableListenerService() {
+             WearBridgeStore.PATH_CODEC_TURN_CANCEL -> {
+                 WearCodecBridge.cancelTurnFromJson(String(event.data, Charsets.UTF_8))
+             }
++            WearBridgeStore.PATH_CODEC_TURN_DETACH -> {
++                WearCodecBridge.detachTurnFromJson(
++                    applicationContext,
++                    String(event.data, Charsets.UTF_8),
++                )
++            }
+             WearBridgeStore.PATH_CODEC_APPROVAL_DECISION -> {
+                 WearCodecBridge.handleWatchApprovalDecision(
+                     applicationContext,
+@@ -60,6 +66,13 @@ class WearAudioSyncService : WearableListenerService() {
+                     String(event.data, Charsets.UTF_8),
+                 )
+             }
++            WearBridgeStore.PATH_CODEC_RING_ANSWER -> {
++                WearCodecBridge.handleWatchRingAnswer(
++                    applicationContext,
++                    event.sourceNodeId,
++                    String(event.data, Charsets.UTF_8),
++                )
++            }
+         }
+     }
+ 
+diff --git a/app/android/app/src/main/kotlin/com/friend/ios/wear/WearBridgeStore.kt b/app/android/app/src/main/kotlin/com/friend/ios/wear/WearBridgeStore.kt
+index 807f129..e3b20a1 100644
+--- a/app/android/app/src/main/kotlin/com/friend/ios/wear/WearBridgeStore.kt
++++ b/app/android/app/src/main/kotlin/com/friend/ios/wear/WearBridgeStore.kt
+@@ -43,10 +43,12 @@ object WearBridgeStore {
+     const val PATH_CODEC_TURN_AUDIO_PREFIX = "/remind/codec/turn-audio/"
+     const val PATH_CODEC_TURN_EVENT = "/remind/codec/turn-event"
+     const val PATH_CODEC_TURN_CANCEL = "/remind/codec/turn-cancel"
++    const val PATH_CODEC_TURN_DETACH = "/remind/codec/turn-detach"
+     const val PATH_CODEC_REPLY_AUDIO_PREFIX = "/remind/codec/reply-audio/"
+     const val PATH_CODEC_APPROVALS_DATA = "/remind/codec/approvals"
+     const val PATH_CODEC_RING = "/remind/codec/ring"
+     const val PATH_CODEC_RING_ACK = "/remind/codec/ring-ack"
++    const val PATH_CODEC_RING_ANSWER = "/remind/codec/ring-answer"
+     const val PATH_CODEC_APPROVAL_DECISION = "/remind/codec/approval-decision"
+     const val PATH_CODEC_APPROVAL_RESULT = "/remind/codec/approval-result"
+ 
+diff --git a/app/android/app/src/main/kotlin/com/friend/ios/wear/WearCodecBridge.kt b/app/android/app/src/main/kotlin/com/friend/ios/wear/WearCodecBridge.kt
+index ae44435..4ac25ac 100644
+--- a/app/android/app/src/main/kotlin/com/friend/ios/wear/WearCodecBridge.kt
++++ b/app/android/app/src/main/kotlin/com/friend/ios/wear/WearCodecBridge.kt
+@@ -1,8 +1,17 @@
+ package com.friend.ios.wear
+ 
++import android.Manifest
++import android.app.NotificationChannel
++import android.app.NotificationManager
++import android.app.PendingIntent
+ import android.content.Context
++import android.content.pm.PackageManager
+ import android.net.Uri
++import android.os.Build
+ import android.util.Log
++import androidx.core.app.NotificationCompat
++import androidx.core.app.NotificationManagerCompat
++import androidx.core.content.ContextCompat
+ import com.google.android.gms.tasks.Tasks
+ import com.google.android.gms.wearable.Asset
+ import com.google.android.gms.wearable.ChannelClient
+@@ -25,12 +34,17 @@ import java.io.InputStreamReader
+ import java.security.MessageDigest
+ import java.util.concurrent.ConcurrentHashMap
+ import java.util.concurrent.Executors
++import java.util.concurrent.ScheduledFuture
+ import java.util.concurrent.TimeUnit
++import java.util.concurrent.atomic.AtomicInteger
+ 
+ object WearCodecBridge {
+     private const val TAG = "RemindWearCodecBridge"
+     private const val PREFS_AVATAR_HASHES = "remind_wear_codec_avatar_hashes"
+     private const val PREFS_SEEN_RINGS = "remind_wear_codec_seen_rings"
++    private const val CALLBACK_CHANNEL_ID = "remind_agent_callbacks"
++    private const val CALLBACK_POLL_INTERVAL_SECONDS = 4L
++    private const val CALLBACK_POLL_MAX_TICKS = 45
+     private const val MAX_AVATAR_BYTES = 512 * 1024
+     private const val DELTA_THROTTLE_MS = 350L
+     private const val INBOX_SYNC_THROTTLE_MS = 15_000L
+@@ -39,6 +53,7 @@ object WearCodecBridge {
+     private val VALID_ID_REGEX = Regex("""^[a-zA-Z0-9_-]{1,80}$""")
+     private val syncExecutor = Executors.newSingleThreadExecutor()
+     private val turnExecutor = Executors.newCachedThreadPool()
++    private val callbackPollScheduler = Executors.newSingleThreadScheduledExecutor()
+ 
+     @Volatile
+     private var lastInboxSyncMs = 0L
+@@ -46,6 +61,16 @@ object WearCodecBridge {
+     private val pendingTurnReceives = ConcurrentHashMap<String, PendingTurnReceive>()
+     private val activeCalls = ConcurrentHashMap<String, Call>()
+     private val cancelledTurns = ConcurrentHashMap.newKeySet<String>()
++    private val activeCallbackPolls = ConcurrentHashMap<String, ScheduledFuture<*>>()
++    private val ringMetaCache = ConcurrentHashMap<String, RingCallbackMeta>()
++
++    private data class RingCallbackMeta(
++        val agentId: String,
++        val agentName: String,
++        val audioUrl: String,
++        val audioContentType: String,
++        val replyText: String,
++    )
+ 
+     data class TurnAudioMeta(
+         val turnId: String,
+@@ -158,6 +183,51 @@ object WearCodecBridge {
+         activeCalls.remove(turnId)?.cancel()
+     }
+ 
++    fun detachTurnFromJson(context: Context, rawJson: String) {
++        val parsed = try {
++            JSONObject(rawJson)
++        } catch (_: Throwable) {
++            return
++        }
++        val turnId = parsed.optString("turnId", "").trim()
++        val agentId = parsed.optString("agentId", "").trim()
++        if (turnId.isNotEmpty()) {
++            // Closing the HTTP stream triggers the backend's clean background-job handoff.
++            cancelledTurns.add(turnId)
++            activeCalls.remove(turnId)?.cancel()
++        }
++        if (agentId.isNotEmpty()) {
++            startCallbackPolling(context.applicationContext, agentId)
++        }
++    }
++
++    private fun startCallbackPolling(context: Context, agentId: String) {
++        val key = agentId.ifBlank { "_any" }
++        activeCallbackPolls.remove(key)?.cancel(false)
++        val ticks = AtomicInteger(0)
++        val appContext = context.applicationContext
++        val future = callbackPollScheduler.scheduleAtFixedRate(
++            {
++                if (ticks.incrementAndGet() > CALLBACK_POLL_MAX_TICKS) {
++                    activeCallbackPolls.remove(key)?.cancel(false)
++                    return@scheduleAtFixedRate
++                }
++                enqueueWatchInboxSync(appContext, throttled = false)
++            },
++            CALLBACK_POLL_INTERVAL_SECONDS,
++            CALLBACK_POLL_INTERVAL_SECONDS,
++            TimeUnit.SECONDS,
++        )
++        activeCallbackPolls[key] = future
++    }
++
++    private fun stopCallbackPolling(agentId: String) {
++        if (agentId.isNotBlank()) {
++            activeCallbackPolls.remove(agentId)?.cancel(false)
++        }
++        activeCallbackPolls.remove("_any")?.cancel(false)
++    }
++
+     private fun syncAgentsToWatch(context: Context) {
+         val responseBody = executeGetString(context, "v1/external-agents") ?: return
+         val agentsArray = try {
+@@ -319,21 +389,65 @@ object WearCodecBridge {
+         val pendingRings = inbox.optJSONArray("pending_rings") ?: JSONArray()
+         if (pendingRings.length() == 0) return
+         val seenPrefs = context.getSharedPreferences(PREFS_SEEN_RINGS, Context.MODE_PRIVATE)
+-        val watchNodeId = resolveWatchNodeId(context) ?: return
++        val watchNodeId = resolveWatchNodeId(context)
+         val msgClient = Wearable.getMessageClient(context)
+         for (i in 0 until pendingRings.length()) {
+             val ring = pendingRings.optJSONObject(i) ?: continue
+             val ringId = ring.optString("id", "").trim()
+             if (!VALID_ID_REGEX.matches(ringId)) continue
++            val agentId = ring.optString("agent_id", "").trim()
++            val agentName = ring.optString("agent_name", "Agent").ifBlank { "Agent" }
++            val reason = ring.optString("reason", "completed_work").trim()
++            val title = ring.optString("title", "Incoming Codec").trim()
++            val message = ring.optString("message", "").trim()
++            val audioUrl = ring.optString("audio_url", "").trim()
++            val audioContentType = ring.optString("audio_content_type", "").trim()
++            val chatSessionId = ring.optString("chat_session_id", "").trim()
++            val messageId = ring.optString("message_id", "").trim()
++            val replyText = ring.optString("reply_text", "").trim()
++
++            if (audioUrl.isNotEmpty() || replyText.isNotEmpty()) {
++                ringMetaCache[ringId] = RingCallbackMeta(
++                    agentId = agentId,
++                    agentName = agentName,
++                    audioUrl = audioUrl,
++                    audioContentType = audioContentType,
++                    replyText = replyText.ifEmpty { message },
++                )
++            }
+             if (seenPrefs.getBoolean(ringId, false)) continue
++
++            if (reason == "callback_ready" || reason == "completed_work") {
++                stopCallbackPolling(agentId)
++                postCallbackPhoneNotification(
++                    context = context,
++                    ringId = ringId,
++                    agentName = agentName,
++                    title = title,
++                    message = replyText.ifEmpty { message },
++                )
++            }
++
++            if (watchNodeId == null) {
++                if (reason == "callback_ready") {
++                    seenPrefs.edit().putBoolean(ringId, true).apply()
++                }
++                continue
++            }
++
+             val payload = JSONObject()
+                 .put("id", ringId)
+-                .put("agentId", ring.optString("agent_id", ""))
+-                .put("agentName", ring.optString("agent_name", "Agent").ifBlank { "Agent" })
+-                .put("reason", ring.optString("reason", "completed_work"))
+-                .put("title", ring.optString("title", "Incoming Codec"))
+-                .put("message", ring.optString("message", ""))
++                .put("agentId", agentId)
++                .put("agentName", agentName)
++                .put("reason", reason)
++                .put("title", title)
++                .put("message", message)
+                 .put("approvalId", ring.optString("approval_id", ""))
++                .put("audioUrl", audioUrl)
++                .put("audioContentType", audioContentType)
++                .put("chatSessionId", chatSessionId)
++                .put("messageId", messageId)
++                .put("replyText", replyText)
+                 .put("priority", ring.optString("priority", "normal"))
+                 .put("createdAtMs", nowMs)
+                 .toString()
+@@ -410,6 +524,101 @@ object WearCodecBridge {
+         }
+     }
+ 
++    fun handleWatchRingAnswer(context: Context, nodeId: String, rawJson: String) {
++        val appContext = context.applicationContext
++        turnExecutor.execute {
++            val parsed = try {
++                JSONObject(rawJson)
++            } catch (_: Throwable) {
++                return@execute
++            }
++            val ringId = parsed.optString("ringId", "").trim()
++            if (!VALID_ID_REGEX.matches(ringId)) return@execute
++            val cached = ringMetaCache[ringId]
++            val agentId = parsed.optString("agentId", "").trim().ifEmpty { cached?.agentId.orEmpty() }
++            val audioUrl = parsed.optString("audioUrl", "").trim().ifEmpty { cached?.audioUrl.orEmpty() }
++            val audioCt = parsed.optString("audioContentType", "").trim().ifEmpty { cached?.audioContentType.orEmpty() }.lowercase()
++            val replyText = parsed.optString("replyText", "").trim().ifEmpty { cached?.replyText.orEmpty() }
++
++            executePostJson(appContext, "v1/agent-rings/$ringId/ack", JSONObject().put("status", "acked").toString())
++
++            val turnId = "ring_$ringId"
++            val ext = if (audioCt.contains("wav")) "wav" else "mp3"
++            var audioFile: File? = null
++            try {
++                if (audioUrl.isNotEmpty()) {
++                    audioFile = downloadReplyAudio(appContext, turnId, audioUrl, ext)
++                }
++                val hasAudio = audioFile != null && audioFile.length() > 0L
++                sendTurnEvent(
++                    appContext,
++                    nodeId,
++                    turnId = turnId,
++                    agentId = agentId,
++                    event = "done",
++                    replyText = replyText.take(280),
++                    hasAudio = hasAudio,
++                )
++                if (hasAudio && audioFile != null) {
++                    streamReplyAudioToWatch(appContext, nodeId, turnId, ext, audioFile)
++                }
++            } finally {
++                audioFile?.delete()
++            }
++        }
++    }
++
++    private fun postCallbackPhoneNotification(
++        context: Context,
++        ringId: String,
++        agentName: String,
++        title: String,
++        message: String,
++    ) {
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
++            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
++            PackageManager.PERMISSION_GRANTED
++        ) {
++            return
++        }
++        try {
++            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
++            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && nm.getNotificationChannel(CALLBACK_CHANNEL_ID) == null) {
++                nm.createNotificationChannel(
++                    NotificationChannel(
++                        CALLBACK_CHANNEL_ID,
++                        "Agent Callbacks",
++                        NotificationManager.IMPORTANCE_HIGH,
++                    ).apply {
++                        description = "Spoken and text reports when an agent finishes background work"
++                    },
++                )
++            }
++            val launchIntent = context.packageManager.getLaunchIntentForPackage(context.packageName)
++            val pendingIntent = launchIntent?.let {
++                PendingIntent.getActivity(
++                    context,
++                    ringId.hashCode(),
++                    it,
++                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
++                )
++            }
++            val body = message.ifBlank { "Reply ready in chat." }
++            val notif = NotificationCompat.Builder(context, CALLBACK_CHANNEL_ID)
++                .setSmallIcon(context.applicationInfo.icon)
++                .setContentTitle(title.ifBlank { "$agentName is ready" })
++                .setContentText(body)
++                .setStyle(NotificationCompat.BigTextStyle().bigText(body))
++                .setPriority(NotificationCompat.PRIORITY_HIGH)
++                .setAutoCancel(true)
++                .apply { if (pendingIntent != null) setContentIntent(pendingIntent) }
++                .build()
++            NotificationManagerCompat.from(context).notify(ringId.hashCode(), notif)
++        } catch (t: Throwable) {
++            Log.w(TAG, "Failed posting callback phone notification: ${t.message}")
++        }
++    }
++
+     private fun resolveWatchNodeId(context: Context): String? {
+         return try {
+             val nodes = Tasks.await(Wearable.getNodeClient(context).connectedNodes, 10, TimeUnit.SECONDS)
+@@ -708,13 +917,21 @@ object WearCodecBridge {
+                         replyAudioFile = downloadReplyAudio(context, meta.turnId, audioUrl, replyAudioExt)
+                     }
+                 }
++                "delegated" -> {
++                    startCallbackPolling(context, meta.agentId)
++                }
+                 "done" -> {
+                     doneSent = true
+                     val replyText = json.optString("reply_text", "").ifBlank { deltaAccum.toString() }.trim()
+                     val transcript = json.optString("transcript", "").trim()
++                    val delegated = json.optBoolean("delegated", false)
++                    val jobId = json.optString("job_id", "").trim().ifEmpty { null }
+                     val ttsSource = json.optString("tts_source", "").trim().ifEmpty { null }
+                     val ttsVoice = json.optString("tts_voice_id", "").trim().ifEmpty { null }
+                     val ttsError = json.optString("tts_error", "").trim().ifEmpty { null }
++                    if (delegated) {
++                        startCallbackPolling(context, meta.agentId)
++                    }
+                     if (replyAudioFile == null) {
+                         val fallbackUrl = json.optString("audio_url", "").trim()
+                         val audioCt = json.optString("audio_content_type", "").lowercase()
+@@ -733,6 +950,8 @@ object WearCodecBridge {
+                         transcript = transcript,
+                         replyText = replyText.take(280),
+                         hasAudio = hasAudio,
++                        delegated = delegated,
++                        jobId = jobId,
+                         ttsSource = ttsSource,
+                         ttsVoiceId = ttsVoice,
+                         ttsError = ttsError,
+@@ -822,6 +1041,11 @@ object WearCodecBridge {
+ 
+         val replyText = json.optString("reply_text", "").trim()
+         val transcript = json.optString("transcript", "").trim()
++        val delegated = json.optBoolean("delegated", false)
++        val jobId = json.optString("job_id", "").trim().ifEmpty { null }
++        if (delegated) {
++            startCallbackPolling(context, meta.agentId)
++        }
+         val audioUrl = json.optString("audio_url", "").trim()
+         val audioCt = json.optString("audio_content_type", "").lowercase()
+         val replyExt = if (audioCt.contains("wav")) "wav" else "mp3"
+@@ -841,6 +1065,8 @@ object WearCodecBridge {
+             transcript = transcript,
+             replyText = replyText.take(280),
+             hasAudio = hasAudio,
++            delegated = delegated,
++            jobId = jobId,
+             ttsSource = json.optString("tts_source", "").trim().ifEmpty { null },
+             ttsVoiceId = json.optString("tts_voice_id", "").trim().ifEmpty { null },
+             ttsError = json.optString("tts_error", "").trim().ifEmpty { null },
+@@ -919,6 +1145,8 @@ object WearCodecBridge {
+         statusText: String = "",
+         replyText: String = "",
+         hasAudio: Boolean = false,
++        delegated: Boolean = false,
++        jobId: String? = null,
+         ttsSource: String? = null,
+         ttsVoiceId: String? = null,
+         ttsError: String? = null,
+@@ -932,6 +1160,8 @@ object WearCodecBridge {
+             .put("statusText", statusText)
+             .put("replyText", replyText)
+             .put("hasAudio", hasAudio)
++            .put("delegated", delegated)
++        jobId?.let { payload.put("jobId", it) }
+         ttsSource?.let { payload.put("ttsSource", it) }
+         ttsVoiceId?.let { payload.put("ttsVoiceId", it) }
+         ttsError?.let { payload.put("ttsError", it) }
+diff --git a/app/lib/backend/http/api/external_agents.dart b/app/lib/backend/http/api/external_agents.dart
+index e68b953..0ea2a4e 100644
+--- a/app/lib/backend/http/api/external_agents.dart
++++ b/app/lib/backend/http/api/external_agents.dart
+@@ -1,4 +1,6 @@
++import 'dart:async';
+ import 'dart:convert';
++import 'dart:typed_data';
+ 
+ import 'package:http/http.dart' as http;
+ 
+@@ -122,6 +124,223 @@ class ExternalAgentsApi {
+     throw ExternalAgentApiException(_extractError(response, 'Failed to test agent'), statusCode: response.statusCode);
+   }
+ 
++  static Stream<ExternalAgentVoiceTurnEvent> sendVoiceTurnStream({
++    required String agentId,
++    required Uint8List wavBytes,
++    String? chatSessionId,
++    http.Client? client,
++  }) async* {
++    final encodedId = Uri.encodeComponent(agentId);
++    final params = <String, String>{
++      'stream': 'true',
++      'include_audio': 'false',
++      'response_format': 'mp3',
++      if (chatSessionId != null && chatSessionId.trim().isNotEmpty) 'chat_session_id': chatSessionId.trim(),
++    };
++    final uri = Uri.parse('$_baseUrl/$encodedId/voice-turn').replace(queryParameters: params);
++    final authHeader = await getAuthHeader();
++    final request = http.MultipartRequest('POST', uri)
++      ..headers['Authorization'] = authHeader
++      ..headers['Accept'] = 'text/event-stream, application/json'
++      ..files.add(
++        http.MultipartFile.fromBytes(
++          'file',
++          wavBytes,
++          filename: 'voice_turn.wav',
++        ),
++      );
++
++    final ownedClient = client == null;
++    final httpClient = client ?? http.Client();
++    try {
++      final streamed = await httpClient.send(request).timeout(const Duration(seconds: 60));
++      if (streamed.statusCode < 200 || streamed.statusCode >= 300) {
++        final body = await streamed.stream.bytesToString();
++        throw ExternalAgentApiException(
++          _extractErrorFromRaw(body, streamed.statusCode, 'Voice turn failed'),
++          statusCode: streamed.statusCode,
++        );
++      }
++
++      final ct = (streamed.headers['content-type'] ?? '').toLowerCase();
++      if (!ct.contains('text/event-stream')) {
++        final body = await streamed.stream.bytesToString();
++        final decoded = jsonDecode(body);
++        if (decoded is Map<String, dynamic>) {
++          yield _parseDoneFrame(decoded, eventType: 'done');
++        }
++        return;
++      }
++
++      var currentEvent = 'message';
++      final dataLines = <String>[];
++
++      ExternalAgentVoiceTurnEvent? flushFrame() {
++        if (dataLines.isEmpty) return null;
++        final raw = dataLines.join('\n').trim();
++        dataLines.clear();
++        final ev = currentEvent;
++        currentEvent = 'message';
++        if (raw.isEmpty) return null;
++        try {
++          final decoded = jsonDecode(raw);
++          if (decoded is! Map<String, dynamic>) return null;
++          return _parseSseFrame(ev, decoded);
++        } catch (_) {
++          return null;
++        }
++      }
++
++      await for (final line in streamed.stream.transform(utf8.decoder).transform(const LineSplitter())) {
++        if (line.isEmpty) {
++          final parsed = flushFrame();
++          if (parsed != null) yield parsed;
++        } else if (line.startsWith('event:')) {
++          currentEvent = line.substring(6).trim();
++        } else if (line.startsWith('data:')) {
++          dataLines.add(line.substring(5).trim());
++        }
++      }
++      final tail = flushFrame();
++      if (tail != null) yield tail;
++    } finally {
++      if (ownedClient) {
++        httpClient.close();
++      }
++    }
++  }
++
++  static Future<Uint8List> fetchVoiceAudioBytes(String audioUrl) async {
++    final trimmed = audioUrl.trim();
++    final fullUrl = trimmed.startsWith('http://') || trimmed.startsWith('https://')
++        ? trimmed
++        : '${Env.apiBaseUrl}${trimmed.startsWith('/') ? trimmed.substring(1) : trimmed}';
++    final response = await makeApiCall(
++      url: fullUrl,
++      headers: const {},
++      body: '',
++      method: 'GET',
++      timeout: const Duration(seconds: 30),
++    );
++    if (response == null) {
++      throw const ExternalAgentApiException('Could not download reply audio');
++    }
++    if (response.statusCode == 200 && response.bodyBytes.isNotEmpty) {
++      return response.bodyBytes;
++    }
++    throw ExternalAgentApiException(
++      _extractError(response, 'Failed to fetch voice audio'),
++      statusCode: response.statusCode,
++    );
++  }
++
++  static Future<List<ExternalAgentRing>> listPendingRings() async {
++    final response = await makeApiCall(
++      url: '${Env.apiBaseUrl}v1/agent-rings?status=pending',
++      headers: const {},
++      body: '',
++      method: 'GET',
++      timeout: const Duration(seconds: 15),
++    );
++    if (response == null || response.statusCode != 200) {
++      return const [];
++    }
++    final decoded = jsonDecode(utf8.decode(response.bodyBytes));
++    if (decoded is List) {
++      return decoded
++          .whereType<Map<String, dynamic>>()
++          .map(ExternalAgentRing.fromJson)
++          .where((r) => r.id.isNotEmpty)
++          .toList();
++    }
++    return const [];
++  }
++
++  static Future<void> ackRing(String ringId, {bool dismiss = false}) async {
++    final encodedId = Uri.encodeComponent(ringId);
++    await makeApiCall(
++      url: '${Env.apiBaseUrl}v1/agent-rings/$encodedId/ack',
++      headers: const {},
++      body: jsonEncode({'status': dismiss ? 'dismissed' : 'acked'}),
++      method: 'POST',
++      timeout: const Duration(seconds: 15),
++      retries: 0,
++    );
++  }
++
++  static ExternalAgentVoiceTurnEvent? _parseSseFrame(String eventType, Map<String, dynamic> data) {
++    switch (eventType) {
++      case 'transcript':
++        return ExternalAgentVoiceTurnEvent(
++          type: 'transcript',
++          transcript: data['transcript'] as String?,
++          chatSessionId: data['chat_session_id'] as String?,
++        );
++      case 'status':
++        return ExternalAgentVoiceTurnEvent(
++          type: 'status',
++          statusText: data['text'] as String?,
++        );
++      case 'tool':
++        final text = (data['text'] as String?)?.trim();
++        final toolName = (data['tool_name'] as String?)?.trim();
++        return ExternalAgentVoiceTurnEvent(
++          type: 'tool',
++          statusText: (text != null && text.isNotEmpty)
++              ? text
++              : (toolName != null && toolName.isNotEmpty ? 'Running $toolName...' : 'Working...'),
++        );
++      case 'delta':
++        return ExternalAgentVoiceTurnEvent(
++          type: 'delta',
++          deltaText: data['text'] as String?,
++        );
++      case 'audio':
++        return ExternalAgentVoiceTurnEvent(
++          type: 'audio',
++          audioUrl: data['audio_url'] as String?,
++          audioContentType: data['audio_content_type'] as String?,
++        );
++      case 'delegated':
++      case 'done':
++        return _parseDoneFrame(data, eventType: eventType);
++      case 'error':
++        return ExternalAgentVoiceTurnEvent(
++          type: 'error',
++          error: (data['message'] as String?) ?? (data['error'] as String?) ?? 'Voice turn failed',
++        );
++      default:
++        return null;
++    }
++  }
++
++  static ExternalAgentVoiceTurnEvent _parseDoneFrame(Map<String, dynamic> data, {required String eventType}) {
++    return ExternalAgentVoiceTurnEvent(
++      type: eventType,
++      transcript: data['transcript'] as String?,
++      replyText: data['reply_text'] as String?,
++      audioUrl: data['audio_url'] as String?,
++      audioContentType: data['audio_content_type'] as String?,
++      chatSessionId: data['chat_session_id'] as String?,
++      delegated: data['delegated'] as bool? ?? (eventType == 'delegated'),
++      jobId: data['job_id'] as String?,
++      routingMode: data['routing_mode'] as String?,
++    );
++  }
++
++  static String _extractErrorFromRaw(String body, int statusCode, String fallback) {
++    try {
++      final decoded = jsonDecode(body);
++      if (decoded is Map<String, dynamic>) {
++        final detail = decoded['detail'];
++        if (detail is String && detail.trim().isNotEmpty) {
++          return detail.trim();
++        }
++      }
++    } catch (_) {}
++    return '$fallback (HTTP $statusCode)';
++  }
++
+   static String _extractError(http.Response response, String fallback) {
+     try {
+       final decoded = jsonDecode(utf8.decode(response.bodyBytes));
+diff --git a/app/lib/backend/schema/external_agent.dart b/app/lib/backend/schema/external_agent.dart
+index 5fd64bd..b125422 100644
+--- a/app/lib/backend/schema/external_agent.dart
++++ b/app/lib/backend/schema/external_agent.dart
+@@ -404,6 +404,84 @@ class ExternalAgentUpdatePayload {
+   }
+ }
+ 
++@immutable
++class ExternalAgentVoiceTurnEvent {
++  const ExternalAgentVoiceTurnEvent({
++    required this.type,
++    this.transcript,
++    this.statusText,
++    this.deltaText,
++    this.replyText,
++    this.audioUrl,
++    this.audioContentType,
++    this.chatSessionId,
++    this.delegated = false,
++    this.jobId,
++    this.routingMode,
++    this.error,
++  });
++
++  final String type;
++  final String? transcript;
++  final String? statusText;
++  final String? deltaText;
++  final String? replyText;
++  final String? audioUrl;
++  final String? audioContentType;
++  final String? chatSessionId;
++  final bool delegated;
++  final String? jobId;
++  final String? routingMode;
++  final String? error;
++}
++
++@immutable
++class ExternalAgentRing {
++  const ExternalAgentRing({
++    required this.id,
++    required this.agentId,
++    required this.agentName,
++    required this.reason,
++    required this.title,
++    required this.message,
++    this.audioUrl,
++    this.audioContentType,
++    this.chatSessionId,
++    this.messageId,
++    this.replyText,
++  });
++
++  final String id;
++  final String agentId;
++  final String agentName;
++  final String reason;
++  final String title;
++  final String message;
++  final String? audioUrl;
++  final String? audioContentType;
++  final String? chatSessionId;
++  final String? messageId;
++  final String? replyText;
++
++  bool get isCallbackReady => reason == 'callback_ready';
++
++  factory ExternalAgentRing.fromJson(Map<String, dynamic> json) {
++    return ExternalAgentRing(
++      id: _nonEmptyString(json['id']) ?? '',
++      agentId: _nonEmptyString(json['agent_id']) ?? '',
++      agentName: _nonEmptyString(json['agent_name']) ?? 'Agent',
++      reason: _nonEmptyString(json['reason']) ?? 'completed_work',
++      title: _nonEmptyString(json['title']) ?? 'Agent update',
++      message: _nonEmptyString(json['message']) ?? '',
++      audioUrl: _nonEmptyString(json['audio_url']),
++      audioContentType: _nonEmptyString(json['audio_content_type']),
++      chatSessionId: _nonEmptyString(json['chat_session_id']),
++      messageId: _nonEmptyString(json['message_id']),
++      replyText: _nonEmptyString(json['reply_text']),
++    );
++  }
++}
++
+ String? _nonEmptyString(Object? value) {
+   if (value is! String) return null;
+   final trimmed = value.trim();
+diff --git a/app/lib/pages/chat/external_agent_voice_sheet.dart b/app/lib/pages/chat/external_agent_voice_sheet.dart
+new file mode 100644
+index 0000000..811fafe
+--- /dev/null
++++ b/app/lib/pages/chat/external_agent_voice_sheet.dart
+@@ -0,0 +1,905 @@
++import 'dart:async';
++import 'dart:io';
++import 'dart:math' as math;
++import 'dart:typed_data';
++
++import 'package:flutter/material.dart';
++import 'package:http/http.dart' as http;
++import 'package:just_audio/just_audio.dart';
++import 'package:path_provider/path_provider.dart';
++import 'package:permission_handler/permission_handler.dart';
++
++import 'package:omi/backend/http/api/external_agents.dart';
++import 'package:omi/backend/preferences.dart';
++import 'package:omi/backend/schema/external_agent.dart';
++import 'package:omi/providers/message_provider.dart';
++import 'package:omi/services/services.dart';
++import 'package:omi/ui/selfhost/external_agent_widgets.dart';
++import 'package:omi/ui/ui.dart';
++import 'package:omi/utils/audio/wav_bytes.dart';
++
++enum PhoneVoiceInputMode {
++  handsFreeVad('vad', 'AUTO'),
++  walkieTalkie('ptt', 'HOLD');
++
++  const PhoneVoiceInputMode(this.wireValue, this.label);
++
++  final String wireValue;
++  final String label;
++
++  PhoneVoiceInputMode toggled() =>
++      this == PhoneVoiceInputMode.handsFreeVad ? PhoneVoiceInputMode.walkieTalkie : PhoneVoiceInputMode.handsFreeVad;
++
++  static PhoneVoiceInputMode fromWire(String? raw) {
++    return (raw ?? '').trim().toLowerCase() == 'ptt'
++        ? PhoneVoiceInputMode.walkieTalkie
++        : PhoneVoiceInputMode.handsFreeVad;
++  }
++}
++
++enum PhoneVoiceVadDecision {
++  continueListening,
++  autoSend,
++  noSpeechTimeout,
++}
++
++/// Adaptive speech-endpoint detector matching the watch Codec hands-free behavior.
++class PhoneVoiceVadDetector {
++  PhoneVoiceVadDetector({
++    this.minSpeechMs = 180,
++    this.trailingSilenceMs = 1200,
++    this.noSpeechTimeoutMs = 6000,
++    this.minTotalDurationMs = 600,
++  });
++
++  final int minSpeechMs;
++  final int trailingSilenceMs;
++  final int noSpeechTimeoutMs;
++  final int minTotalDurationMs;
++
++  double _noiseFloor = 0.03;
++  int _speechAccumMs = 0;
++  int _lastTimestampMs = 0;
++  int _lastSpeechMs = 0;
++  bool _speechDetected = false;
++
++  bool get hasDetectedSpeech => _speechDetected;
++
++  PhoneVoiceVadDecision onFrame(double level, int elapsedMs) {
++    final dt = (elapsedMs - _lastTimestampMs).clamp(0, 250);
++    _lastTimestampMs = elapsedMs;
++
++    final clamped = level.clamp(0.0, 1.0);
++    final onsetThreshold = math.max(0.11, _noiseFloor * 2.4 + 0.035);
++    final holdThreshold = math.max(0.075, _noiseFloor * 1.7 + 0.02);
++    final activeThreshold = _speechDetected ? holdThreshold : onsetThreshold;
++
++    if (clamped >= activeThreshold) {
++      _speechAccumMs += dt;
++      _lastSpeechMs = elapsedMs;
++      if (!_speechDetected && _speechAccumMs >= minSpeechMs) {
++        _speechDetected = true;
++      }
++    } else {
++      if (!_speechDetected) {
++        _speechAccumMs = math.max(0, _speechAccumMs - dt ~/ 2);
++        _noiseFloor = (_noiseFloor * 0.92 + clamped * 0.08).clamp(0.015, 0.14);
++      }
++    }
++
++    if (_speechDetected) {
++      if (elapsedMs >= minTotalDurationMs && (elapsedMs - _lastSpeechMs) >= trailingSilenceMs) {
++        return PhoneVoiceVadDecision.autoSend;
++      }
++      return PhoneVoiceVadDecision.continueListening;
++    }
++
++    if (elapsedMs >= noSpeechTimeoutMs) {
++      return PhoneVoiceVadDecision.noSpeechTimeout;
++    }
++    return PhoneVoiceVadDecision.continueListening;
++  }
++}
++
++enum _VoiceSessionState {
++  idle,
++  listening,
++  thinking,
++  speaking,
++  error,
++}
++
++typedef VoiceTurnStreamRunner = Stream<ExternalAgentVoiceTurnEvent> Function({
++  required String agentId,
++  required Uint8List wavBytes,
++  String? chatSessionId,
++  http.Client? client,
++});
++
++typedef VoiceAudioFetcher = Future<Uint8List> Function(String audioUrl);
++typedef VoiceAudioPlayerCallback = Future<void> Function(Uint8List bytes, String contentType);
++typedef PendingRingsFetcher = Future<List<ExternalAgentRing>> Function();
++typedef RingAckCallback = Future<void> Function(String ringId, {bool dismiss});
++
++Future<void> showExternalAgentVoiceSheet(
++  BuildContext context, {
++  required ExternalAgent agent,
++  MessageProvider? messageProvider,
++}) async {
++  await showModalBottomSheet<void>(
++    context: context,
++    isScrollControlled: true,
++    backgroundColor: OmiColors.surface1,
++    shape: const RoundedRectangleBorder(
++      borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
++    ),
++    builder: (_) => ExternalAgentVoiceSheet(
++      agent: agent,
++      messageProvider: messageProvider,
++    ),
++  );
++}
++
++class ExternalAgentVoiceSheet extends StatefulWidget {
++  const ExternalAgentVoiceSheet({
++    super.key,
++    required this.agent,
++    this.messageProvider,
++    this.micOverride,
++    this.voiceTurnRunner,
++    this.audioFetcher,
++    this.audioPlayerCallback,
++    this.pendingRingsFetcher,
++    this.ringAckCallback,
++    this.callbackPollInterval = const Duration(seconds: 4),
++  });
++
++  final ExternalAgent agent;
++  final MessageProvider? messageProvider;
++  final IMicRecorderService? micOverride;
++  final VoiceTurnStreamRunner? voiceTurnRunner;
++  final VoiceAudioFetcher? audioFetcher;
++  final VoiceAudioPlayerCallback? audioPlayerCallback;
++  final PendingRingsFetcher? pendingRingsFetcher;
++  final RingAckCallback? ringAckCallback;
++  final Duration callbackPollInterval;
++
++  @override
++  State<ExternalAgentVoiceSheet> createState() => _ExternalAgentVoiceSheetState();
++}
++
++class _ExternalAgentVoiceSheetState extends State<ExternalAgentVoiceSheet> {
++  static const _modePrefKey = 'external_agent_voice_input_mode';
++
++  PhoneVoiceInputMode _inputMode = PhoneVoiceInputMode.handsFreeVad;
++  _VoiceSessionState _state = _VoiceSessionState.idle;
++  double _amplitude = 0.0;
++  bool _speechDetected = false;
++  String _transcript = '';
++  String _statusText = '';
++  String _replyText = '';
++  String? _errorText;
++  String? _chatSessionId;
++  bool _waitingForCallback = false;
++  ExternalAgentRing? _readyCallback;
++
++  final List<int> _pcmChunks = [];
++  PhoneVoiceVadDetector? _vad;
++  bool _finishingCapture = false;
++
++  http.Client? _activeHttpClient;
++  StreamSubscription<ExternalAgentVoiceTurnEvent>? _turnSub;
++  AudioPlayer? _audioPlayer;
++  Timer? _callbackPollTimer;
++  int _callbackPollTicks = 0;
++  final Set<String> _seenRingIds = <String>{};
++
++  IMicRecorderService get _mic => widget.micOverride ?? ServiceManager.instance().mic;
++
++  @override
++  void initState() {
++    super.initState();
++    try {
++      final saved = SharedPreferencesUtil().getString(_modePrefKey);
++      _inputMode = PhoneVoiceInputMode.fromWire(saved);
++    } catch (_) {
++      _inputMode = PhoneVoiceInputMode.handsFreeVad;
++    }
++    _checkPendingCallbacksOnce();
++  }
++
++  @override
++  void dispose() {
++    _callbackPollTimer?.cancel();
++    _turnSub?.cancel();
++    _activeHttpClient?.close();
++    if (_state == _VoiceSessionState.listening) {
++      _mic.stop();
++    }
++    _audioPlayer?.dispose();
++    super.dispose();
++  }
++
++  void _toggleInputMode() {
++    if (_state != _VoiceSessionState.idle && _state != _VoiceSessionState.error) return;
++    final next = _inputMode.toggled();
++    OmiHaptics.selection();
++    try {
++      SharedPreferencesUtil().saveString(_modePrefKey, next.wireValue);
++    } catch (_) {}
++    setState(() {
++      _inputMode = next;
++      _errorText = null;
++    });
++  }
++
++  Future<void> _startListening() async {
++    if (_state == _VoiceSessionState.listening) return;
++    if (widget.micOverride == null) {
++      final status = await Permission.microphone.request();
++      if (!status.isGranted) {
++        if (!mounted) return;
++        setState(() {
++          _state = _VoiceSessionState.error;
++          _errorText = 'Microphone permission is required for voice mode.';
++        });
++        return;
++      }
++    }
++
++    await _stopAudioPlayback();
++    _pcmChunks.clear();
++    _finishingCapture = false;
++    _vad = _inputMode == PhoneVoiceInputMode.handsFreeVad ? PhoneVoiceVadDetector() : null;
++
++    setState(() {
++      _state = _VoiceSessionState.listening;
++      _speechDetected = false;
++      _amplitude = 0.08;
++      _transcript = '';
++      _statusText = _inputMode == PhoneVoiceInputMode.handsFreeVad ? 'Listening · speak now' : 'Recording...';
++      _errorText = null;
++    });
++
++    try {
++      await _mic.start(
++        onByteReceived: _onMicBytes,
++        onRecording: () {},
++        onStop: () {},
++        onInitializing: () {},
++      );
++    } catch (e) {
++      if (!mounted) return;
++      setState(() {
++        _state = _VoiceSessionState.error;
++        _errorText = 'Could not start microphone.';
++      });
++    }
++  }
++
++  void _onMicBytes(Uint8List bytes) {
++    if (_state != _VoiceSessionState.listening || _finishingCapture || bytes.isEmpty) return;
++    _pcmChunks.addAll(bytes);
++
++    double sumSq = 0;
++    final sampleCount = bytes.length ~/ 2;
++    for (int i = 0; i < bytes.length - 1; i += 2) {
++      int sample = bytes[i] | (bytes[i + 1] << 8);
++      if (sample > 32767) sample -= 65536;
++      sumSq += sample * sample;
++    }
++    final rms = sampleCount > 0 ? math.sqrt(sumSq / sampleCount) / 32768.0 : 0.0;
++    final level = math.pow(rms, 0.55).toDouble().clamp(0.0, 1.0);
++
++    final vad = _vad;
++    if (vad != null) {
++      final elapsedMs = (_pcmChunks.length * 1000) ~/ 32000;
++      final decision = vad.onFrame(level, elapsedMs);
++      if (mounted) {
++        setState(() {
++          _amplitude = level;
++          if (vad.hasDetectedSpeech && !_speechDetected) {
++            _speechDetected = true;
++            _statusText = 'Hearing you...';
++          }
++        });
++      }
++      if (decision == PhoneVoiceVadDecision.autoSend) {
++        unawaited(_finishListeningAndSend());
++      } else if (decision == PhoneVoiceVadDecision.noSpeechTimeout) {
++        unawaited(_cancelListening(message: 'No speech detected'));
++      }
++    } else if (mounted) {
++      setState(() {
++        _amplitude = level;
++      });
++    }
++  }
++
++  Future<void> _cancelListening({String? message}) async {
++    if (_finishingCapture) return;
++    _finishingCapture = true;
++    _mic.stop();
++    _pcmChunks.clear();
++    if (!mounted) return;
++    setState(() {
++      _state = _VoiceSessionState.idle;
++      _amplitude = 0.0;
++      _speechDetected = false;
++      _statusText = message ?? '';
++    });
++  }
++
++  Future<void> _finishListeningAndSend() async {
++    if (_state != _VoiceSessionState.listening || _finishingCapture) return;
++    _finishingCapture = true;
++    _mic.stop();
++
++    if (_pcmChunks.length < 3200) {
++      _pcmChunks.clear();
++      if (!mounted) return;
++      setState(() {
++        _state = _VoiceSessionState.idle;
++        _amplitude = 0.0;
++        _statusText = 'Tap Talk and speak clearly';
++      });
++      return;
++    }
++
++    final pcmBytes = Uint8List.fromList(_pcmChunks);
++    _pcmChunks.clear();
++    final wavBytes = WavBytes.fromPcm(pcmBytes, sampleRate: 16000, numChannels: 1).asBytes();
++    await _sendVoiceTurn(wavBytes);
++  }
++
++  Future<void> _sendVoiceTurn(Uint8List wavBytes) async {
++    _turnSub?.cancel();
++    _activeHttpClient?.close();
++    final httpClient = http.Client();
++    _activeHttpClient = httpClient;
++
++    if (!mounted) return;
++    setState(() {
++      _state = _VoiceSessionState.thinking;
++      _amplitude = 0.0;
++      _statusText = 'Sending to ${widget.agent.displayName}...';
++      _errorText = null;
++    });
++
++    final runner = widget.voiceTurnRunner ?? ExternalAgentsApi.sendVoiceTurnStream;
++    String? pendingAudioUrl;
++    String pendingAudioCt = 'audio/mpeg';
++    final deltaBuffer = StringBuffer();
++
++    final stream = runner(
++      agentId: widget.agent.id,
++      wavBytes: wavBytes,
++      chatSessionId: _chatSessionId,
++      client: httpClient,
++    );
++
++    _turnSub = stream.listen(
++      (event) {
++        if (!mounted) return;
++        switch (event.type) {
++          case 'transcript':
++            setState(() {
++              _transcript = event.transcript ?? '';
++              _chatSessionId = event.chatSessionId ?? _chatSessionId;
++              _statusText = 'Thinking...';
++            });
++            break;
++          case 'status':
++          case 'tool':
++            setState(() {
++              _statusText = event.statusText ?? 'Working...';
++            });
++            break;
++          case 'delta':
++            if (event.deltaText != null && event.deltaText!.isNotEmpty) {
++              deltaBuffer.write(event.deltaText);
++              setState(() {
++                _replyText = deltaBuffer.toString();
++              });
++            }
++            break;
++          case 'audio':
++            pendingAudioUrl = event.audioUrl;
++            pendingAudioCt = event.audioContentType ?? 'audio/mpeg';
++            break;
++          case 'delegated':
++            setState(() {
++              _waitingForCallback = true;
++              _replyText = event.replyText ?? _replyText;
++              _statusText = 'Working in background · will notify you';
++            });
++            _startCallbackPolling();
++            break;
++          case 'done':
++            final reply = (event.replyText ?? deltaBuffer.toString()).trim();
++            final audioUrl = event.audioUrl ?? pendingAudioUrl;
++            final audioCt = event.audioContentType ?? pendingAudioCt;
++            if (event.delegated) {
++              _waitingForCallback = true;
++              _startCallbackPolling();
++            }
++            setState(() {
++              _replyText = reply;
++              _chatSessionId = event.chatSessionId ?? _chatSessionId;
++              _statusText = event.delegated ? 'Working in background · will notify you' : '';
++            });
++            widget.messageProvider?.refreshMessages();
++            if (audioUrl != null && audioUrl.isNotEmpty) {
++              unawaited(_fetchAndPlayAudio(audioUrl, audioCt));
++            } else {
++              setState(() {
++                _state = _VoiceSessionState.idle;
++              });
++            }
++            break;
++          case 'error':
++            setState(() {
++              _state = _VoiceSessionState.error;
++              _errorText = event.error ?? 'Voice turn failed';
++              _statusText = '';
++            });
++            break;
++        }
++      },
++      onError: (Object err) {
++        if (!mounted) return;
++        if (_waitingForCallback) return;
++        setState(() {
++          _state = _VoiceSessionState.error;
++          _errorText = err.toString();
++          _statusText = '';
++        });
++      },
++    );
++  }
++
++  void _detachToBackground() {
++    if (_state != _VoiceSessionState.thinking) return;
++    _waitingForCallback = true;
++    _turnSub?.cancel();
++    _turnSub = null;
++    _activeHttpClient?.close();
++    _activeHttpClient = null;
++    _startCallbackPolling();
++    setState(() {
++      _state = _VoiceSessionState.idle;
++      _statusText = 'Working in background · I will let you know when ready';
++    });
++  }
++
++  void _startCallbackPolling() {
++    _callbackPollTimer?.cancel();
++    _callbackPollTicks = 0;
++    _callbackPollTimer = Timer.periodic(widget.callbackPollInterval, (_) {
++      _callbackPollTicks++;
++      if (_callbackPollTicks > 45) {
++        _callbackPollTimer?.cancel();
++        return;
++      }
++      unawaited(_checkPendingCallbacksOnce());
++    });
++  }
++
++  Future<void> _checkPendingCallbacksOnce() async {
++    try {
++      final fetcher = widget.pendingRingsFetcher ?? ExternalAgentsApi.listPendingRings;
++      final rings = await fetcher();
++      if (!mounted) return;
++      for (final ring in rings) {
++        if (ring.agentId == widget.agent.id && ring.isCallbackReady && !_seenRingIds.contains(ring.id)) {
++          _seenRingIds.add(ring.id);
++          _callbackPollTimer?.cancel();
++          setState(() {
++            _waitingForCallback = false;
++            _readyCallback = ring;
++            _replyText = ring.replyText ?? ring.message;
++            _statusText = '${widget.agent.displayName} finished';
++          });
++          widget.messageProvider?.refreshMessages();
++          break;
++        }
++      }
++    } catch (_) {}
++  }
++
++  Future<void> _playReadyCallback(ExternalAgentRing ring) async {
++    final ack = widget.ringAckCallback ?? ExternalAgentsApi.ackRing;
++    unawaited(ack(ring.id, dismiss: false));
++    setState(() {
++      _readyCallback = null;
++      _replyText = ring.replyText ?? ring.message;
++    });
++    if (ring.audioUrl != null && ring.audioUrl!.isNotEmpty) {
++      await _fetchAndPlayAudio(ring.audioUrl!, ring.audioContentType ?? 'audio/mpeg');
++    }
++  }
++
++  Future<void> _dismissReadyCallback(ExternalAgentRing ring) async {
++    final ack = widget.ringAckCallback ?? ExternalAgentsApi.ackRing;
++    unawaited(ack(ring.id, dismiss: true));
++    setState(() {
++      _readyCallback = null;
++    });
++    widget.messageProvider?.refreshMessages();
++  }
++
++  Future<void> _fetchAndPlayAudio(String audioUrl, String contentType) async {
++    if (!mounted) return;
++    setState(() {
++      _state = _VoiceSessionState.speaking;
++      _statusText = 'Speaking...';
++    });
++    try {
++      final fetcher = widget.audioFetcher ?? ExternalAgentsApi.fetchVoiceAudioBytes;
++      final bytes = await fetcher(audioUrl);
++      if (!mounted) return;
++      if (widget.audioPlayerCallback != null) {
++        await widget.audioPlayerCallback!(bytes, contentType);
++      } else {
++        final ext = contentType.toLowerCase().contains('wav') ? 'wav' : 'mp3';
++        final tempDir = await getTemporaryDirectory();
++        final file = File('${tempDir.path}/remind_voice_${DateTime.now().millisecondsSinceEpoch}.$ext');
++        await file.writeAsBytes(bytes, flush: true);
++        final player = _audioPlayer ??= AudioPlayer();
++        await player.setFilePath(file.path);
++        await player.play();
++        if (await file.exists()) {
++          unawaited(file.delete());
++        }
++      }
++    } catch (_) {
++      // Reply text is already visible even if audio playback fails.
++    } finally {
++      if (mounted && _state == _VoiceSessionState.speaking) {
++        setState(() {
++          _state = _VoiceSessionState.idle;
++          if (_statusText == 'Speaking...') _statusText = '';
++        });
++      }
++    }
++  }
++
++  Future<void> _stopAudioPlayback() async {
++    try {
++      await _audioPlayer?.stop();
++    } catch (_) {}
++    if (mounted && _state == _VoiceSessionState.speaking) {
++      setState(() {
++        _state = _VoiceSessionState.idle;
++        _statusText = '';
++      });
++    }
++  }
++
++  @override
++  Widget build(BuildContext context) {
++    final bottomInset = MediaQuery.paddingOf(context).bottom;
++    final accentColor = switch (_state) {
++      _VoiceSessionState.listening => OmiColors.cyber,
++      _VoiceSessionState.thinking => const Color(0xFFFFB74D),
++      _VoiceSessionState.speaking => const Color(0xFF28F5A0),
++      _VoiceSessionState.error => OmiColors.danger,
++      _VoiceSessionState.idle => OmiColors.cyber,
++    };
++
++    return SafeArea(
++      top: false,
++      child: Padding(
++        padding: EdgeInsets.fromLTRB(20, 14, 20, 20 + bottomInset),
++        child: Column(
++          mainAxisSize: MainAxisSize.min,
++          crossAxisAlignment: CrossAxisAlignment.stretch,
++          children: [
++            Row(
++              children: [
++                IconButton(
++                  key: const ValueKey('voice_sheet_close'),
++                  icon: const Icon(Icons.close_rounded),
++                  color: OmiColors.textSecondary,
++                  onPressed: () => Navigator.of(context).pop(),
++                ),
++                Expanded(
++                  child: Row(
++                    mainAxisAlignment: MainAxisAlignment.center,
++                    children: [
++                      ExternalAgentAvatar(agent: widget.agent, size: 22),
++                      const SizedBox(width: 8),
++                      Flexible(
++                        child: Text(
++                          widget.agent.displayName,
++                          maxLines: 1,
++                          overflow: TextOverflow.ellipsis,
++                          style: OmiType.callout.copyWith(fontWeight: FontWeight.w600),
++                        ),
++                      ),
++                    ],
++                  ),
++                ),
++                GestureDetector(
++                  key: const ValueKey('voice_sheet_mode_toggle'),
++                  onTap: _toggleInputMode,
++                  child: Container(
++                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
++                    decoration: BoxDecoration(
++                      color: OmiColors.surface2,
++                      borderRadius: OmiRadius.pillAll,
++                      border: Border.all(color: OmiColors.border),
++                    ),
++                    child: Text(
++                      _inputMode.label,
++                      style: OmiType.caption.copyWith(
++                        color: _inputMode == PhoneVoiceInputMode.handsFreeVad
++                            ? OmiColors.cyber
++                            : OmiColors.textPrimary,
++                        fontWeight: FontWeight.w700,
++                      ),
++                    ),
++                  ),
++                ),
++              ],
++            ),
++            const SizedBox(height: 18),
++            if (_readyCallback != null) ...[
++              _CallbackReadyBanner(
++                ring: _readyCallback!,
++                onPlay: () => _playReadyCallback(_readyCallback!),
++                onReadInChat: () {
++                  unawaited(_dismissReadyCallback(_readyCallback!));
++                  Navigator.of(context).pop();
++                },
++              ),
++              const SizedBox(height: 16),
++            ],
++            Center(
++              child: AnimatedContainer(
++                duration: const Duration(milliseconds: 120),
++                padding: EdgeInsets.all(6 + (_amplitude * 10)),
++                decoration: BoxDecoration(
++                  shape: BoxShape.circle,
++                  border: Border.all(
++                    color: accentColor.withValues(alpha: _state == _VoiceSessionState.idle ? 0.35 : 0.9),
++                    width: 2.5,
++                  ),
++                ),
++                child: ExternalAgentAvatar(agent: widget.agent, size: 78),
++              ),
++            ),
++            const SizedBox(height: 14),
++            if (_statusText.isNotEmpty)
++              Text(
++                _statusText,
++                textAlign: TextAlign.center,
++                style: OmiType.footnote.copyWith(color: accentColor, fontWeight: FontWeight.w600),
++              ),
++            if (_errorText != null)
++              Padding(
++                padding: const EdgeInsets.only(top: 6),
++                child: Text(
++                  _errorText!,
++                  textAlign: TextAlign.center,
++                  style: OmiType.footnote.copyWith(color: OmiColors.danger),
++                ),
++              ),
++            if (_transcript.isNotEmpty)
++              Padding(
++                padding: const EdgeInsets.only(top: 10),
++                child: Text(
++                  '"$_transcript"',
++                  textAlign: TextAlign.center,
++                  maxLines: 2,
++                  overflow: TextOverflow.ellipsis,
++                  style: OmiType.footnote.copyWith(color: OmiColors.textTertiary),
++                ),
++              ),
++            if (_replyText.isNotEmpty)
++              Container(
++                margin: const EdgeInsets.only(top: 12),
++                padding: const EdgeInsets.all(14),
++                constraints: const BoxConstraints(maxHeight: 160),
++                decoration: BoxDecoration(
++                  color: OmiColors.surface2,
++                  borderRadius: BorderRadius.circular(14),
++                  border: Border.all(color: OmiColors.border),
++                ),
++                child: SingleChildScrollView(
++                  child: Text(
++                    _replyText,
++                    style: OmiType.body.copyWith(color: OmiColors.textPrimary),
++                  ),
++                ),
++              ),
++            const SizedBox(height: 20),
++            _buildPrimaryControls(accentColor),
++          ],
++        ),
++      ),
++    );
++  }
++
++  Widget _buildPrimaryControls(Color accentColor) {
++    if (_state == _VoiceSessionState.thinking) {
++      return Row(
++        children: [
++          Expanded(
++            flex: 3,
++            child: OutlinedButton(
++              key: const ValueKey('voice_sheet_detach'),
++              onPressed: _detachToBackground,
++              style: OutlinedButton.styleFrom(
++                foregroundColor: OmiColors.cyber,
++                side: BorderSide(color: OmiColors.cyber),
++                padding: const EdgeInsets.symmetric(vertical: 14),
++                shape: const RoundedRectangleBorder(borderRadius: OmiRadius.pillAll),
++              ),
++              child: const Text('Work in background'),
++            ),
++          ),
++          const SizedBox(width: 10),
++          Expanded(
++            flex: 2,
++            child: OutlinedButton(
++              key: const ValueKey('voice_sheet_cancel'),
++              onPressed: () {
++                _turnSub?.cancel();
++                _activeHttpClient?.close();
++                setState(() {
++                  _state = _VoiceSessionState.idle;
++                  _statusText = '';
++                });
++              },
++              style: OutlinedButton.styleFrom(
++                foregroundColor: OmiColors.textSecondary,
++                side: BorderSide(color: OmiColors.border),
++                padding: const EdgeInsets.symmetric(vertical: 14),
++                shape: const RoundedRectangleBorder(borderRadius: OmiRadius.pillAll),
++              ),
++              child: const Text('Cancel'),
++            ),
++          ),
++        ],
++      );
++    }
++
++    if (_state == _VoiceSessionState.speaking) {
++      return ElevatedButton.icon(
++        key: const ValueKey('voice_sheet_stop_speaking'),
++        onPressed: _stopAudioPlayback,
++        icon: const Icon(Icons.stop_rounded),
++        label: const Text('Stop speaking'),
++        style: ElevatedButton.styleFrom(
++          backgroundColor: OmiColors.surface2,
++          foregroundColor: OmiColors.textPrimary,
++          padding: const EdgeInsets.symmetric(vertical: 14),
++          shape: const RoundedRectangleBorder(borderRadius: OmiRadius.pillAll),
++        ),
++      );
++    }
++
++    if (_inputMode == PhoneVoiceInputMode.walkieTalkie) {
++      return GestureDetector(
++        key: const ValueKey('voice_sheet_hold_button'),
++        onLongPressStart: (_) => unawaited(_startListening()),
++        onLongPressEnd: (_) => unawaited(_finishListeningAndSend()),
++        onTapDown: (_) => unawaited(_startListening()),
++        onTapUp: (_) => unawaited(_finishListeningAndSend()),
++        onTapCancel: () => unawaited(_cancelListening()),
++        child: Container(
++          padding: const EdgeInsets.symmetric(vertical: 16),
++          alignment: Alignment.center,
++          decoration: BoxDecoration(
++            color: _state == _VoiceSessionState.listening
++                ? accentColor.withValues(alpha: 0.22)
++                : OmiColors.surface2,
++            borderRadius: OmiRadius.pillAll,
++            border: Border.all(color: accentColor, width: 1.5),
++          ),
++          child: Text(
++            _state == _VoiceSessionState.listening ? 'Release to send' : 'Hold to talk',
++            style: OmiType.callout.copyWith(color: accentColor, fontWeight: FontWeight.w600),
++          ),
++        ),
++      );
++    }
++
++    final isListening = _state == _VoiceSessionState.listening;
++    return ElevatedButton.icon(
++      key: const ValueKey('voice_sheet_talk_button'),
++      onPressed: () {
++        if (!isListening) {
++          unawaited(_startListening());
++        } else if (_speechDetected) {
++          unawaited(_finishListeningAndSend());
++        } else {
++          unawaited(_cancelListening());
++        }
++      },
++      icon: Icon(isListening ? (_speechDetected ? Icons.send_rounded : Icons.close_rounded) : Icons.mic_rounded),
++      label: Text(isListening ? (_speechDetected ? 'Send now' : 'Cancel') : 'Talk'),
++      style: ElevatedButton.styleFrom(
++        backgroundColor: isListening ? accentColor.withValues(alpha: 0.22) : OmiColors.surface2,
++        foregroundColor: accentColor,
++        side: BorderSide(color: accentColor, width: 1.5),
++        padding: const EdgeInsets.symmetric(vertical: 15),
++        shape: const RoundedRectangleBorder(borderRadius: OmiRadius.pillAll),
++      ),
++    );
++  }
++}
++
++class _CallbackReadyBanner extends StatelessWidget {
++  const _CallbackReadyBanner({
++    required this.ring,
++    required this.onPlay,
++    required this.onReadInChat,
++  });
++
++  final ExternalAgentRing ring;
++  final VoidCallback onPlay;
++  final VoidCallback onReadInChat;
++
++  @override
++  Widget build(BuildContext context) {
++    return Container(
++      key: const ValueKey('voice_sheet_callback_banner'),
++      padding: const EdgeInsets.all(12),
++      decoration: BoxDecoration(
++        color: OmiColors.surface2,
++        borderRadius: BorderRadius.circular(14),
++        border: Border.all(color: const Color(0xFF28F5A0).withValues(alpha: 0.7)),
++      ),
++      child: Column(
++        crossAxisAlignment: CrossAxisAlignment.stretch,
++        children: [
++          Text(
++            ring.title,
++            style: OmiType.footnote.copyWith(
++              color: const Color(0xFF28F5A0),
++              fontWeight: FontWeight.w700,
++            ),
++          ),
++          const SizedBox(height: 4),
++          Text(
++            ring.message,
++            maxLines: 2,
++            overflow: TextOverflow.ellipsis,
++            style: OmiType.footnote.copyWith(color: OmiColors.textPrimary),
++          ),
++          const SizedBox(height: 10),
++          Row(
++            children: [
++              Expanded(
++                child: ElevatedButton.icon(
++                  key: const ValueKey('voice_sheet_callback_play'),
++                  onPressed: onPlay,
++                  icon: const Icon(Icons.volume_up_rounded, size: 18),
++                  label: const Text('Play voice'),
++                  style: ElevatedButton.styleFrom(
++                    backgroundColor: const Color(0xFF28F5A0).withValues(alpha: 0.18),
++                    foregroundColor: const Color(0xFF28F5A0),
++                    padding: const EdgeInsets.symmetric(vertical: 8),
++                  ),
++                ),
++              ),
++              const SizedBox(width: 8),
++              OutlinedButton(
++                key: const ValueKey('voice_sheet_callback_chat'),
++                onPressed: onReadInChat,
++                style: OutlinedButton.styleFrom(
++                  foregroundColor: OmiColors.textSecondary,
++                  side: BorderSide(color: OmiColors.border),
++                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
++                ),
++                child: const Text('Read in chat'),
++              ),
++            ],
++          ),
++        ],
++      ),
++    );
++  }
++}
+diff --git a/app/lib/pages/chat/widgets/chat_chrome.dart b/app/lib/pages/chat/widgets/chat_chrome.dart
+index b957b2a..1336198 100644
+--- a/app/lib/pages/chat/widgets/chat_chrome.dart
++++ b/app/lib/pages/chat/widgets/chat_chrome.dart
+@@ -4,6 +4,7 @@ import 'package:collection/collection.dart';
+ import 'package:provider/provider.dart';
+ import 'package:omi/env/env.dart';
+ import 'package:omi/pages/chat/chat_route.dart';
++import 'package:omi/pages/chat/external_agent_voice_sheet.dart';
+ import 'package:omi/pages/chat/widgets/chat_apps_drawer.dart';
+ import 'package:omi/providers/app_provider.dart';
+ import 'package:omi/providers/external_agents_provider.dart';
+@@ -61,8 +62,29 @@ class ChatHeader extends StatelessWidget implements PreferredSizeWidget {
+                     ),
+                   ),
+       ),
+-      // Balance the close control so the dismissal handle stays centered without a history button.
+-      actions: const [SizedBox(width: kToolbarHeight)],
++      actions: [
++        if (showAgentSwitcher && activeAgent != null)
++          SizedBox(
++            width: kToolbarHeight,
++            child: Center(
++              child: IconButton(
++                key: const ValueKey('chat_voice_mode_button'),
++                tooltip: 'Voice mode',
++                icon: Icon(Icons.graphic_eq_rounded, color: OmiColors.cyber, size: 22),
++                onPressed: () {
++                  OmiHaptics.selection();
++                  showExternalAgentVoiceSheet(
++                    context,
++                    agent: activeAgent,
++                    messageProvider: provider,
++                  );
++                },
++              ),
++            ),
++          )
++        else
++          const SizedBox(width: kToolbarHeight),
++      ],
+       bottom: provider.isLoadingMessages
+           ? PreferredSize(
+               preferredSize: const Size.fromHeight(32),
+diff --git a/app/test/widgets/external_agent_voice_test.dart b/app/test/widgets/external_agent_voice_test.dart
+new file mode 100644
+index 0000000..7a5efbc
+--- /dev/null
++++ b/app/test/widgets/external_agent_voice_test.dart
+@@ -0,0 +1,210 @@
++import 'dart:async';
++import 'dart:typed_data';
++
++import 'package:flutter/material.dart';
++import 'package:flutter_test/flutter_test.dart';
++import 'package:http/http.dart' as http;
++
++import 'package:omi/backend/schema/external_agent.dart';
++import 'package:omi/pages/chat/external_agent_voice_sheet.dart';
++import 'package:omi/services/services.dart';
++
++class _FakeMicRecorder implements IMicRecorderService {
++  Function(Uint8List bytes)? onBytes;
++  bool started = false;
++  bool stopped = false;
++
++  @override
++  Future<void> start({
++    required Function(Uint8List bytes) onByteReceived,
++    Function()? onRecording,
++    Function()? onStop,
++    Function()? onInitializing,
++    Function()? onStalled,
++    Function(bool began)? onInterruption,
++  }) async {
++    started = true;
++    stopped = false;
++    onBytes = onByteReceived;
++    onRecording?.call();
++  }
++
++  @override
++  Future<void> startBatch({
++    Function()? onStop,
++    Function(bool began)? onInterruption,
++    Function()? onBatchStalled,
++    Function(String code, String message)? onError,
++  }) async {}
++
++  @override
++  void stop() {
++    stopped = true;
++    started = false;
++  }
++
++  @override
++  void probeStallAfterForeground() {}
++
++  void pushLoudSpeechPcm({int bytesLength = 6400}) {
++    final buf = ByteData(bytesLength);
++    for (int i = 0; i < bytesLength - 1; i += 2) {
++      buf.setInt16(i, 12000, Endian.little);
++    }
++    onBytes?.call(buf.buffer.asUint8List());
++  }
++}
++
++void main() {
++  const gaia = ExternalAgent(
++    id: 'agent_gaia',
++    name: 'Gaia',
++    adapter: ExternalAgentAdapter.remindAgent,
++    endpointUrl: 'https://agent.example.test',
++    isDefault: true,
++    threadMode: ExternalAgentThreadMode.dedicated,
++  );
++
++  test('PhoneVoiceVadDetector detects speech and auto-sends after trailing silence', () {
++    final vad = PhoneVoiceVadDetector(
++      minSpeechMs: 180,
++      trailingSilenceMs: 1200,
++      noSpeechTimeoutMs: 6000,
++      minTotalDurationMs: 600,
++    );
++    var t = 0;
++    for (int i = 0; i < 6; i++) {
++      t += 50;
++      expect(vad.onFrame(0.02, t), PhoneVoiceVadDecision.continueListening);
++    }
++    expect(vad.hasDetectedSpeech, isFalse);
++
++    for (int i = 0; i < 10; i++) {
++      t += 50;
++      expect(vad.onFrame(0.30, t), PhoneVoiceVadDecision.continueListening);
++    }
++    expect(vad.hasDetectedSpeech, isTrue);
++
++    for (int i = 0; i < 23; i++) {
++      t += 50;
++      expect(vad.onFrame(0.02, t), PhoneVoiceVadDecision.continueListening);
++    }
++    t += 50;
++    expect(vad.onFrame(0.02, t), PhoneVoiceVadDecision.autoSend);
++  });
++
++  testWidgets('ExternalAgentVoiceSheet toggles AUTO/HOLD and plays live voice reply', (tester) async {
++    final mic = _FakeMicRecorder();
++    var playedAudioBytes = 0;
++
++    await tester.pumpWidget(
++      MaterialApp(
++        home: Scaffold(
++          body: ExternalAgentVoiceSheet(
++            agent: gaia,
++            micOverride: mic,
++            pendingRingsFetcher: () async => const [],
++            voiceTurnRunner: ({
++              required String agentId,
++              required Uint8List wavBytes,
++              String? chatSessionId,
++              http.Client? client,
++            }) {
++              expect(agentId, 'agent_gaia');
++              expect(wavBytes.length, greaterThan(44));
++              return Stream<ExternalAgentVoiceTurnEvent>.fromIterable(const [
++                ExternalAgentVoiceTurnEvent(type: 'transcript', transcript: 'What is on my calendar?'),
++                ExternalAgentVoiceTurnEvent(type: 'audio', audioUrl: '/v1/external-agents/agent_gaia/voice-audio/1'),
++                ExternalAgentVoiceTurnEvent(
++                  type: 'done',
++                  transcript: 'What is on my calendar?',
++                  replyText: 'You have a 2 PM design review.',
++                  audioUrl: '/v1/external-agents/agent_gaia/voice-audio/1',
++                ),
++              ]);
++            },
++            audioFetcher: (_) async => Uint8List.fromList([1, 2, 3, 4]),
++            audioPlayerCallback: (bytes, _) async {
++              playedAudioBytes = bytes.length;
++            },
++          ),
++        ),
++      ),
++    );
++    await tester.pumpAndSettle();
++
++    expect(find.text('AUTO'), findsOneWidget);
++    expect(find.text('Talk'), findsOneWidget);
++
++    await tester.tap(find.byKey(const ValueKey('voice_sheet_mode_toggle')));
++    await tester.pump();
++    expect(find.text('HOLD'), findsOneWidget);
++    expect(find.text('Hold to talk'), findsOneWidget);
++
++    await tester.tap(find.byKey(const ValueKey('voice_sheet_mode_toggle')));
++    await tester.pump();
++    expect(find.text('AUTO'), findsOneWidget);
++
++    await tester.tap(find.byKey(const ValueKey('voice_sheet_talk_button')));
++    await tester.pump();
++    expect(mic.started, isTrue);
++
++    mic.pushLoudSpeechPcm();
++    await tester.pump(const Duration(milliseconds: 250));
++    mic.pushLoudSpeechPcm();
++    await tester.pump();
++
++    await tester.tap(find.byKey(const ValueKey('voice_sheet_talk_button')));
++    await tester.pumpAndSettle();
++
++    expect(find.text('"What is on my calendar?"'), findsOneWidget);
++    expect(find.text('You have a 2 PM design review.'), findsOneWidget);
++    expect(playedAudioBytes, 4);
++  });
++
++  testWidgets('ExternalAgentVoiceSheet shows callback_ready banner and plays audio on tap', (tester) async {
++    var ackedId = '';
++    var playedCallback = false;
++    const callbackRing = ExternalAgentRing(
++      id: 'ring_cb_1',
++      agentId: 'agent_gaia',
++      agentName: 'Gaia',
++      reason: 'callback_ready',
++      title: 'Gaia is ready',
++      message: 'Research finished with 3 options.',
++      audioUrl: '/v1/external-agents/agent_gaia/voice-audio/cb1',
++      audioContentType: 'audio/mpeg',
++      replyText: 'Research finished with 3 options ready to review.',
++    );
++
++    await tester.pumpWidget(
++      MaterialApp(
++        home: Scaffold(
++          body: ExternalAgentVoiceSheet(
++            agent: gaia,
++            micOverride: _FakeMicRecorder(),
++            pendingRingsFetcher: () async => [callbackRing],
++            ringAckCallback: (id, {bool dismiss = false}) async {
++              ackedId = id;
++            },
++            audioFetcher: (_) async => Uint8List.fromList([9, 8, 7]),
++            audioPlayerCallback: (_, __) async {
++              playedCallback = true;
++            },
++          ),
++        ),
++      ),
++    );
++    await tester.pumpAndSettle();
++
++    expect(find.byKey(const ValueKey('voice_sheet_callback_banner')), findsOneWidget);
++    expect(find.text('Gaia is ready'), findsOneWidget);
++
++    await tester.tap(find.byKey(const ValueKey('voice_sheet_callback_play')));
++    await tester.pumpAndSettle();
++
++    expect(ackedId, 'ring_cb_1');
++    expect(playedCallback, isTrue);
++    expect(find.text('Research finished with 3 options ready to review.'), findsOneWidget);
++  });
++}

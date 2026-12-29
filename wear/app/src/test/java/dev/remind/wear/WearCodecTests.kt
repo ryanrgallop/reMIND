@@ -411,4 +411,67 @@ class WearCodecTests {
         assertEquals(CodecInputMode.WALKIE_TALKIE, CodecInputMode.HANDS_FREE_VAD.toggled())
         assertEquals(CodecInputMode.HANDS_FREE_VAD, CodecInputMode.WALKIE_TALKIE.toggled())
     }
+
+    @Test
+    fun callbackReadyRingParsesAudioFieldsAndAnswerPayload() {
+        val raw = """
+            {
+              "id":"ring_cb_1",
+              "agentId":"agent_gaia",
+              "agentName":"Gaia",
+              "reason":"callback_ready",
+              "title":"Gaia is ready",
+              "message":"Found two meetings tomorrow.",
+              "audioUrl":"/v1/external-agents/agent_gaia/voice-audio/abc",
+              "audioContentType":"audio/mpeg",
+              "chatSessionId":"sess_1",
+              "messageId":"msg_1",
+              "replyText":"You have two meetings tomorrow at 9 AM and 2 PM."
+            }
+        """.trimIndent()
+
+        val ring = CodecApprovalParser.parseRingJson(raw)
+        assertNotNull(ring)
+        assertTrue(ring!!.isCallbackReady)
+        assertEquals("/v1/external-agents/agent_gaia/voice-audio/abc", ring.audioUrl)
+        assertEquals("audio/mpeg", ring.audioContentType)
+        assertEquals("sess_1", ring.chatSessionId)
+        assertEquals("msg_1", ring.messageId)
+        assertEquals("You have two meetings tomorrow at 9 AM and 2 PM.", ring.replyText)
+
+        val answerPayload = JSONObject(CodecApprovalParser.buildRingAnswerPayload(ring))
+        assertEquals("ring_cb_1", answerPayload.getString("ringId"))
+        assertEquals("agent_gaia", answerPayload.getString("agentId"))
+        assertEquals("/v1/external-agents/agent_gaia/voice-audio/abc", answerPayload.getString("audioUrl"))
+
+        val detachPayload = JSONObject(CodecApprovalParser.buildTurnDetachPayload("turn_9", "agent_gaia"))
+        assertEquals("turn_9", detachPayload.getString("turnId"))
+        assertEquals("agent_gaia", detachPayload.getString("agentId"))
+    }
+
+    @Test
+    fun delegatedTurnEventSetsBackgroundStatusWhenNoAudio() {
+        val agent = CodecAgent(id = "agent_gaia", name = "Gaia", isDefault = true)
+        val initial = CodecUiState(
+            agents = listOf(agent),
+            selectedAgentId = agent.id,
+            turnState = CodecTurnState.THINKING,
+            activeTurnId = "turn_bg",
+        )
+        val next = CodecTurnReducer.applyTurnEvent(
+            initial,
+            CodecTurnEvent(
+                turnId = "turn_bg",
+                agentId = agent.id,
+                event = "done",
+                replyText = "Still checking — I'll ring you.",
+                hasAudio = false,
+                delegated = true,
+                jobId = "job_123",
+            ),
+        )
+        assertEquals(CodecTurnState.IDLE, next.turnState)
+        assertEquals("Working in background", next.statusText)
+        assertEquals("Still checking — I'll ring you.", next.captionText)
+    }
 }

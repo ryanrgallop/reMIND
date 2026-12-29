@@ -37,10 +37,12 @@ object WearCodecBridge {
     const val PATH_CODEC_TURN_AUDIO_PREFIX = "/remind/codec/turn-audio/"
     const val PATH_CODEC_TURN_EVENT = "/remind/codec/turn-event"
     const val PATH_CODEC_TURN_CANCEL = "/remind/codec/turn-cancel"
+    const val PATH_CODEC_TURN_DETACH = "/remind/codec/turn-detach"
     const val PATH_CODEC_REPLY_AUDIO_PREFIX = "/remind/codec/reply-audio/"
     const val PATH_CODEC_APPROVALS_DATA = "/remind/codec/approvals"
     const val PATH_CODEC_RING = "/remind/codec/ring"
     const val PATH_CODEC_RING_ACK = "/remind/codec/ring-ack"
+    const val PATH_CODEC_RING_ANSWER = "/remind/codec/ring-answer"
     const val PATH_CODEC_APPROVAL_DECISION = "/remind/codec/approval-decision"
     const val PATH_CODEC_APPROVAL_RESULT = "/remind/codec/approval-result"
 
@@ -259,8 +261,40 @@ object WearCodecBridge {
         WearCodecStore.resetToIdle(clearCaption = false)
     }
 
+    fun detachActiveTurn(context: Context) {
+        val appContext = context.applicationContext
+        val current = WearCodecStore.state.value
+        val prevTurnId = current.activeTurnId
+        val agentId = current.activeAgent?.id ?: current.selectedAgentId.orEmpty()
+        turnTimeoutJob?.cancel()
+        turnTimeoutJob = null
+        activeRecorder?.cancel()
+        activeRecorder = null
+        activePlayer?.stop()
+        releasePassiveGate()
+        WearCodecStore.detachToBackground()
+        if (prevTurnId != null) {
+            scope.launch {
+                val phone = WearSyncManager.refreshPhoneConnection(appContext) ?: return@launch
+                val payload = CodecApprovalParser.buildTurnDetachPayload(prevTurnId, agentId)
+                    .toByteArray(Charsets.UTF_8)
+                try {
+                    Wearable.getMessageClient(appContext)
+                        .sendMessage(phone.id, PATH_CODEC_TURN_DETACH, payload)
+                        .await()
+                } catch (_: Throwable) {
+                }
+            }
+        }
+    }
+
     fun onCodecScreenClosed(context: Context) {
         val appContext = context.applicationContext
+        val state = WearCodecStore.state.value
+        if (state.turnState == CodecTurnState.THINKING || state.turnState == CodecTurnState.CONNECTING) {
+            detachActiveTurn(appContext)
+            return
+        }
         stopPlaybackAndCancelInternal(appContext, notifyPhone = true)
         WearCodecStore.resetToIdle(clearCaption = false)
     }
@@ -469,6 +503,44 @@ object WearCodecBridge {
                     .await()
             } catch (t: Throwable) {
                 Log.w(TAG, "Failed sending ring ack ($ringId): ${t.message}")
+            }
+        }
+    }
+
+    fun answerCallbackRing(context: Context, ring: CodecRingAlert) {
+        val appContext = context.applicationContext
+        WearCodecRingNotifier.cancelRingNotification(appContext)
+        if (!CodecRosterParser.isValidId(ring.id)) {
+            WearCodecStore.dismissRing(ring.id)
+            return
+        }
+        stopPlaybackAndCancelInternal(appContext, notifyPhone = false)
+        val turnId = "ring_${ring.id}"
+        val passivePaused = acquirePassiveGate()
+        val caption = ring.replyText.ifEmpty { ring.message }
+        WearCodecStore.beginAwaitingRingAudio(
+            turnId = turnId,
+            agentId = ring.agentId,
+            caption = caption,
+            passivePaused = passivePaused,
+        )
+        startTurnTimeout(turnId)
+        val payload = CodecApprovalParser.buildRingAnswerPayload(ring).toByteArray(Charsets.UTF_8)
+        scope.launch {
+            val phone = WearSyncManager.refreshPhoneConnection(appContext)
+            if (phone == null) {
+                releasePassiveGate()
+                WearCodecStore.onTurnError(turnId, "Phone not connected")
+                return@launch
+            }
+            try {
+                Wearable.getMessageClient(appContext)
+                    .sendMessage(phone.id, PATH_CODEC_RING_ANSWER, payload)
+                    .await()
+            } catch (t: Throwable) {
+                Log.w(TAG, "Failed sending callback ring answer (${ring.id}): ${t.message}")
+                releasePassiveGate()
+                WearCodecStore.onTurnError(turnId, "Could not reach phone")
             }
         }
     }

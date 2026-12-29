@@ -1,0 +1,1640 @@
+diff --git a/backend/database/approval_queue.py b/backend/database/approval_queue.py
+index 8cdd57a..363a3de 100644
+--- a/backend/database/approval_queue.py
++++ b/backend/database/approval_queue.py
+@@ -120,6 +120,11 @@ def _doc_to_ring(uid: str, doc_id: str, data: dict[str, Any]) -> AgentRingRecord
+         title=str(data.get('title') or ''),
+         message=str(data.get('message') or ''),
+         approval_id=data.get('approval_id'),
++        audio_url=data.get('audio_url'),
++        audio_content_type=data.get('audio_content_type'),
++        chat_session_id=data.get('chat_session_id'),
++        message_id=data.get('message_id'),
++        reply_text=data.get('reply_text'),
+         priority=data.get('priority', 'normal'),
+         status=data.get('status', 'pending'),
+         created_at=_coerce_datetime(data.get('created_at')),
+@@ -303,6 +308,11 @@ def create_agent_ring(
+     title: str,
+     message: str,
+     approval_id: Optional[str] = None,
++    audio_url: Optional[str] = None,
++    audio_content_type: Optional[str] = None,
++    chat_session_id: Optional[str] = None,
++    message_id: Optional[str] = None,
++    reply_text: Optional[str] = None,
+     priority: AgentRingPriority = 'normal',
+     ttl_seconds: int = DEFAULT_RING_TTL_SECONDS,
+     now: Optional[datetime] = None,
+@@ -320,6 +330,17 @@ def create_agent_ring(
+         title=title.strip()[:120],
+         message=message.strip()[:400],
+         approval_id=approval_id,
++        audio_url=audio_url.strip()[:512] if isinstance(audio_url, str) and audio_url.strip() else None,
++        audio_content_type=(
++            audio_content_type.strip()[:80]
++            if isinstance(audio_content_type, str) and audio_content_type.strip()
++            else None
++        ),
++        chat_session_id=(
++            chat_session_id.strip()[:120] if isinstance(chat_session_id, str) and chat_session_id.strip() else None
++        ),
++        message_id=message_id.strip()[:120] if isinstance(message_id, str) and message_id.strip() else None,
++        reply_text=reply_text.strip()[:600] if isinstance(reply_text, str) and reply_text.strip() else None,
+         priority=priority,
+         status='pending',
+         created_at=created_at,
+diff --git a/backend/models/approval_queue.py b/backend/models/approval_queue.py
+index 364fc75..6332785 100644
+--- a/backend/models/approval_queue.py
++++ b/backend/models/approval_queue.py
+@@ -12,7 +12,7 @@ ApprovalStatus = Literal['pending', 'approved', 'denied', 'expired', 'failed']
+ ApprovalDecision = Literal['allow_once', 'deny']
+ ApprovalSurface = Literal['watch', 'phone', 'api']
+ 
+-AgentRingReason = Literal['completed_work', 'approval_pending', 'alert']
++AgentRingReason = Literal['completed_work', 'approval_pending', 'alert', 'callback_ready']
+ AgentRingPriority = Literal['normal', 'urgent']
+ AgentRingStatus = Literal['pending', 'acked', 'dismissed', 'expired']
+ 
+@@ -185,6 +185,11 @@ class AgentRingCreate(BaseModel):
+     approval_id: Optional[str] = None
+     priority: AgentRingPriority = 'normal'
+     ttl_seconds: int = Field(default=DEFAULT_RING_TTL_SECONDS, ge=MIN_RING_TTL_SECONDS, le=MAX_RING_TTL_SECONDS)
++    audio_url: Optional[str] = None
++    audio_content_type: Optional[str] = None
++    chat_session_id: Optional[str] = None
++    message_id: Optional[str] = None
++    reply_text: Optional[str] = None
+ 
+     @field_validator('title')
+     @classmethod
+@@ -202,7 +207,7 @@ class AgentRingCreate(BaseModel):
+             raise ValueError('message cannot be empty')
+         return cleaned[:400]
+ 
+-    @field_validator('approval_id')
++    @field_validator('approval_id', 'chat_session_id', 'message_id', 'audio_content_type')
+     @classmethod
+     def _clean_approval_id(cls, value: Optional[str]) -> Optional[str]:
+         if value is None:
+@@ -210,6 +215,26 @@ class AgentRingCreate(BaseModel):
+         cleaned = value.strip()
+         return cleaned[:120] if cleaned else None
+ 
++    @field_validator('audio_url')
++    @classmethod
++    def _clean_audio_url(cls, value: Optional[str]) -> Optional[str]:
++        if value is None:
++            return None
++        cleaned = value.strip()
++        if not cleaned:
++            return None
++        if cleaned.startswith('/'):
++            return cleaned[:512]
++        return validate_external_agent_url(cleaned, field_name='audio_url', strip_trailing_slash=False)
++
++    @field_validator('reply_text')
++    @classmethod
++    def _clean_reply_text(cls, value: Optional[str]) -> Optional[str]:
++        if value is None:
++            return None
++        cleaned = value.strip()
++        return cleaned[:600] if cleaned else None
++
+ 
+ class AgentRingAckRequest(BaseModel):
+     status: Literal['acked', 'dismissed'] = 'acked'
+@@ -224,6 +249,11 @@ class AgentRingRecord(BaseModel):
+     title: str
+     message: str
+     approval_id: Optional[str] = None
++    audio_url: Optional[str] = None
++    audio_content_type: Optional[str] = None
++    chat_session_id: Optional[str] = None
++    message_id: Optional[str] = None
++    reply_text: Optional[str] = None
+     priority: AgentRingPriority = 'normal'
+     status: AgentRingStatus = 'pending'
+     created_at: datetime
+@@ -239,6 +269,11 @@ class AgentRingResponse(BaseModel):
+     title: str
+     message: str
+     approval_id: Optional[str] = None
++    audio_url: Optional[str] = None
++    audio_content_type: Optional[str] = None
++    chat_session_id: Optional[str] = None
++    message_id: Optional[str] = None
++    reply_text: Optional[str] = None
+     priority: AgentRingPriority
+     status: AgentRingStatus
+     created_at: datetime
+@@ -255,6 +290,11 @@ class AgentRingResponse(BaseModel):
+             title=record.title,
+             message=record.message,
+             approval_id=record.approval_id,
++            audio_url=record.audio_url,
++            audio_content_type=record.audio_content_type,
++            chat_session_id=record.chat_session_id,
++            message_id=record.message_id,
++            reply_text=record.reply_text,
+             priority=record.priority,
+             status=record.status,
+             created_at=record.created_at,
+diff --git a/backend/models/external_agent.py b/backend/models/external_agent.py
+index 7905292..c68511f 100644
+--- a/backend/models/external_agent.py
++++ b/backend/models/external_agent.py
+@@ -229,6 +229,12 @@ class ExternalAgentTestResult(BaseModel):
+ 
+ 
+ ExternalAgentTtsSource = Literal['adapter_native', 'remind_agent_voice', 'remind_default_voice']
++ExternalAgentVoiceRoutingMode = Literal[
++    'frontdesk_reply',
++    'live_agent',
++    'frontdesk_delegate',
++    'detached_timeout',
++]
+ 
+ 
+ class ExternalAgentVoiceTurnResponse(BaseModel):
+@@ -236,9 +242,12 @@ class ExternalAgentVoiceTurnResponse(BaseModel):
+     chat_session_id: str
+     external_thread_id: Optional[str] = None
+     user_message_id: str
+-    ai_message_id: str
++    ai_message_id: str = ''
+     transcript: str
+     reply_text: str
++    delegated: bool = False
++    job_id: Optional[str] = None
++    routing_mode: Optional[ExternalAgentVoiceRoutingMode] = None
+     audio_url: Optional[str] = None
+     audio_base64: Optional[str] = None
+     audio_content_type: Optional[str] = None
+diff --git a/backend/routers/approvals.py b/backend/routers/approvals.py
+index ddc7fd8..fe94000 100644
+--- a/backend/routers/approvals.py
++++ b/backend/routers/approvals.py
+@@ -176,6 +176,11 @@ async def ring_external_agent_watch_endpoint(
+             title=body.title,
+             message=body.message,
+             approval_id=body.approval_id,
++            audio_url=body.audio_url,
++            audio_content_type=body.audio_content_type,
++            chat_session_id=body.chat_session_id,
++            message_id=body.message_id,
++            reply_text=body.reply_text,
+             priority=body.priority,
+             ttl_seconds=body.ttl_seconds,
+         ),
+diff --git a/backend/routers/external_agents.py b/backend/routers/external_agents.py
+index 27fd45d..4120ecd 100644
+--- a/backend/routers/external_agents.py
++++ b/backend/routers/external_agents.py
+@@ -34,8 +34,10 @@ from models.external_agent import (
+     ExternalAgentVoiceTurnResponse,
+     validate_external_agent_url,
+ )
++from utils.approval_queue import create_and_notify_ring
+ from utils.chat import resolve_voice_message_language, transcribe_pcm_bytes
+ from utils.chat_turn import (
++    _load_mirrored_openai_history,
+     enqueue_turn_approval_event,
+     finalize_external_agent_turn,
+     normalize_thread_mode,
+@@ -50,6 +52,16 @@ from utils.external_agents import (
+     safe_error_for_chat,
+     synthesize_external_agent_speech,
+ )
++from utils.external_agents.voice_frontdesk import (
++    DEFAULT_DELEGATE_ACK,
++    DEFAULT_TIMEOUT_DETACH_ACK,
++    FrontdeskDecision,
++    format_ring_preview,
++    frontdesk_decide,
++    is_frontdesk_enabled,
++    resolve_detach_seconds,
++    summarize_for_spoken_callback,
++)
+ from utils.stt.outcomes import TranscriptionFailure
+ 
+ logger = logging.getLogger(__name__)
+@@ -66,6 +78,7 @@ _MAX_MANIFEST_BYTES = 256 * 1024
+ _MAX_AVATAR_BYTES = 5 * 1024 * 1024
+ _MAX_VOICE_TURN_AUDIO_BYTES = 25 * 1024 * 1024
+ _DEFAULT_VOICE_AUDIO_TTL_SECONDS = 300.0
++_DEFAULT_CALLBACK_AUDIO_TTL_SECONDS = 1800.0
+ _AVATAR_SIZE = (240, 240)
+ 
+ 
+@@ -96,6 +109,12 @@ _VOICE_AUDIO_CACHE: TTLCache[tuple[str, str, str], tuple[bytes, str]] = TTLCache
+     maxsize=128,
+     ttl=_float_env('EXTERNAL_AGENT_VOICE_AUDIO_TTL_SECONDS', _DEFAULT_VOICE_AUDIO_TTL_SECONDS),
+ )
++_CALLBACK_AUDIO_CACHE: TTLCache[tuple[str, str, str], tuple[bytes, str]] = TTLCache(
++    maxsize=256,
++    ttl=_float_env('EXTERNAL_AGENT_CALLBACK_AUDIO_TTL_SECONDS', _DEFAULT_CALLBACK_AUDIO_TTL_SECONDS),
++)
++
++_BACKGROUND_VOICE_TASKS: set[asyncio.Task[Any]] = set()
+ 
+ 
+ def clear_external_agent_caches() -> None:
+@@ -105,6 +124,7 @@ def clear_external_agent_caches() -> None:
+         _AVATAR_CACHE.clear()
+     with _VOICE_AUDIO_CACHE_LOCK:
+         _VOICE_AUDIO_CACHE.clear()
++        _CALLBACK_AUDIO_CACHE.clear()
+ 
+ 
+ def invalidate_agent_caches(uid: str, agent_id: str) -> None:
+@@ -117,6 +137,8 @@ def invalidate_agent_caches(uid: str, agent_id: str) -> None:
+     with _VOICE_AUDIO_CACHE_LOCK:
+         for key in [k for k in _VOICE_AUDIO_CACHE.keys() if k[0] == uid and k[1] == agent_id]:
+             _VOICE_AUDIO_CACHE.pop(key, None)
++        for key in [k for k in _CALLBACK_AUDIO_CACHE.keys() if k[0] == uid and k[1] == agent_id]:
++            _CALLBACK_AUDIO_CACHE.pop(key, None)
+ 
+ 
+ def _auth_fingerprint(encrypted_header: Optional[str]) -> str:
+@@ -694,21 +716,226 @@ def _sse_event(event: str, payload: dict[str, Any]) -> str:
+     return f"event: {event}\ndata: {json.dumps(payload, separators=(',', ':'))}\n\n"
+ 
+ 
+-def _store_voice_audio(uid: str, agent_id: str, audio_bytes: bytes, content_type: str) -> str:
++def _store_voice_audio(
++    uid: str,
++    agent_id: str,
++    audio_bytes: bytes,
++    content_type: str,
++    *,
++    persistent_callback: bool = False,
++) -> str:
+     audio_id = str(uuid.uuid4())
+     with _VOICE_AUDIO_CACHE_LOCK:
+-        _VOICE_AUDIO_CACHE[(uid, agent_id, audio_id)] = (audio_bytes, content_type)
++        cache = _CALLBACK_AUDIO_CACHE if persistent_callback else _VOICE_AUDIO_CACHE
++        cache[(uid, agent_id, audio_id)] = (audio_bytes, content_type)
+     return f'/v1/external-agents/{agent_id}/voice-audio/{audio_id}'
+ 
+ 
++def _spawn_background_voice_task(coro: Any) -> asyncio.Task[Any]:
++    task = asyncio.create_task(coro)
++    _BACKGROUND_VOICE_TASKS.add(task)
++
++    def _on_done(done_task: asyncio.Task[Any]) -> None:
++        _BACKGROUND_VOICE_TASKS.discard(done_task)
++        if not done_task.cancelled():
++            exc = done_task.exception()
++            if exc is not None:
++                logger.warning('Background voice task failed: %s', type(exc).__name__)
++
++    task.add_done_callback(_on_done)
++    return task
++
++
++def _parse_optional_bool_flag(raw: Optional[str]) -> Optional[bool]:
++    if raw is None or not raw.strip():
++        return None
++    cleaned = raw.strip().lower()
++    if cleaned in {'1', 'true', 'yes', 'on'}:
++        return True
++    if cleaned in {'0', 'false', 'no', 'off'}:
++        return False
++    return None
++
++
++def _parse_optional_float_param(
++    raw: Optional[str],
++    *,
++    minimum: float,
++    maximum: float,
++    name: str,
++) -> Optional[float]:
++    if raw is None or not raw.strip():
++        return None
++    try:
++        value = float(raw.strip())
++    except ValueError as exc:
++        raise HTTPException(status_code=422, detail=f'{name} must be a number') from exc
++    if value < minimum or value > maximum:
++        raise HTTPException(status_code=422, detail=f'{name} must be between {minimum} and {maximum}')
++    return value
++
++
++def _start_voice_stream_producer(
++    uid: str,
++    ctx: Any,
++    adapter: Any,
++) -> tuple[asyncio.Queue[tuple[str, Any]], asyncio.Task[Any]]:
++    event_queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
++
++    async def _pump() -> None:
++        try:
++            async for event in stream_external_agent_turn_events(
++                uid,
++                ctx,
++                platform='voice_turn',
++                adapter=adapter,
++            ):
++                await event_queue.put(('event', event))
++            await event_queue.put(('eof', None))
++        except asyncio.CancelledError:
++            raise
++        except Exception as exc:
++            await event_queue.put(('error', exc))
++
++    return event_queue, _spawn_background_voice_task(_pump())
++
++
++async def _finalize_background_voice_job(
++    uid: str,
++    record: ExternalAgentRecord,
++    ctx: Any,
++    adapter: Any,
++    discovered: ExternalAgentDiscoveredMetadata,
++    *,
++    voice_id: Optional[str],
++    tts_format: str,
++    job_id: str,
++    event_queue: asyncio.Queue[tuple[str, Any]],
++    producer_task: asyncio.Task[Any],
++    initial_accumulated: Optional[list[str]] = None,
++    initial_final_text: Optional[str] = None,
++    initial_thread_id: Optional[str] = None,
++) -> None:
++    accumulated = list(initial_accumulated or [])
++    final_text = initial_final_text
++    returned_thread_id = initial_thread_id
++    try:
++        while True:
++            kind, payload = await event_queue.get()
++            if kind == 'eof':
++                break
++            if kind == 'error':
++                raise payload
++            event = payload
++            if event.type == 'approval_request':
++                await run_blocking(db_executor, enqueue_turn_approval_event, uid, ctx, event)
++            elif event.type == 'delta' and event.text:
++                accumulated.append(event.text)
++            elif event.type == 'done':
++                final_text = event.text if event.text is not None else ''.join(accumulated)
++                returned_thread_id = event.external_thread_id
++
++        reply_text = (final_text if final_text is not None else ''.join(accumulated)).strip()
++        if not reply_text:
++            raise ExternalAgentError('External agent returned an empty response.', code='empty_answer')
++
++        ai_message, _resolved_thread_id = await run_blocking(
++            db_executor,
++            finalize_external_agent_turn,
++            uid,
++            ctx,
++            reply_text,
++            external_thread_id=returned_thread_id,
++        )
++
++        spoken_report = summarize_for_spoken_callback(reply_text)
++        audio_url: Optional[str] = None
++        audio_ct: Optional[str] = None
++        try:
++            speech = await synthesize_external_agent_speech(
++                uid,
++                spoken_report,
++                record,
++                adapter,
++                discovered=discovered,
++                voice_override=voice_id,
++                response_format=tts_format,
++            )
++            audio_url = _store_voice_audio(
++                uid,
++                record.id,
++                speech.audio,
++                speech.content_type,
++                persistent_callback=True,
++            )
++            audio_ct = speech.content_type
++        except asyncio.CancelledError:
++            raise
++        except Exception as exc:
++            logger.warning(
++                'Background callback TTS failed for agent=%s job=%s: %s',
++                record.id,
++                job_id,
++                type(exc).__name__,
++            )
++
++        await run_blocking(
++            db_executor,
++            lambda: create_and_notify_ring(
++                uid,
++                agent_id=record.id,
++                agent_name=record.name,
++                reason='callback_ready',
++                title=f'{record.name} is ready',
++                message=format_ring_preview(reply_text),
++                audio_url=audio_url,
++                audio_content_type=audio_ct,
++                chat_session_id=ctx.chat_session.id,
++                message_id=ai_message.id,
++                reply_text=reply_text[:600],
++                priority='normal',
++                ttl_seconds=1800,
++            ),
++        )
++    except asyncio.CancelledError:
++        raise
++    except Exception as exc:
++        logger.warning('Background voice job=%s failed for agent=%s: %s', job_id, record.id, type(exc).__name__)
++        err_msg = safe_error_for_chat(exc)
++        try:
++            await run_blocking(
++                db_executor,
++                lambda: create_and_notify_ring(
++                    uid,
++                    agent_id=record.id,
++                    agent_name=record.name,
++                    reason='alert',
++                    title=f"{record.name} couldn't finish",
++                    message=err_msg[:400],
++                    chat_session_id=ctx.chat_session.id,
++                    priority='normal',
++                    ttl_seconds=900,
++                ),
++            )
++        except Exception:
++            pass
++    finally:
++        if not producer_task.done():
++            try:
++                await producer_task
++            except Exception:
++                pass
++
++
+ @router.get('/v1/external-agents/{agent_id}/voice-audio/{audio_id}', tags=['external-agents'])
+ async def get_external_agent_voice_audio_endpoint(
+     agent_id: str,
+     audio_id: str,
+     uid: str = Depends(get_current_user_id),
+ ) -> Response:
++    key = (uid, agent_id, audio_id)
+     with _VOICE_AUDIO_CACHE_LOCK:
+-        entry = _VOICE_AUDIO_CACHE.get((uid, agent_id, audio_id))
++        entry = _VOICE_AUDIO_CACHE.get(key) or _CALLBACK_AUDIO_CACHE.get(key)
+     if entry is None:
+         raise HTTPException(status_code=404, detail='Synthesized voice audio not found or expired')
+     audio_bytes, content_type = entry
+@@ -725,9 +952,10 @@ async def external_agent_voice_turn_endpoint(
+     request: Request,
+     uid: str = Depends(get_current_user_id),
+ ):
+-    """Accept an Opus/WAV audio clip, transcribe via configured STT, run an Option A
+-    turn against the external agent, synthesize reply audio via 3-step TTS, and return
+-    SSE (when `stream=true` or `Accept: text/event-stream`) or JSON."""
++    """Accept an Opus/WAV audio clip, transcribe via configured STT, optionally triage
++    with the fast voice front-desk (reply / live / delegate), run an Option A turn with
++    async background detach + pre-synthesized callback ring on slow work, and return SSE
++    or JSON."""
+     record = await run_blocking(db_executor, external_agents_db.get_external_agent, uid, agent_id)
+     if record is None:
+         raise HTTPException(status_code=404, detail='External agent not found')
+@@ -739,6 +967,8 @@ async def external_agent_voice_turn_endpoint(
+     voice_id: Optional[str] = qp.get('voice_id')
+     raw_stream: Optional[str] = qp.get('stream')
+     raw_include_audio: Optional[str] = qp.get('include_audio')
++    raw_frontdesk: Optional[str] = qp.get('frontdesk')
++    raw_detach_seconds: Optional[str] = qp.get('detach_after_seconds')
+     encoding: Optional[str] = qp.get('encoding')
+     raw_sample_rate: Optional[str] = qp.get('sample_rate')
+     raw_channels: Optional[str] = qp.get('channels')
+@@ -774,6 +1004,8 @@ async def external_agent_voice_turn_endpoint(
+         voice_id = _form_str('voice_id', voice_id)
+         raw_stream = _form_str('stream', raw_stream)
+         raw_include_audio = _form_str('include_audio', raw_include_audio)
++        raw_frontdesk = _form_str('frontdesk', raw_frontdesk)
++        raw_detach_seconds = _form_str('detach_after_seconds', raw_detach_seconds)
+         encoding = _form_str('encoding', encoding)
+         raw_sample_rate = _form_str('sample_rate', raw_sample_rate)
+         raw_channels = _form_str('channels', raw_channels)
+@@ -802,6 +1034,10 @@ async def external_agent_voice_turn_endpoint(
+     sample_rate = _parse_int_param(raw_sample_rate, default=16000, minimum=8000, maximum=48000, name='sample_rate')
+     channels = _parse_int_param(raw_channels, default=1, minimum=1, maximum=2, name='channels')
+     include_audio = _parse_bool_flag(raw_include_audio, default=True)
++    frontdesk_enabled = is_frontdesk_enabled(_parse_optional_bool_flag(raw_frontdesk))
++    detach_after_seconds = resolve_detach_seconds(
++        _parse_optional_float_param(raw_detach_seconds, minimum=0.0, maximum=120.0, name='detach_after_seconds')
++    )
+     accept_header = request.headers.get('accept', '').lower()
+     wants_stream = _parse_bool_flag(raw_stream, default=('text/event-stream' in accept_header))
+ 
+@@ -850,7 +1086,21 @@ async def external_agent_voice_turn_endpoint(
+     adapter = create_external_agent_adapter(record, uid=uid)
+     discovered = await discover_agent_metadata(uid, record)
+ 
+-    async def _synthesize_reply_audio(reply_text: str) -> tuple[Optional[str], Optional[str], Optional[str], Optional[str], Optional[str], Optional[str]]:
++    decision = FrontdeskDecision(action='live')
++    if frontdesk_enabled:
++        recent_history = ctx.history[-6:] if ctx.history else await run_blocking(
++            db_executor,
++            lambda: _load_mirrored_openai_history(uid, ctx.chat_session.id, limit=6),
++        )
++        decision = await frontdesk_decide(
++            cleaned_transcript,
++            agent_name=record.name,
++            recent_messages=recent_history,
++        )
++
++    async def _synthesize_reply_audio(
++        reply_text: str,
++    ) -> tuple[Optional[str], Optional[str], Optional[str], Optional[str], Optional[str], Optional[str]]:
+         try:
+             speech = await synthesize_external_agent_speech(
+                 uid,
+@@ -872,6 +1122,32 @@ async def external_agent_voice_turn_endpoint(
+         audio_b64 = base64.b64encode(speech.audio).decode('ascii') if include_audio else None
+         return audio_url, audio_b64, speech.content_type, speech.source, speech.voice_id, None
+ 
++    async def _build_delegated_response(
++        ack_text: str,
++        *,
++        job_id: str,
++        routing_mode: str,
++    ) -> ExternalAgentVoiceTurnResponse:
++        audio_url, audio_b64, audio_ct, tts_source, tts_voice, tts_error = await _synthesize_reply_audio(ack_text)
++        return ExternalAgentVoiceTurnResponse(
++            agent_id=record.id,
++            chat_session_id=ctx.chat_session.id,
++            external_thread_id=ctx.stored_external_thread_id,
++            user_message_id=ctx.user_message.id,
++            ai_message_id='',
++            transcript=cleaned_transcript,
++            reply_text=ack_text,
++            delegated=True,
++            job_id=job_id,
++            routing_mode=routing_mode,
++            audio_url=audio_url,
++            audio_base64=audio_b64,
++            audio_content_type=audio_ct,
++            tts_source=tts_source,
++            tts_voice_id=tts_voice,
++            tts_error=tts_error,
++        )
++
+     if wants_stream:
+         async def _voice_turn_sse():
+             yield _sse_event(
+@@ -883,16 +1159,156 @@ async def external_agent_voice_turn_endpoint(
+                     'user_message_id': ctx.user_message.id,
+                 },
+             )
++
++            if decision.action == 'reply':
++                ai_message, resolved_thread_id = await run_blocking(
++                    db_executor,
++                    finalize_external_agent_turn,
++                    uid,
++                    ctx,
++                    decision.text,
++                    external_thread_id=ctx.stored_external_thread_id,
++                )
++                audio_url, audio_b64, audio_ct, tts_source, tts_voice, tts_error = await _synthesize_reply_audio(
++                    decision.text
++                )
++                if audio_url is not None:
++                    yield _sse_event(
++                        'audio',
++                        {
++                            'audio_url': audio_url,
++                            'audio_base64': audio_b64,
++                            'audio_content_type': audio_ct,
++                            'tts_source': tts_source,
++                            'tts_voice_id': tts_voice,
++                        },
++                    )
++                result = ExternalAgentVoiceTurnResponse(
++                    agent_id=record.id,
++                    chat_session_id=ctx.chat_session.id,
++                    external_thread_id=resolved_thread_id,
++                    user_message_id=ctx.user_message.id,
++                    ai_message_id=ai_message.id,
++                    transcript=cleaned_transcript,
++                    reply_text=decision.text,
++                    delegated=False,
++                    routing_mode='frontdesk_reply',
++                    audio_url=audio_url,
++                    audio_base64=audio_b64,
++                    audio_content_type=audio_ct,
++                    tts_source=tts_source,
++                    tts_voice_id=tts_voice,
++                    tts_error=tts_error,
++                )
++                yield _sse_event('done', result.model_dump(mode='json'))
++                return
++
++            if decision.action == 'delegate':
++                job_id = uuid.uuid4().hex[:16]
++                ack_text = decision.text or DEFAULT_DELEGATE_ACK
++                event_queue, producer_task = _start_voice_stream_producer(uid, ctx, adapter)
++                _spawn_background_voice_task(
++                    _finalize_background_voice_job(
++                        uid,
++                        record,
++                        ctx,
++                        adapter,
++                        discovered,
++                        voice_id=voice_id,
++                        tts_format=tts_format,
++                        job_id=job_id,
++                        event_queue=event_queue,
++                        producer_task=producer_task,
++                    )
++                )
++                result = await _build_delegated_response(
++                    ack_text,
++                    job_id=job_id,
++                    routing_mode='frontdesk_delegate',
++                )
++                if result.audio_url is not None:
++                    yield _sse_event(
++                        'audio',
++                        {
++                            'audio_url': result.audio_url,
++                            'audio_base64': result.audio_base64,
++                            'audio_content_type': result.audio_content_type,
++                            'tts_source': result.tts_source,
++                            'tts_voice_id': result.tts_voice_id,
++                        },
++                    )
++                payload = result.model_dump(mode='json')
++                yield _sse_event('delegated', payload)
++                yield _sse_event('done', payload)
++                return
++
+             accumulated: list[str] = []
+             final_text: Optional[str] = None
+             returned_thread_id: Optional[str] = None
++            event_queue, producer_task = _start_voice_stream_producer(uid, ctx, adapter)
++            handed_off = False
++            finished_stream = False
++            deadline = (time.monotonic() + detach_after_seconds) if detach_after_seconds > 0 else None
++
+             try:
+-                async for event in stream_external_agent_turn_events(
+-                    uid,
+-                    ctx,
+-                    platform='voice_turn',
+-                    adapter=adapter,
+-                ):
++                while True:
++                    if deadline is not None:
++                        remaining = deadline - time.monotonic()
++                        if remaining <= 0:
++                            handed_off = True
++                            job_id = uuid.uuid4().hex[:16]
++                            _spawn_background_voice_task(
++                                _finalize_background_voice_job(
++                                    uid,
++                                    record,
++                                    ctx,
++                                    adapter,
++                                    discovered,
++                                    voice_id=voice_id,
++                                    tts_format=tts_format,
++                                    job_id=job_id,
++                                    event_queue=event_queue,
++                                    producer_task=producer_task,
++                                    initial_accumulated=accumulated,
++                                    initial_final_text=final_text,
++                                    initial_thread_id=returned_thread_id,
++                                )
++                            )
++                            result = await _build_delegated_response(
++                                DEFAULT_TIMEOUT_DETACH_ACK,
++                                job_id=job_id,
++                                routing_mode='detached_timeout',
++                            )
++                            if result.audio_url is not None:
++                                yield _sse_event(
++                                    'audio',
++                                    {
++                                        'audio_url': result.audio_url,
++                                        'audio_base64': result.audio_base64,
++                                        'audio_content_type': result.audio_content_type,
++                                        'tts_source': result.tts_source,
++                                        'tts_voice_id': result.tts_voice_id,
++                                    },
++                                )
++                            payload = result.model_dump(mode='json')
++                            yield _sse_event('delegated', payload)
++                            yield _sse_event('done', payload)
++                            return
++                        try:
++                            kind, payload = await asyncio.wait_for(event_queue.get(), timeout=remaining)
++                        except asyncio.TimeoutError:
++                            continue
++                    else:
++                        kind, payload = await event_queue.get()
++
++                    if kind == 'eof':
++                        finished_stream = True
++                        break
++                    if kind == 'error':
++                        finished_stream = True
++                        raise payload
++
++                    event = payload
+                     if event.type == 'status' and event.text:
+                         yield _sse_event('status', {'text': event.text})
+                     elif event.type == 'tool':
+@@ -960,6 +1376,8 @@ async def external_agent_voice_turn_endpoint(
+                     ai_message_id=ai_message.id,
+                     transcript=cleaned_transcript,
+                     reply_text=reply_text,
++                    delegated=False,
++                    routing_mode='live_agent',
+                     audio_url=audio_url,
+                     audio_base64=audio_b64,
+                     audio_content_type=audio_ct,
+@@ -969,22 +1387,131 @@ async def external_agent_voice_turn_endpoint(
+                 )
+                 yield _sse_event('done', result.model_dump(mode='json'))
+             except asyncio.CancelledError:
++                if not handed_off and not finished_stream:
++                    handed_off = True
++                    job_id = uuid.uuid4().hex[:16]
++                    _spawn_background_voice_task(
++                        _finalize_background_voice_job(
++                            uid,
++                            record,
++                            ctx,
++                            adapter,
++                            discovered,
++                            voice_id=voice_id,
++                            tts_format=tts_format,
++                            job_id=job_id,
++                            event_queue=event_queue,
++                            producer_task=producer_task,
++                            initial_accumulated=accumulated,
++                            initial_final_text=final_text,
++                            initial_thread_id=returned_thread_id,
++                        )
++                    )
+                 raise
+             except Exception as exc:
+                 yield _sse_event('error', {'error': 'external_agent_error', 'message': safe_error_for_chat(exc)})
+ 
+         return StreamingResponse(_voice_turn_sse(), media_type='text/event-stream')
+ 
++    if decision.action == 'reply':
++        ai_message, resolved_thread_id = await run_blocking(
++            db_executor,
++            finalize_external_agent_turn,
++            uid,
++            ctx,
++            decision.text,
++            external_thread_id=ctx.stored_external_thread_id,
++        )
++        audio_url, audio_b64, audio_ct, tts_source, tts_voice, tts_error = await _synthesize_reply_audio(decision.text)
++        return ExternalAgentVoiceTurnResponse(
++            agent_id=record.id,
++            chat_session_id=ctx.chat_session.id,
++            external_thread_id=resolved_thread_id,
++            user_message_id=ctx.user_message.id,
++            ai_message_id=ai_message.id,
++            transcript=cleaned_transcript,
++            reply_text=decision.text,
++            delegated=False,
++            routing_mode='frontdesk_reply',
++            audio_url=audio_url,
++            audio_base64=audio_b64,
++            audio_content_type=audio_ct,
++            tts_source=tts_source,
++            tts_voice_id=tts_voice,
++            tts_error=tts_error,
++        )
++
++    if decision.action == 'delegate':
++        job_id = uuid.uuid4().hex[:16]
++        ack_text = decision.text or DEFAULT_DELEGATE_ACK
++        event_queue, producer_task = _start_voice_stream_producer(uid, ctx, adapter)
++        _spawn_background_voice_task(
++            _finalize_background_voice_job(
++                uid,
++                record,
++                ctx,
++                adapter,
++                discovered,
++                voice_id=voice_id,
++                tts_format=tts_format,
++                job_id=job_id,
++                event_queue=event_queue,
++                producer_task=producer_task,
++            )
++        )
++        return await _build_delegated_response(
++            ack_text,
++            job_id=job_id,
++            routing_mode='frontdesk_delegate',
++        )
++
+     accumulated_json: list[str] = []
+     final_text_json: Optional[str] = None
+     returned_thread_id_json: Optional[str] = None
++    event_queue_json, producer_task_json = _start_voice_stream_producer(uid, ctx, adapter)
++    deadline_json = (time.monotonic() + detach_after_seconds) if detach_after_seconds > 0 else None
++
+     try:
+-        async for event in stream_external_agent_turn_events(
+-            uid,
+-            ctx,
+-            platform='voice_turn',
+-            adapter=adapter,
+-        ):
++        while True:
++            if deadline_json is not None:
++                remaining = deadline_json - time.monotonic()
++                if remaining <= 0:
++                    job_id = uuid.uuid4().hex[:16]
++                    _spawn_background_voice_task(
++                        _finalize_background_voice_job(
++                            uid,
++                            record,
++                            ctx,
++                            adapter,
++                            discovered,
++                            voice_id=voice_id,
++                            tts_format=tts_format,
++                            job_id=job_id,
++                            event_queue=event_queue_json,
++                            producer_task=producer_task_json,
++                            initial_accumulated=accumulated_json,
++                            initial_final_text=final_text_json,
++                            initial_thread_id=returned_thread_id_json,
++                        )
++                    )
++                    return await _build_delegated_response(
++                        DEFAULT_TIMEOUT_DETACH_ACK,
++                        job_id=job_id,
++                        routing_mode='detached_timeout',
++                    )
++                try:
++                    kind, payload = await asyncio.wait_for(event_queue_json.get(), timeout=remaining)
++                except asyncio.TimeoutError:
++                    continue
++            else:
++                kind, payload = await event_queue_json.get()
++
++            if kind == 'eof':
++                break
++            if kind == 'error':
++                raise payload
++
++            event = payload
+             if event.type == 'approval_request':
+                 await run_blocking(db_executor, enqueue_turn_approval_event, uid, ctx, event)
+             elif event.type == 'delta' and event.text:
+@@ -1019,6 +1546,8 @@ async def external_agent_voice_turn_endpoint(
+         ai_message_id=ai_message.id,
+         transcript=cleaned_transcript,
+         reply_text=reply_text,
++        delegated=False,
++        routing_mode='live_agent',
+         audio_url=audio_url,
+         audio_base64=audio_b64,
+         audio_content_type=audio_ct,
+diff --git a/backend/tests/unit/test_selfhost_voice_callbacks.py b/backend/tests/unit/test_selfhost_voice_callbacks.py
+new file mode 100644
+index 0000000..ffbbdf4
+--- /dev/null
++++ b/backend/tests/unit/test_selfhost_voice_callbacks.py
+@@ -0,0 +1,426 @@
++"""Unit tests for the fast voice front-desk, async detach, and callback_ready rings."""
++
++from __future__ import annotations
++
++import asyncio
++from datetime import datetime, timezone
++from io import BytesIO
++import json
++import time
++from typing import Any, AsyncIterator
++import wave
++
++from fastapi import FastAPI
++from fastapi.testclient import TestClient
++import httpx
++import pytest
++
++import database.approval_queue as approval_queue_db
++import database.chat as chat_db
++import database.external_agents as external_agents_db
++import database.helpers as db_helpers
++from dependencies import get_current_user_id
++from models.external_agent import ExternalAgentCreate, ExternalAgentDiscoveredMetadata
++import routers.approvals as approvals_router
++import routers.external_agents as external_agents_router
++import utils.approval_queue as approval_queue_utils
++from utils.external_agents.base import ExternalAgentEvent
++from utils.external_agents.voice import ExternalAgentSpeechResult
++from utils.external_agents.voice_frontdesk import (
++    FrontdeskDecision,
++    _parse_frontdesk_json,
++    format_ring_preview,
++    frontdesk_decide,
++    summarize_for_spoken_callback,
++)
++
++
++class _MemSnap:
++    def __init__(self, doc_id: str, data: dict[str, Any] | None):
++        self.id = doc_id
++        self._data = dict(data) if data is not None else None
++        self.exists = data is not None
++
++    def to_dict(self) -> dict[str, Any] | None:
++        return dict(self._data) if self._data is not None else None
++
++
++class _MemDocRef:
++    def __init__(self, store: dict[tuple[str, ...], dict[str, Any]], path: tuple[str, ...]):
++        self._store = store
++        self._path = path
++        self.id = path[-1]
++
++    def get(self) -> _MemSnap:
++        return _MemSnap(self.id, self._store.get(self._path))
++
++    def set(self, data: dict[str, Any], merge: bool = False) -> None:
++        if merge and self._path in self._store:
++            self._store[self._path] = {**self._store[self._path], **dict(data)}
++        else:
++            self._store[self._path] = dict(data)
++
++    def update(self, values: dict[str, Any]) -> None:
++        current = dict(self._store.get(self._path, {}))
++        current.update(values)
++        self._store[self._path] = current
++
++    def delete(self) -> None:
++        self._store.pop(self._path, None)
++
++    def collection(self, name: str) -> '_MemCollection':
++        return _MemCollection(self._store, self._path + (name,))
++
++
++class _MemQuery:
++    def __init__(
++        self,
++        store: dict[tuple[str, ...], dict[str, Any]],
++        prefix: tuple[str, ...],
++        filters: list[tuple[str, str, Any]] | None = None,
++        order_specs: list[tuple[str, Any]] | None = None,
++        limit_val: int | None = None,
++    ):
++        self._store = store
++        self._prefix = prefix
++        self._filters = list(filters or [])
++        self._order_specs = list(order_specs or [])
++        self._limit = limit_val
++
++    def where(self, field_path: str | None = None, op_string: str | None = None, value: Any = None, *, filter: Any = None):
++        if filter is not None:
++            field_path = filter.field_path
++            op_string = filter.op_string
++            value = filter.value
++        return _MemQuery(
++            self._store,
++            self._prefix,
++            self._filters + [(field_path or '', op_string or '==', value)],
++            self._order_specs,
++            self._limit,
++        )
++
++    def order_by(self, field_path: str, direction: Any = 'ASCENDING'):
++        return _MemQuery(
++            self._store,
++            self._prefix,
++            self._filters,
++            self._order_specs + [(field_path, direction)],
++            self._limit,
++        )
++
++    def limit(self, count: int):
++        return _MemQuery(self._store, self._prefix, self._filters, self._order_specs, count)
++
++    def stream(self):
++        rows: list[tuple[str, dict[str, Any]]] = []
++        depth = len(self._prefix) + 1
++        for path, data in list(self._store.items()):
++            if len(path) == depth and path[:-1] == self._prefix:
++                ok = True
++                for fp, op, val in self._filters:
++                    actual = data.get(fp)
++                    if op == '==' and actual != val:
++                        ok = False
++                        break
++                if ok:
++                    rows.append((path[-1], dict(data)))
++        for fp, direction in reversed(self._order_specs):
++            reverse = 'DESC' in str(direction).upper()
++            rows.sort(key=lambda item: item[1].get(fp) or datetime.min.replace(tzinfo=timezone.utc), reverse=reverse)
++        if self._limit is not None:
++            rows = rows[: self._limit]
++        return [_MemSnap(doc_id, data) for doc_id, data in rows]
++
++
++class _MemCollection(_MemQuery):
++    def document(self, doc_id: str) -> _MemDocRef:
++        return _MemDocRef(self._store, self._prefix + (doc_id,))
++
++    def add(self, data: dict[str, Any], document_id: str | None = None):
++        doc_id = document_id or str(data.get('id') or f'doc-{len(self._store) + 1}')
++        ref = self.document(doc_id)
++        ref.set(data)
++        return (None, ref)
++
++    def list_documents(self):
++        depth = len(self._prefix) + 1
++        return [
++            _MemDocRef(self._store, path)
++            for path in list(self._store.keys())
++            if len(path) == depth and path[:-1] == self._prefix
++        ]
++
++
++class _MemFirestore:
++    def __init__(self) -> None:
++        self.store: dict[tuple[str, ...], dict[str, Any]] = {}
++
++    def collection(self, name: str) -> _MemCollection:
++        return _MemCollection(self.store, (name,))
++
++
++def _make_wav_bytes() -> bytes:
++    buf = BytesIO()
++    with wave.open(buf, 'wb') as wf:
++        wf.setnchannels(1)
++        wf.setsampwidth(2)
++        wf.setframerate(16000)
++        wf.writeframes(b'\x00\x01' * 1600)
++    return buf.getvalue()
++
++
++def _parse_sse(raw: str) -> list[tuple[str, dict[str, Any]]]:
++    frames: list[tuple[str, dict[str, Any]]] = []
++    event_name = 'message'
++    data_lines: list[str] = []
++    for line in raw.splitlines():
++        if not line.strip():
++            if data_lines:
++                frames.append((event_name, json.loads('\n'.join(data_lines))))
++            event_name = 'message'
++            data_lines = []
++        elif line.startswith('event:'):
++            event_name = line.split(':', 1)[1].strip()
++        elif line.startswith('data:'):
++            data_lines.append(line.split(':', 1)[1].strip())
++    if data_lines:
++        frames.append((event_name, json.loads('\n'.join(data_lines))))
++    return frames
++
++
++@pytest.fixture()
++def voice_callback_env(monkeypatch: pytest.MonkeyPatch):
++    db = _MemFirestore()
++    monkeypatch.setattr(external_agents_db, 'get_firestore_client', lambda: db)
++    monkeypatch.setattr(approval_queue_db, 'get_firestore_client', lambda: db)
++    monkeypatch.setattr(chat_db, 'db', db)
++    monkeypatch.setattr(approval_queue_utils, 'send_proactive_ring_push_best_effort', lambda uid, ring: False)
++    external_agents_router.clear_external_agent_caches()
++
++    agent = external_agents_db.create_external_agent(
++        'test-uid',
++        ExternalAgentCreate(
++            name='Gaia',
++            adapter='remind_agent',
++            endpoint_url='https://agent.example.test',
++            is_default=True,
++            thread_mode='dedicated',
++        ),
++        firestore_client=db,
++    )
++
++    async def _fake_discover(uid, record, **kwargs):
++        return ExternalAgentDiscoveredMetadata(
++            chat=True,
++            streaming=True,
++            native_tts=True,
++            voice_id='breeze-gaia-warm',
++            source='manifest',
++            reachable=True,
++        )
++
++    async def _fake_tts(uid, text, record, adapter, **kwargs):
++        return ExternalAgentSpeechResult(
++            audio=f'AUDIO:{text[:40]}'.encode('utf-8'),
++            content_type='audio/mpeg',
++            source='adapter_native',
++            voice_id='breeze-gaia-warm',
++        )
++
++    monkeypatch.setattr(external_agents_router, 'discover_agent_metadata', _fake_discover)
++    monkeypatch.setattr(external_agents_router, 'synthesize_external_agent_speech', _fake_tts)
++    monkeypatch.setattr(external_agents_router, 'resolve_voice_message_language', lambda uid, lang: 'en')
++    monkeypatch.setattr(external_agents_router, 'transcribe_pcm_bytes', lambda *a, **kw: ('Check my calendar', 'en'))
++
++    app = FastAPI()
++    app.include_router(external_agents_router.router)
++    app.include_router(approvals_router.router)
++    app.dependency_overrides[get_current_user_id] = lambda: 'test-uid'
++
++    return {'app': app, 'db': db, 'agent': agent}
++
++
++def test_frontdesk_json_parsing_and_speech_summary():
++    assert _parse_frontdesk_json('{"action": "reply", "text": "Hey there!"}') == FrontdeskDecision(
++        action='reply', text='Hey there!'
++    )
++    assert _parse_frontdesk_json('```json\n{"action": "delegate", "text": "On it, calling back."}\n```') == (
++        FrontdeskDecision(action='delegate', text='On it, calling back.')
++    )
++    assert _parse_frontdesk_json('{"action": "live", "text": ""}') == FrontdeskDecision(action='live', text='')
++    assert _parse_frontdesk_json('not json at all') == FrontdeskDecision(action='live', text='')
++
++    long_md = (
++        '## Research Summary\n'
++        '- **First finding:** The market moved up 4% this quarter with strong inventory growth. '
++        '- **Second finding:** Rates held steady near 6.5% across 30-year fixed loans. '
++        '```python\nprint("hello")\n```\n'
++        'Visit [report](https://example.com/report) for every single table and breakdown across all twelve cities '
++        'including zip-level medians, days on market, pending ratios, and historical five-year comparisons.'
++    )
++    spoken = summarize_for_spoken_callback(long_md, max_chars=220)
++    assert '##' not in spoken
++    assert '**' not in spoken
++    assert 'https://' not in spoken
++    assert spoken.endswith('The full details are in your chat.')
++    assert len(spoken) <= 220
++
++    preview = format_ring_preview(long_md, max_chars=90)
++    assert len(preview) <= 90
++    assert '**' not in preview
++
++
++@pytest.mark.asyncio
++async def test_frontdesk_decide_fails_open_when_unconfigured(monkeypatch: pytest.MonkeyPatch):
++    monkeypatch.delenv('EXTERNAL_AGENT_VOICE_FRONTDESK_BASE_URL', raising=False)
++    monkeypatch.delenv('OPENAI_BASE_URL', raising=False)
++    monkeypatch.delenv('OPENAI_API_BASE', raising=False)
++    monkeypatch.delenv('EXTERNAL_AGENT_VOICE_FRONTDESK_API_KEY', raising=False)
++    monkeypatch.delenv('OPENAI_API_KEY', raising=False)
++    decision = await frontdesk_decide('Hello?', agent_name='Gaia')
++    assert decision == FrontdeskDecision(action='live', text='')
++
++
++def test_voice_turn_frontdesk_reply_bypasses_external_agent(voice_callback_env, monkeypatch: pytest.MonkeyPatch):
++    agent = voice_callback_env['agent']
++    called = {'count': 0}
++
++    async def _fake_decide(*args, **kwargs):
++        return FrontdeskDecision(action='reply', text='Hey! Good to hear from you.')
++
++    async def _unexpected_stream(*args, **kwargs):
++        called['count'] += 1
++        yield ExternalAgentEvent(type='done', text='should not run')
++
++    monkeypatch.setattr(external_agents_router, 'frontdesk_decide', _fake_decide)
++    monkeypatch.setattr(external_agents_router, 'stream_external_agent_turn_events', _unexpected_stream)
++
++    client = TestClient(voice_callback_env['app'])
++    resp = client.post(
++        f'/v1/external-agents/{agent.id}/voice-turn?stream=false&include_audio=false',
++        files={'file': ('clip.wav', _make_wav_bytes(), 'audio/wav')},
++    )
++    assert resp.status_code == 200
++    body = resp.json()
++    assert called['count'] == 0
++    assert body['delegated'] is False
++    assert body['routing_mode'] == 'frontdesk_reply'
++    assert body['reply_text'] == 'Hey! Good to hear from you.'
++    assert body['ai_message_id']
++    assert body['audio_url'].startswith(f'/v1/external-agents/{agent.id}/voice-audio/')
++
++
++@pytest.mark.asyncio
++async def test_voice_turn_frontdesk_delegate_runs_background_and_rings(
++    voice_callback_env,
++    monkeypatch: pytest.MonkeyPatch,
++):
++    agent = voice_callback_env['agent']
++    gate = asyncio.Event()
++
++    async def _fake_decide(*args, **kwargs):
++        return FrontdeskDecision(action='delegate', text="Got it, I'm researching that and will call you back.")
++
++    async def _slow_stream(*args, **kwargs) -> AsyncIterator[ExternalAgentEvent]:
++        await gate.wait()
++        yield ExternalAgentEvent(type='delta', text='Deep analysis complete: ')
++        yield ExternalAgentEvent(type='done', text='Deep analysis complete: all 3 comps look strong.')
++
++    monkeypatch.setattr(external_agents_router, 'frontdesk_decide', _fake_decide)
++    monkeypatch.setattr(external_agents_router, 'stream_external_agent_turn_events', _slow_stream)
++
++    transport = httpx.ASGITransport(app=voice_callback_env['app'])
++    async with httpx.AsyncClient(transport=transport, base_url='http://test') as client:
++        resp = await client.post(
++            f'/v1/external-agents/{agent.id}/voice-turn?stream=true&include_audio=false',
++            files={'file': ('clip.wav', _make_wav_bytes(), 'audio/wav')},
++        )
++        assert resp.status_code == 200
++        frames = _parse_sse(resp.text)
++        events = [name for name, _ in frames]
++        assert 'delegated' in events
++        assert 'done' in events
++        delegated_payload = dict(frames)['delegated']
++        assert delegated_payload['delegated'] is True
++        assert delegated_payload['routing_mode'] == 'frontdesk_delegate'
++        assert delegated_payload['job_id']
++        assert delegated_payload['audio_url']
++
++        # Release the slow background job and wait for background tasks to finish.
++        gate.set()
++        for _ in range(50):
++            if not external_agents_router._BACKGROUND_VOICE_TASKS:
++                break
++            await asyncio.sleep(0.02)
++
++        inbox = await client.get('/v1/approvals/watch-inbox')
++        assert inbox.status_code == 200
++        rings = inbox.json()['pending_rings']
++        assert len(rings) == 1
++        ring = rings[0]
++        assert ring['reason'] == 'callback_ready'
++        assert ring['agent_id'] == agent.id
++        assert ring['audio_url'].startswith(f'/v1/external-agents/{agent.id}/voice-audio/')
++        assert ring['message_id']
++        assert ring['chat_session_id']
++        assert 'all 3 comps look strong' in ring['reply_text']
++
++        audio_resp = await client.get(ring['audio_url'])
++        assert audio_resp.status_code == 200
++        assert audio_resp.content.startswith(b'AUDIO:')
++
++
++@pytest.mark.asyncio
++async def test_voice_turn_live_timeout_detaches_without_restarting_stream(
++    voice_callback_env,
++    monkeypatch: pytest.MonkeyPatch,
++):
++    agent = voice_callback_env['agent']
++    starts = {'count': 0}
++    release = asyncio.Event()
++
++    async def _fake_decide(*args, **kwargs):
++        return FrontdeskDecision(action='live', text='')
++
++    async def _slow_live_stream(*args, **kwargs) -> AsyncIterator[ExternalAgentEvent]:
++        starts['count'] += 1
++        yield ExternalAgentEvent(type='tool', tool_name='calendar_events', text='Checking calendar...')
++        await release.wait()
++        yield ExternalAgentEvent(type='done', text='You have two meetings tomorrow at 9 AM and 2 PM.')
++
++    monkeypatch.setattr(external_agents_router, 'frontdesk_decide', _fake_decide)
++    monkeypatch.setattr(external_agents_router, 'stream_external_agent_turn_events', _slow_live_stream)
++
++    transport = httpx.ASGITransport(app=voice_callback_env['app'])
++    async with httpx.AsyncClient(transport=transport, base_url='http://test') as client:
++        t0 = time.monotonic()
++        resp = await client.post(
++            f'/v1/external-agents/{agent.id}/voice-turn?stream=true&include_audio=false&detach_after_seconds=0.15',
++            files={'file': ('clip.wav', _make_wav_bytes(), 'audio/wav')},
++        )
++        elapsed = time.monotonic() - t0
++        assert resp.status_code == 200
++        assert elapsed < 2.0
++        frames = _parse_sse(resp.text)
++        events = [name for name, _ in frames]
++        assert 'tool' in events
++        assert 'delegated' in events
++        delegated_payload = dict(frames)['delegated']
++        assert delegated_payload['delegated'] is True
++        assert delegated_payload['routing_mode'] == 'detached_timeout'
++
++        # Finish the exact same upstream stream without restarting it.
++        release.set()
++        for _ in range(50):
++            if not external_agents_router._BACKGROUND_VOICE_TASKS:
++                break
++            await asyncio.sleep(0.02)
++
++        assert starts['count'] == 1
++        inbox = await client.get('/v1/approvals/watch-inbox')
++        rings = inbox.json()['pending_rings']
++        assert len(rings) == 1
++        assert rings[0]['reason'] == 'callback_ready'
++        assert 'two meetings tomorrow' in rings[0]['reply_text']
++        assert rings[0]['audio_url']
+diff --git a/backend/utils/approval_queue.py b/backend/utils/approval_queue.py
+index eaf9b6e..14436f0 100644
+--- a/backend/utils/approval_queue.py
++++ b/backend/utils/approval_queue.py
+@@ -110,6 +110,16 @@ def send_proactive_ring_push_best_effort(
+         }
+         if ring.approval_id:
+             data['approval_id'] = ring.approval_id
++        if ring.audio_url:
++            data['audio_url'] = ring.audio_url
++        if ring.audio_content_type:
++            data['audio_content_type'] = ring.audio_content_type
++        if ring.chat_session_id:
++            data['chat_session_id'] = ring.chat_session_id
++        if ring.message_id:
++            data['message_id'] = ring.message_id
++        if ring.reply_text:
++            data['reply_text'] = ring.reply_text
+         sent = notification_utils.send_notification_result(
+             uid,
+             f'{ring.agent_name}: {ring.title}',
+@@ -131,6 +141,11 @@ def create_and_notify_ring(
+     title: str,
+     message: str,
+     approval_id: Optional[str] = None,
++    audio_url: Optional[str] = None,
++    audio_content_type: Optional[str] = None,
++    chat_session_id: Optional[str] = None,
++    message_id: Optional[str] = None,
++    reply_text: Optional[str] = None,
+     priority: AgentRingPriority = 'normal',
+     ttl_seconds: int = DEFAULT_RING_TTL_SECONDS,
+     firestore_client: Any = None,
+@@ -143,6 +158,11 @@ def create_and_notify_ring(
+         title=title,
+         message=message,
+         approval_id=approval_id,
++        audio_url=audio_url,
++        audio_content_type=audio_content_type,
++        chat_session_id=chat_session_id,
++        message_id=message_id,
++        reply_text=reply_text,
+         priority=priority,
+         ttl_seconds=ttl_seconds,
+         firestore_client=firestore_client,
+diff --git a/backend/utils/external_agents/voice_frontdesk.py b/backend/utils/external_agents/voice_frontdesk.py
+new file mode 100644
+index 0000000..881291b
+--- /dev/null
++++ b/backend/utils/external_agents/voice_frontdesk.py
+@@ -0,0 +1,249 @@
++from __future__ import annotations
++
++import asyncio
++from dataclasses import dataclass
++import json
++import logging
++import os
++import re
++from typing import Callable, Literal, Optional
++
++import httpx
++
++logger = logging.getLogger(__name__)
++
++FrontdeskAction = Literal['reply', 'live', 'delegate']
++
++DEFAULT_FRONTDESK_TIMEOUT_SECONDS = 4.0
++DEFAULT_VOICE_DETACH_SECONDS = 6.0
++DEFAULT_DELEGATE_ACK = "Got it — give me a minute to work on that, and I'll call you back when it's ready."
++DEFAULT_TIMEOUT_DETACH_ACK = "Still checking that for you — I'll ring you as soon as it's ready."
++
++_FRONTDESK_SYSTEM_PROMPT = """You are the fast voice front-desk for an AI assistant named {agent_name}.
++The user is talking over a hands-free watch or phone voice link and wants snappy, natural conversation.
++
++Decide how to handle the user's latest spoken message and return STRICT JSON only:
++{{"action": "reply" | "live" | "delegate", "text": "..."}}
++
++Rules:
++1. "reply": ONLY for pure chitchat, greetings, acknowledgements, simple general knowledge, or follow-ups already answered by the recent messages below. Write a brief, natural spoken answer (1-2 short sentences, no markdown) in "text". NEVER fabricate personal data, calendar events, messages, emails, files, or tool results.
++2. "live": For quick lookups or short actions that need the full agent's tools/memory and should feel fast if ready quickly — e.g. checking calendar/schedule, recent messages/texts/emails, today's tasks/reminders, weather, quick memory/contact lookups, or short status questions. Set "text" to "".
++3. "delegate": For heavy, open-ended, or multi-step jobs that will take noticeable time — e.g. deep research, analyzing documents or codebases, writing long drafts/reports, multi-step investigations, or complex workflows. Write a brief, natural 1-sentence first-person handoff in "text" telling the user you're on it and will call them back when it's ready.
++
++Return ONLY the JSON object, with no extra prose or markdown fences."""
++
++_CODE_BLOCK_RE = re.compile(r'```[\s\S]*?```')
++_INLINE_CODE_RE = re.compile(r'`([^`]+)`')
++_MD_LINK_RE = re.compile(r'\[([^\]]+)\]\(([^)]+)\)')
++_BARE_URL_RE = re.compile(r'https?://\S+')
++_HEADING_RE = re.compile(r'^\s{0,3}#{1,6}\s+', re.MULTILINE)
++_BULLET_RE = re.compile(r'^\s*[-*•]\s+', re.MULTILINE)
++_EMPHASIS_RE = re.compile(r'[*_~]+')
++_WHITESPACE_RE = re.compile(r'\s+')
++
++
++@dataclass(frozen=True)
++class FrontdeskDecision:
++    action: FrontdeskAction
++    text: str = ''
++
++
++def is_frontdesk_enabled(override: Optional[bool] = None) -> bool:
++    if override is not None:
++        return override
++    raw = os.getenv('EXTERNAL_AGENT_VOICE_FRONTDESK_ENABLED', 'true').strip().lower()
++    return raw not in {'0', 'false', 'no', 'off'}
++
++
++def resolve_detach_seconds(override: Optional[float] = None) -> float:
++    if override is not None:
++        return max(0.0, min(float(override), 120.0))
++    raw = os.getenv('EXTERNAL_AGENT_VOICE_DETACH_SECONDS', '').strip()
++    if not raw:
++        return DEFAULT_VOICE_DETACH_SECONDS
++    try:
++        return max(0.0, min(float(raw), 120.0))
++    except ValueError:
++        return DEFAULT_VOICE_DETACH_SECONDS
++
++
++def _frontdesk_timeout_seconds(override: Optional[float] = None) -> float:
++    if override is not None:
++        return max(1.0, min(float(override), 15.0))
++    raw = os.getenv('EXTERNAL_AGENT_VOICE_FRONTDESK_TIMEOUT_SECONDS', '').strip()
++    if not raw:
++        return DEFAULT_FRONTDESK_TIMEOUT_SECONDS
++    try:
++        return max(1.0, min(float(raw), 15.0))
++    except ValueError:
++        return DEFAULT_FRONTDESK_TIMEOUT_SECONDS
++
++
++def _resolve_frontdesk_llm_config() -> Optional[tuple[str, str, str]]:
++    base_url = (
++        os.getenv('EXTERNAL_AGENT_VOICE_FRONTDESK_BASE_URL', '').strip()
++        or os.getenv('OPENAI_BASE_URL', '').strip()
++        or os.getenv('OPENAI_API_BASE', '').strip()
++    )
++    api_key = (
++        os.getenv('EXTERNAL_AGENT_VOICE_FRONTDESK_API_KEY', '').strip()
++        or os.getenv('OPENAI_API_KEY', '').strip()
++    )
++    if not base_url:
++        if not api_key:
++            return None
++        base_url = 'https://api.openai.com/v1'
++    if not api_key:
++        api_key = 'local'
++    model = (
++        os.getenv('EXTERNAL_AGENT_VOICE_FRONTDESK_MODEL', '').strip()
++        or os.getenv('LLM_MODEL', '').strip()
++        or 'gpt-4o-mini'
++    )
++    return base_url.rstrip('/'), api_key, model
++
++
++def _parse_frontdesk_json(raw_content: str) -> FrontdeskDecision:
++    cleaned = raw_content.strip()
++    if not cleaned:
++        return FrontdeskDecision(action='live')
++    if cleaned.startswith('```'):
++        cleaned = re.sub(r'^```(?:json)?\s*', '', cleaned, flags=re.IGNORECASE)
++        cleaned = re.sub(r'\s*```$', '', cleaned)
++    start = cleaned.find('{')
++    end = cleaned.rfind('}')
++    if start < 0 or end <= start:
++        return FrontdeskDecision(action='live')
++    try:
++        parsed = json.loads(cleaned[start : end + 1])
++    except json.JSONDecodeError:
++        return FrontdeskDecision(action='live')
++    if not isinstance(parsed, dict):
++        return FrontdeskDecision(action='live')
++
++    action = str(parsed.get('action') or '').strip().lower()
++    text = str(parsed.get('text') or '').strip()
++    if action == 'reply' and text:
++        return FrontdeskDecision(action='reply', text=text[:500])
++    if action == 'delegate':
++        return FrontdeskDecision(action='delegate', text=(text[:260] if text else DEFAULT_DELEGATE_ACK))
++    return FrontdeskDecision(action='live')
++
++
++async def frontdesk_decide(
++    prompt: str,
++    *,
++    agent_name: str,
++    recent_messages: Optional[list[dict[str, str]]] = None,
++    timeout_seconds: Optional[float] = None,
++    client_factory: Optional[Callable[[httpx.Timeout], httpx.AsyncClient]] = None,
++) -> FrontdeskDecision:
++    """Classify a voice turn into reply / live / delegate using the configured fast LLM.
++
++    Always fails open to `live` when unconfigured, unreachable, or slow so the full
++    external agent remains the authoritative fallback.
++    """
++    cfg = _resolve_frontdesk_llm_config()
++    if cfg is None:
++        return FrontdeskDecision(action='live')
++
++    base_url, api_key, model = cfg
++    timeout = _frontdesk_timeout_seconds(timeout_seconds)
++    url = f'{base_url}/chat/completions' if not base_url.endswith('/chat/completions') else base_url
++
++    messages: list[dict[str, str]] = [
++        {'role': 'system', 'content': _FRONTDESK_SYSTEM_PROMPT.format(agent_name=agent_name.strip() or 'your assistant')}
++    ]
++    for item in (recent_messages or [])[-6:]:
++        role = item.get('role')
++        content = (item.get('content') or '').strip()
++        if role in ('user', 'assistant') and content:
++            messages.append({'role': role, 'content': content[:600]})
++    messages.append({'role': 'user', 'content': prompt.strip()[:1500]})
++
++    payload = {
++        'model': model,
++        'messages': messages,
++        'temperature': 0.2,
++        'max_tokens': 180,
++        'response_format': {'type': 'json_object'},
++    }
++    headers = {
++        'Authorization': f'Bearer {api_key}',
++        'Content-Type': 'application/json',
++    }
++    http_timeout = httpx.Timeout(connect=min(2.0, timeout), read=timeout, write=min(2.0, timeout), pool=2.0)
++
++    try:
++        client = client_factory(http_timeout) if client_factory is not None else httpx.AsyncClient(timeout=http_timeout)
++        async with client:
++            resp = await client.post(url, headers=headers, json=payload)
++            if resp.status_code == 400:
++                payload.pop('response_format', None)
++                resp = await client.post(url, headers=headers, json=payload)
++            if resp.status_code != 200:
++                logger.debug('Voice front-desk HTTP %s; routing to live agent', resp.status_code)
++                return FrontdeskDecision(action='live')
++            data = resp.json()
++    except asyncio.CancelledError:
++        raise
++    except Exception as exc:
++        logger.debug('Voice front-desk skipped (%s); routing to live agent', type(exc).__name__)
++        return FrontdeskDecision(action='live')
++
++    choices = data.get('choices') if isinstance(data, dict) else None
++    if not isinstance(choices, list) or not choices:
++        return FrontdeskDecision(action='live')
++    msg = choices[0].get('message') if isinstance(choices[0], dict) else None
++    content = msg.get('content') if isinstance(msg, dict) else None
++    if not isinstance(content, str):
++        return FrontdeskDecision(action='live')
++    return _parse_frontdesk_json(content)
++
++
++def _strip_markdown_for_speech(text: str) -> str:
++    cleaned = _CODE_BLOCK_RE.sub(' See the code snippet in your chat. ', text)
++    cleaned = _MD_LINK_RE.sub(r'\1', cleaned)
++    cleaned = _BARE_URL_RE.sub('', cleaned)
++    cleaned = _HEADING_RE.sub('', cleaned)
++    cleaned = _BULLET_RE.sub('', cleaned)
++    cleaned = _INLINE_CODE_RE.sub(r'\1', cleaned)
++    cleaned = _EMPHASIS_RE.sub('', cleaned)
++    cleaned = _WHITESPACE_RE.sub(' ', cleaned).strip()
++    return cleaned
++
++
++def summarize_for_spoken_callback(reply_text: str, *, max_chars: int = 420) -> str:
++    """Produce a concise, markdown-free spoken report suitable for wrist/phone playback."""
++    cleaned = _strip_markdown_for_speech(reply_text or '')
++    if not cleaned:
++        return "I finished your request. The full reply is in your chat."
++    if len(cleaned) <= max_chars:
++        return cleaned
++
++    suffix = ' The full details are in your chat.'
++    budget = max(80, max_chars - len(suffix))
++    snippet = cleaned[:budget]
++    sentence_cut = max(snippet.rfind('. '), snippet.rfind('! '), snippet.rfind('? '))
++    if sentence_cut >= budget // 2:
++        snippet = snippet[: sentence_cut + 1].rstrip()
++    else:
++        word_cut = snippet.rfind(' ')
++        if word_cut >= budget // 2:
++            snippet = snippet[:word_cut].rstrip(' ,;:-')
++        if snippet and snippet[-1] not in '.!?':
++            snippet += '.'
++    return f'{snippet}{suffix}'
++
++
++def format_ring_preview(reply_text: str, *, max_chars: int = 240) -> str:
++    cleaned = _strip_markdown_for_speech(reply_text or '')
++    if not cleaned:
++        return 'Reply ready in chat.'
++    if len(cleaned) <= max_chars:
++        return cleaned
++    clipped = cleaned[: max_chars - 3]
++    cut = clipped.rfind(' ')
++    if cut >= max_chars // 2:
++        clipped = clipped[:cut]
++    return clipped.rstrip(' ,;:-') + '...'
