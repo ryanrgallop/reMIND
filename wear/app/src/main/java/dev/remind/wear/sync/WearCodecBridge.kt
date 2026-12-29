@@ -244,6 +244,7 @@ object WearCodecBridge {
 
         rearmJob?.cancel()
         rearmJob = null
+        WearCodecRingNotifier.stopRinging(appContext)
         if (!fromAutoRearm) {
             stopPlaybackAndCancelInternal(appContext, notifyPhone = true)
         } else {
@@ -337,6 +338,7 @@ object WearCodecBridge {
         continuousCallActive = false
         rearmJob?.cancel()
         rearmJob = null
+        WearCodecRingNotifier.stopRinging(appContext)
         stopPlaybackAndCancelInternal(appContext, notifyPhone = true)
         WearCodecStore.resetToIdle(clearCaption = false)
     }
