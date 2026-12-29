@@ -12,6 +12,23 @@ enum class CodecTurnState {
     ERROR,
 }
 
+enum class CodecInputMode(val wireValue: String, val badgeLabel: String) {
+    HANDS_FREE_VAD("vad", "AUTO"),
+    WALKIE_TALKIE("ptt", "HOLD");
+
+    fun toggled(): CodecInputMode = when (this) {
+        HANDS_FREE_VAD -> WALKIE_TALKIE
+        WALKIE_TALKIE -> HANDS_FREE_VAD
+    }
+
+    companion object {
+        fun fromWire(raw: String?): CodecInputMode = when (raw?.trim()?.lowercase()) {
+            "ptt", "hold", "walkie_talkie" -> WALKIE_TALKIE
+            else -> HANDS_FREE_VAD
+        }
+    }
+}
+
 /**
  * Watch-surface approval decisions are intentionally restricted to one-time allow or deny.
  * Persistent "Always" grants are never permitted from the wrist.
@@ -89,9 +106,11 @@ data class CodecTurnEvent(
 data class CodecUiState(
     val agents: List<CodecAgent> = emptyList(),
     val selectedAgentId: String? = null,
+    val inputMode: CodecInputMode = CodecInputMode.HANDS_FREE_VAD,
     val turnState: CodecTurnState = CodecTurnState.IDLE,
     val activeTurnId: String? = null,
     val awaitingAudioTurnId: String? = null,
+    val speechDetected: Boolean = false,
     val amplitude: Float = 0f,
     val amplitudeHistory: List<Float> = List(AMPLITUDE_HISTORY_SIZE) { 0f },
     val listeningStartedAtMs: Long = 0L,

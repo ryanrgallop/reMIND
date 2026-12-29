@@ -204,16 +204,27 @@ object WearCodecBridge {
         scope.launch {
             val pausedPassive = acquirePassiveGate()
             val turnId = "turn_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(8)}"
+            val vadAutoStop = WearCodecStore.state.value.inputMode == CodecInputMode.HANDS_FREE_VAD
             val recorder = CodecAudioRecorder(appContext)
             activeRecorder = recorder
             WearCodecStore.beginListening(turnId, agent.id, passivePaused = pausedPassive)
 
             val started = recorder.start(
                 turnId = turnId,
+                vadAutoStop = vadAutoStop,
                 onAmplitude = { level -> WearCodecStore.updateAmplitude(level) },
-                onAutoStopped = { utterance ->
+                onSpeechDetected = { WearCodecStore.markSpeechDetected(turnId) },
+                onAutoStopped = { utterance, timedOutNoSpeech ->
                     scope.launch {
-                        submitUtterance(appContext, turnId, agent.id, utterance)
+                        if (activeRecorder === recorder) {
+                            activeRecorder = null
+                        }
+                        if (timedOutNoSpeech) {
+                            releasePassiveGate()
+                            WearCodecStore.onTurnError(turnId, "No speech heard")
+                        } else {
+                            submitUtterance(appContext, turnId, agent.id, utterance)
+                        }
                     }
                 },
             )

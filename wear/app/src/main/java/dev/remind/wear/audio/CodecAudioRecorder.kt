@@ -24,6 +24,73 @@ data class RecordedUtterance(
     val durationMs: Long,
 )
 
+enum class CodecVadDecision {
+    CONTINUE,
+    AUTO_SEND,
+    NO_SPEECH_TIMEOUT,
+}
+
+/**
+ * Lightweight on-watch RMS endpoint detector for hands-free VAD mode.
+ * Adapts to ambient room noise before speech onset, requires sustained speech
+ * (>=180 ms) before arming silence stop, and auto-sends after ~1.2 s of trailing silence.
+ */
+class CodecVadEndpointDetector(
+    private val minSpeechMs: Long = 180L,
+    private val trailingSilenceMs: Long = 1_200L,
+    private val noSpeechTimeoutMs: Long = 6_000L,
+    private val minTotalDurationMs: Long = 600L,
+) {
+    private var noiseFloor = 0.025f
+    private var speechActiveMs = 0L
+    private var speechDetected = false
+    private var lastSpeechAtMs = 0L
+    private var lastElapsedMs = 0L
+
+    val hasDetectedSpeech: Boolean
+        get() = speechDetected
+
+    fun onFrame(amplitude: Float, elapsedMs: Long): CodecVadDecision {
+        val dtMs = (elapsedMs - lastElapsedMs).coerceIn(0L, 500L)
+        lastElapsedMs = elapsedMs
+
+        val speechOnsetThreshold = maxOf(0.08f, noiseFloor * 2.4f + 0.03f)
+        val speechContinueThreshold = maxOf(0.055f, noiseFloor * 1.7f + 0.02f)
+
+        if (!speechDetected) {
+            if (amplitude >= speechOnsetThreshold) {
+                speechActiveMs += dtMs
+                if (speechActiveMs >= minSpeechMs) {
+                    speechDetected = true
+                    lastSpeechAtMs = elapsedMs
+                }
+            } else {
+                speechActiveMs = (speechActiveMs - dtMs).coerceAtLeast(0L)
+                // Adapt ambient noise floor smoothly while waiting for speech onset.
+                noiseFloor = (noiseFloor * 0.88f + amplitude.coerceIn(0f, 0.25f) * 0.12f)
+                    .coerceIn(0.01f, 0.22f)
+            }
+            return if (!speechDetected && elapsedMs >= noSpeechTimeoutMs) {
+                CodecVadDecision.NO_SPEECH_TIMEOUT
+            } else {
+                CodecVadDecision.CONTINUE
+            }
+        }
+
+        if (amplitude >= speechContinueThreshold) {
+            lastSpeechAtMs = elapsedMs
+            return CodecVadDecision.CONTINUE
+        }
+
+        val silenceDurationMs = elapsedMs - lastSpeechAtMs
+        return if (elapsedMs >= minTotalDurationMs && silenceDurationMs >= trailingSilenceMs) {
+            CodecVadDecision.AUTO_SEND
+        } else {
+            CodecVadDecision.CONTINUE
+        }
+    }
+}
+
 object CodecPcmUtils {
     fun computeRmsAmplitude(pcm16Le: ByteArray, lengthBytes: Int = pcm16Le.size): Float {
         val sampleCount = (lengthBytes / 2).coerceAtMost(pcm16Le.size / 2)
@@ -102,8 +169,10 @@ class CodecAudioRecorder(private val context: Context) {
     @SuppressLint("MissingPermission")
     fun start(
         turnId: String,
+        vadAutoStop: Boolean = false,
         onAmplitude: (Float) -> Unit,
-        onAutoStopped: (RecordedUtterance?) -> Unit,
+        onSpeechDetected: () -> Unit = {},
+        onAutoStopped: (RecordedUtterance?, Boolean) -> Unit,
     ): Boolean {
         if (recording.get()) return false
         val minBuf = AudioRecord.getMinBufferSize(
@@ -144,11 +213,23 @@ class CodecAudioRecorder(private val context: Context) {
         val dir = File(context.cacheDir, "codec_turns").apply { mkdirs() }
         captureThread = Thread(
             {
-                var reachedMax = false
-                val utterance = captureLoop(recorder, dir, turnId, onAmplitude) { reachedMax = true }
+                var autoStopped = false
+                var timedOutNoSpeech = false
+                val utterance = captureLoop(
+                    recorder = recorder,
+                    dir = dir,
+                    turnId = turnId,
+                    vadAutoStop = vadAutoStop,
+                    onAmplitude = onAmplitude,
+                    onSpeechDetected = onSpeechDetected,
+                    onAutoStop = { noSpeech ->
+                        autoStopped = true
+                        timedOutNoSpeech = noSpeech
+                    },
+                )
                 result = utterance
-                if (reachedMax) {
-                    onAutoStopped(utterance)
+                if (autoStopped) {
+                    onAutoStopped(utterance, timedOutNoSpeech)
                 }
             },
             "remind-codec-ptt",
@@ -183,11 +264,16 @@ class CodecAudioRecorder(private val context: Context) {
         recorder: AudioRecord,
         dir: File,
         turnId: String,
+        vadAutoStop: Boolean,
         onAmplitude: (Float) -> Unit,
-        onMaxDuration: () -> Unit,
+        onSpeechDetected: () -> Unit,
+        onAutoStop: (Boolean) -> Unit,
     ): RecordedUtterance? {
         val rawPcmFile = File(dir, "$turnId.pcm")
         val startedAtMs = System.currentTimeMillis()
+        val vad = if (vadAutoStop) CodecVadEndpointDetector() else null
+        var notifiedSpeech = false
+        var noSpeechTimedOut = false
         var totalBytes = 0L
         try {
             BufferedOutputStream(FileOutputStream(rawPcmFile), 16 * 1024).use { pcmOut ->
@@ -200,10 +286,30 @@ class CodecAudioRecorder(private val context: Context) {
                     }
                     pcmOut.write(buf, 0, read)
                     totalBytes += read
-                    onAmplitude(CodecPcmUtils.computeRmsAmplitude(buf, read))
-                    if (System.currentTimeMillis() - startedAtMs >= MAX_DURATION_MS) {
+                    val amp = CodecPcmUtils.computeRmsAmplitude(buf, read)
+                    onAmplitude(amp)
+                    val elapsedMs = System.currentTimeMillis() - startedAtMs
+                    if (vad != null) {
+                        val decision = vad.onFrame(amp, elapsedMs)
+                        if (vad.hasDetectedSpeech && !notifiedSpeech) {
+                            notifiedSpeech = true
+                            onSpeechDetected()
+                        }
+                        if (decision == CodecVadDecision.AUTO_SEND) {
+                            recording.set(false)
+                            onAutoStop(false)
+                            break
+                        }
+                        if (decision == CodecVadDecision.NO_SPEECH_TIMEOUT) {
+                            noSpeechTimedOut = true
+                            recording.set(false)
+                            onAutoStop(true)
+                            break
+                        }
+                    }
+                    if (elapsedMs >= MAX_DURATION_MS) {
                         recording.set(false)
-                        onMaxDuration()
+                        onAutoStop(false)
                         break
                     }
                 }
@@ -226,6 +332,11 @@ class CodecAudioRecorder(private val context: Context) {
                 audioRecord = null
             }
             recording.set(false)
+        }
+
+        if (noSpeechTimedOut) {
+            rawPcmFile.delete()
+            return null
         }
 
         val durationMs = (totalBytes * 1000L) / (SAMPLE_RATE * 2L)

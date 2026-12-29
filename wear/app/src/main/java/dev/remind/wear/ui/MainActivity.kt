@@ -125,6 +125,9 @@ class MainActivity : ComponentActivity() {
                         onStepAgent = { delta ->
                             WearCodecStore.stepAgent(applicationContext, delta)
                         },
+                        onToggleInputMode = {
+                            WearCodecStore.toggleInputMode(applicationContext)
+                        },
                         onStartPushToTalk = {
                             ensureMicAndStartCodecPtt()
                         },

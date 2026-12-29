@@ -66,6 +66,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.wear.compose.material.Text
 import dev.remind.wear.sync.CodecApprovalItem
+import dev.remind.wear.sync.CodecInputMode
 import dev.remind.wear.sync.CodecRingAlert
 import dev.remind.wear.sync.CodecTurnState
 import dev.remind.wear.sync.CodecUiState
@@ -93,6 +94,7 @@ fun CodecScreen(
     state: CodecUiState,
     phoneConnected: Boolean,
     onStepAgent: (Int) -> Unit,
+    onToggleInputMode: () -> Unit = {},
     onStartPushToTalk: () -> Unit,
     onFinishPushToTalk: () -> Unit,
     onCancelTurn: () -> Unit,
@@ -243,10 +245,13 @@ fun CodecScreen(
                 frequency = state.activeFrequency,
                 agentIndex = state.selectedIndex,
                 agentCount = state.agents.size,
+                inputMode = state.inputMode,
+                isTurnActive = state.isTurnActive,
                 phoneConnected = phoneConnected,
                 turnState = state.turnState,
                 pulsePhase = pulsePhase,
                 accentColor = accentColor,
+                onToggleInputMode = onToggleInputMode,
                 onBack = onBack,
             )
 
@@ -335,6 +340,8 @@ fun CodecScreen(
 
             CodecPttControl(
                 turnState = state.turnState,
+                inputMode = state.inputMode,
+                speechDetected = state.speechDetected,
                 hasAgent = activeAgent != null,
                 accentColor = accentColor,
                 onStartPushToTalk = onStartPushToTalk,
@@ -351,10 +358,13 @@ private fun CodecHeaderHud(
     frequency: String,
     agentIndex: Int,
     agentCount: Int,
+    inputMode: CodecInputMode,
+    isTurnActive: Boolean,
     phoneConnected: Boolean,
     turnState: CodecTurnState,
     pulsePhase: Float,
     accentColor: Color,
+    onToggleInputMode: () -> Unit,
     onBack: () -> Unit,
 ) {
     Row(
@@ -378,25 +388,47 @@ private fun CodecHeaderHud(
         Text(
             text = frequency,
             color = accentColor,
-            fontSize = 12.sp,
+            fontSize = 11.sp,
             fontFamily = FontFamily.Monospace,
             fontWeight = FontWeight.Bold,
-            letterSpacing = 1.sp,
+            letterSpacing = 0.8.sp,
         )
-        Spacer(modifier = Modifier.width(6.dp))
+        Spacer(modifier = Modifier.width(5.dp))
         CodecSignalBars(
             connected = phoneConnected,
             turnState = turnState,
             pulsePhase = pulsePhase,
             accentColor = accentColor,
-            modifier = Modifier.size(width = 24.dp, height = 11.dp),
+            modifier = Modifier.size(width = 20.dp, height = 10.dp),
+        )
+        Spacer(modifier = Modifier.width(5.dp))
+        Text(
+            text = inputMode.badgeLabel,
+            color = if (inputMode == CodecInputMode.HANDS_FREE_VAD) CodecCyan else CodecPhosphor,
+            fontSize = 8.sp,
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier
+                .clip(RoundedCornerShape(6.dp))
+                .background(CodecPanel)
+                .border(
+                    width = 1.dp,
+                    color = if (inputMode == CodecInputMode.HANDS_FREE_VAD) {
+                        CodecCyan.copy(alpha = 0.6f)
+                    } else {
+                        CodecPhosphorSoft
+                    },
+                    shape = RoundedCornerShape(6.dp),
+                )
+                .clickable(enabled = !isTurnActive, onClick = onToggleInputMode)
+                .padding(horizontal = 5.dp, vertical = 1.dp),
         )
         if (agentCount > 1 && agentIndex >= 0) {
-            Spacer(modifier = Modifier.width(6.dp))
+            Spacer(modifier = Modifier.width(4.dp))
             Text(
                 text = "${agentIndex + 1}/$agentCount",
                 color = CodecTextDim,
-                fontSize = 9.sp,
+                fontSize = 8.sp,
                 fontFamily = FontFamily.Monospace,
             )
         }
@@ -699,6 +731,8 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawRetroSilhouette
 @Composable
 private fun CodecPttControl(
     turnState: CodecTurnState,
+    inputMode: CodecInputMode,
+    speechDetected: Boolean,
     hasAgent: Boolean,
     accentColor: Color,
     onStartPushToTalk: () -> Unit,
@@ -708,10 +742,14 @@ private fun CodecPttControl(
 ) {
     val label = when {
         !hasAgent -> "SYNC AGENTS"
-        turnState == CodecTurnState.LISTENING -> "SEND"
+        turnState == CodecTurnState.LISTENING -> when (inputMode) {
+            CodecInputMode.HANDS_FREE_VAD -> if (speechDetected) "SEND NOW" else "CANCEL"
+            CodecInputMode.WALKIE_TALKIE -> "RELEASE TO SEND"
+        }
         turnState == CodecTurnState.CONNECTING -> "CANCEL"
         turnState == CodecTurnState.THINKING -> "CANCEL"
         turnState == CodecTurnState.SPEAKING -> "STOP"
+        inputMode == CodecInputMode.WALKIE_TALKIE -> "HOLD TO TALK"
         else -> "TALK"
     }
 
@@ -729,7 +767,7 @@ private fun CodecPttControl(
                 },
             )
             .border(1.5.dp, accentColor, RoundedCornerShape(18.dp))
-            .pointerInput(turnState, hasAgent) {
+            .pointerInput(turnState, inputMode, speechDetected, hasAgent) {
                 detectTapGestures(
                     onPress = {
                         if (!hasAgent) {
@@ -739,18 +777,24 @@ private fun CodecPttControl(
                         }
                         when (turnState) {
                             CodecTurnState.IDLE, CodecTurnState.ERROR -> {
-                                val downAt = System.currentTimeMillis()
-                                onStartPushToTalk()
-                                val released = tryAwaitRelease()
-                                val heldMs = System.currentTimeMillis() - downAt
-                                // Support both hold-to-talk (>=420ms) and tap-to-toggle (<420ms).
-                                if (released && heldMs >= 420L) {
+                                if (inputMode == CodecInputMode.WALKIE_TALKIE) {
+                                    // Strict hold-to-talk: release always ends capture (never latches open).
+                                    onStartPushToTalk()
+                                    tryAwaitRelease()
                                     onFinishPushToTalk()
+                                } else {
+                                    // Hands-free VAD: single tap starts listening; auto-sends on silence.
+                                    tryAwaitRelease()
+                                    onStartPushToTalk()
                                 }
                             }
                             CodecTurnState.LISTENING -> {
                                 tryAwaitRelease()
-                                onFinishPushToTalk()
+                                if (inputMode == CodecInputMode.HANDS_FREE_VAD && !speechDetected) {
+                                    onCancelTurn()
+                                } else {
+                                    onFinishPushToTalk()
+                                }
                             }
                             CodecTurnState.CONNECTING,
                             CodecTurnState.THINKING,
@@ -780,7 +824,14 @@ private fun buildCodecCaptionLine(
     elapsedSec: Long,
     phoneConnected: Boolean,
 ): String = when (state.turnState) {
-    CodecTurnState.LISTENING -> "TX 0:%02d · Release or tap SEND".format(elapsedSec)
+    CodecTurnState.LISTENING -> when (state.inputMode) {
+        CodecInputMode.HANDS_FREE_VAD -> if (state.speechDetected) {
+            "Hearing you · 0:%02d".format(elapsedSec)
+        } else {
+            "Listening · speak now"
+        }
+        CodecInputMode.WALKIE_TALKIE -> "TX 0:%02d · Release to send".format(elapsedSec)
+    }
     CodecTurnState.CONNECTING -> state.statusText.ifEmpty { "Opening Codec link..." }
     CodecTurnState.THINKING -> state.statusText.ifEmpty {
         state.transcript.ifEmpty { "Waiting for reply..." }
@@ -791,7 +842,8 @@ private fun buildCodecCaptionLine(
         !state.approvalStatusMessage.isNullOrBlank() -> state.approvalStatusMessage
         state.agents.isEmpty() -> if (phoneConnected) "Add an agent on phone" else "Phone disconnected"
         state.captionText.isNotEmpty() -> state.captionText
-        else -> "Hold or tap TALK"
+        state.inputMode == CodecInputMode.WALKIE_TALKIE -> "Hold to talk"
+        else -> "Tap TALK · auto-sends"
     }
 }
 

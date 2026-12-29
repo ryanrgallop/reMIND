@@ -11,6 +11,7 @@ object WearCodecStore {
     private const val KEY_AGENTS_JSON = "codec_agents_json"
     private const val KEY_SELECTED_AGENT_ID = "codec_selected_agent_id"
     private const val KEY_AGENTS_UPDATED_AT = "codec_agents_updated_at_ms"
+    private const val KEY_INPUT_MODE = "codec_input_mode"
 
     private val _state = MutableStateFlow(CodecUiState())
     val state: StateFlow<CodecUiState> = _state.asStateFlow()
@@ -20,15 +21,27 @@ object WearCodecStore {
         val rawJson = prefs.getString(KEY_AGENTS_JSON, "").orEmpty()
         val selected = prefs.getString(KEY_SELECTED_AGENT_ID, null)
         val updatedAt = prefs.getLong(KEY_AGENTS_UPDATED_AT, 0L)
+        val inputMode = CodecInputMode.fromWire(prefs.getString(KEY_INPUT_MODE, null))
         val agents = CodecRosterParser.parseAgentsJson(rawJson)
         val resolvedId = agents.getOrNull(CodecRosterParser.resolveSelectedAgentIndex(agents, selected))?.id
         _state.update {
             it.copy(
                 agents = agents,
                 selectedAgentId = resolvedId,
+                inputMode = inputMode,
                 lastSyncedAtMs = updatedAt,
             )
         }
+    }
+
+    fun toggleInputMode(context: Context): CodecInputMode {
+        val next = _state.value.inputMode.toggled()
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_INPUT_MODE, next.wireValue)
+            .apply()
+        _state.update { it.copy(inputMode = next, errorMessage = null) }
+        return next
     }
 
     fun applyRoster(context: Context, agentsJson: String, updatedAtMs: Long = System.currentTimeMillis()): Boolean {
@@ -99,16 +112,30 @@ object WearCodecStore {
                 turnState = CodecTurnState.LISTENING,
                 activeTurnId = turnId,
                 awaitingAudioTurnId = null,
+                speechDetected = false,
                 listeningStartedAtMs = System.currentTimeMillis(),
                 amplitude = 0.08f,
                 amplitudeHistory = List(CodecUiState.AMPLITUDE_HISTORY_SIZE) { 0f },
                 transcript = "",
-                statusText = "Transmitting...",
+                statusText = if (it.inputMode == CodecInputMode.HANDS_FREE_VAD) {
+                    "Listening..."
+                } else {
+                    "Transmitting..."
+                },
                 captionText = "",
                 errorMessage = null,
                 passivePausedForCodec = passivePaused,
                 staticBurstNonce = it.staticBurstNonce + 1,
             )
+        }
+    }
+
+    fun markSpeechDetected(turnId: String) {
+        _state.update {
+            if (it.activeTurnId != turnId || it.turnState != CodecTurnState.LISTENING || it.speechDetected) {
+                return@update it
+            }
+            it.copy(speechDetected = true, statusText = "Hearing you...")
         }
     }
 
@@ -198,6 +225,7 @@ object WearCodecStore {
                 turnState = CodecTurnState.IDLE,
                 activeTurnId = null,
                 awaitingAudioTurnId = null,
+                speechDetected = false,
                 amplitude = 0f,
                 amplitudeHistory = List(CodecUiState.AMPLITUDE_HISTORY_SIZE) { 0f },
                 statusText = "",

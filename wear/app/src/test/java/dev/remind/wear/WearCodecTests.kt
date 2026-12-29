@@ -1,11 +1,14 @@
 package dev.remind.wear
 
 import dev.remind.wear.audio.CodecPcmUtils
+import dev.remind.wear.audio.CodecVadDecision
+import dev.remind.wear.audio.CodecVadEndpointDetector
 import dev.remind.wear.audio.PassiveRecordingGate
 import dev.remind.wear.sync.CodecAgent
 import dev.remind.wear.sync.CodecApprovalParser
 import dev.remind.wear.sync.CodecApprovalReducer
 import dev.remind.wear.sync.CodecApprovalResult
+import dev.remind.wear.sync.CodecInputMode
 import dev.remind.wear.sync.CodecRosterParser
 import dev.remind.wear.sync.CodecTurnEvent
 import dev.remind.wear.sync.CodecTurnReducer
@@ -351,5 +354,61 @@ class WearCodecTests {
         state = CodecTurnReducer.selectAgent(state, gaia.id)
         assertEquals(gaia.id, state.selectedAgentId)
         assertEquals("Gaia reply only", state.captionText)
+    }
+
+    @Test
+    fun vadEndpointDetectorAutoStopsAfterTrailingSilence() {
+        val vad = CodecVadEndpointDetector(
+            minSpeechMs = 180L,
+            trailingSilenceMs = 1_200L,
+            noSpeechTimeoutMs = 6_000L,
+            minTotalDurationMs = 600L,
+        )
+        var t = 0L
+        // 300ms ambient quiet room before speech
+        repeat(6) {
+            t += 50L
+            assertEquals(CodecVadDecision.CONTINUE, vad.onFrame(0.02f, t))
+        }
+        assertFalse(vad.hasDetectedSpeech)
+
+        // 500ms of clear speech
+        repeat(10) {
+            t += 50L
+            assertEquals(CodecVadDecision.CONTINUE, vad.onFrame(0.28f, t))
+        }
+        assertTrue(vad.hasDetectedSpeech)
+
+        // 1150ms of trailing silence should still continue
+        repeat(23) {
+            t += 50L
+            assertEquals(CodecVadDecision.CONTINUE, vad.onFrame(0.02f, t))
+        }
+        // Reaching 1200ms trailing silence triggers AUTO_SEND
+        t += 50L
+        assertEquals(CodecVadDecision.AUTO_SEND, vad.onFrame(0.02f, t))
+    }
+
+    @Test
+    fun vadEndpointDetectorTimesOutOnPureSilenceAndAdaptsNoiseFloor() {
+        val vad = CodecVadEndpointDetector(noSpeechTimeoutMs = 6_000L)
+        var decision = CodecVadDecision.CONTINUE
+        var t = 0L
+        // Moderate constant ambient noise (0.07) below onset floor should not falsely trigger speech
+        while (t < 6_000L) {
+            t += 100L
+            decision = vad.onFrame(0.07f, t)
+        }
+        assertFalse(vad.hasDetectedSpeech)
+        assertEquals(CodecVadDecision.NO_SPEECH_TIMEOUT, decision)
+    }
+
+    @Test
+    fun inputModeWireRoundTripAndToggle() {
+        assertEquals(CodecInputMode.HANDS_FREE_VAD, CodecInputMode.fromWire(null))
+        assertEquals(CodecInputMode.HANDS_FREE_VAD, CodecInputMode.fromWire("vad"))
+        assertEquals(CodecInputMode.WALKIE_TALKIE, CodecInputMode.fromWire("ptt"))
+        assertEquals(CodecInputMode.WALKIE_TALKIE, CodecInputMode.HANDS_FREE_VAD.toggled())
+        assertEquals(CodecInputMode.HANDS_FREE_VAD, CodecInputMode.WALKIE_TALKIE.toggled())
     }
 }
