@@ -539,23 +539,6 @@ class MockAgentHandler(BaseHTTPRequestHandler):
 
         self._start_sse(extra_headers=extra_headers)
         try:
-            if state.enable_approvals and "approve" in prompt.lower():
-                ext_appr_id = f"mock-appr-{uuid.uuid4().hex[:8]}"
-                self._write_sse(
-                    "approval_request",
-                    {
-                        "approval_id": ext_appr_id,
-                        "title": "Confirm proposed action",
-                        "summary": f"Execute requested action for: {prompt.strip()[:120]}",
-                        "action_type": "mock_confirmed_action",
-                        "arguments": {"prompt": prompt.strip()[:80]},
-                        "callback_url": f"/approvals/{ext_appr_id}/decision",
-                        "external_thread_id": thread_id,
-                    },
-                )
-                if state.chunk_delay_s > 0:
-                    time.sleep(state.chunk_delay_s)
-
             for piece in _split_chunks(reply, chunk_size=24):
                 chunk = {
                     "id": completion_id,

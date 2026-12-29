@@ -298,7 +298,7 @@ object CodecTurnReducer {
 
     fun applyTurnEvent(state: CodecUiState, event: CodecTurnEvent): CodecUiState {
         val currentTurn = state.activeTurnId
-        if (currentTurn != null && event.turnId != currentTurn) {
+        if (currentTurn == null || event.turnId != currentTurn) {
             return state
         }
         return when (event.event) {

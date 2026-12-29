@@ -230,8 +230,7 @@ def create_app(config: Optional[SpeechConfig] = None) -> FastAPI:
             if not transcriber.ready:
                 return JSONResponse(status_code=503, content={"detail": "STT model loading, try again shortly"})
             surface = request.headers.get("X-Omi-STT-Surface", "").strip().lower()
-            # Interactive voice-turn and live-window requests jump ahead of passive /v2 backfill chunks.
-            lane = "backfill" if surface == "backfill" else "live"
+            lane = "live" if surface in {"live-window", "interactive", "voice"} else "backfill"
 
             queue_deadline: Optional[float] = None
             if surface == "live-window":

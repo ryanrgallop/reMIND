@@ -234,7 +234,7 @@ You may also return `X-External-Thread-Id` (or `X-Thread-Id`) as an HTTP respons
 | --- | --- | --- |
 | `status` | `{"text": "Checking memories...", "external_thread_id": "..."}` | Intermediate thinking or status line |
 | `tool` | `{"name": "search_memories", "status": "running", "text": "Searching memories"}` | Tool invocation progress |
-| `approval_request` | `{"approval_id": "ext-42", "title": "Send invite", "summary": "...", "action_type": "calendar_invite", "arguments": {}, "callback_url": "/approvals/ext-42/decision"}` | Enqueues a pending wrist/phone approval and rings the watch |
+| `approval_request` | `{"approval_id": "ext-42", "title": "Send invite", "summary": "...", "action_type": "calendar_invite", "arguments": {}, "callback_url": "/approvals/ext-42/decision"}` | Enqueues a pending server-side approval and rings the Wear OS watch (REST API fallback when no watch is paired) |
 | `delta` | `{"text": "Alex asked you to "}` | Incremental reply text chunk (also accepts `delta` or `content`) |
 | `done` | `{"text": "<full reply>", "external_thread_id": "thread-main", "finish_reason": "stop"}` | Final event; if `text` is omitted, reMIND joins prior `delta` chunks |
 | `error` | `{"code": "upstream_error", "message": "...", "retryable": false}` | Terminal failure (`code: "timeout"` and `"cancelled"` map to typed errors) |
@@ -286,7 +286,7 @@ When an agent advertises `capabilities.approvals: true` and emits an `approval_r
 
 ### 5. Proactive Agent-to-Watch Ring (`POST /v1/external-agents/{agent_id}/ring`)
 
-Agents can proactively buzz the wrist Codec screen when background work finishes or confirmation is needed (authenticated with either a user JWT or a scoped `omi_mcp_...` API key):
+Agents can proactively ring the wrist Codec screen when background work finishes (`completed_work` or `callback_ready`) or confirmation is needed (`approval_pending`). Authenticated with either a user JWT or an `omi_mcp_...` API key explicitly granted the opt-in `agents.notify` scope (rate-limited to `30/min` per user by default):
 
 ```json
 {
@@ -297,7 +297,9 @@ Agents can proactively buzz the wrist Codec screen when background work finishes
 }
 ```
 
-Approval **decisions** (`POST /v1/approvals/{approval_id}/decision`) strictly require a user JWT and reject MCP API keys so an external agent can never approve its own requests.
+When `audio_url` is supplied (for `callback_ready` rings), it must be a server-relative `/v1/external-agents/{agent_id}/voice-audio/{audio_id}` path matching the target agent; external URLs are rejected (`422`) so client Bearer tokens are never sent off-origin.
+
+Approval **decisions** (`POST /v1/approvals/{approval_id}/decision`) strictly require a user JWT and reject MCP API keys so an external agent can never approve its own requests. Currently interactive approval cards render on the Wear OS watch (phone/desktop callers can resolve via REST API; an in-app phone approval UI is planned).
 
 ## Option A Thread Model & Chat/Voice Routing
 
@@ -331,9 +333,13 @@ Both `POST /v2/messages` (query params or JSON body) and `POST /v2/voice-message
 Accepts an audio clip (`multipart/form-data` field `file`/`audio`/`files`, or raw request body in WAV, Ogg/Opus, WebM, or `encoding=linear16` PCM), transcribes it through reMIND's configured STT service, runs an Option A turn against the agent, and synthesizes the reply through 3-step TTS.
 
 Optional query or form parameters:
-- `stream`: `true` (or `Accept: text/event-stream`) returns SSE events (`transcript`, `status`, `tool`, `delta`, `audio`, `done`, `error`); `false` (default when `Accept` is JSON) returns a single JSON object.
+- `stream`: `true` (or `Accept: text/event-stream`) returns SSE events (`transcript`, `status`, `tool`, `delta`, `audio`, `delegated`, `done`, `error`); `false` (default when `Accept` is JSON) returns a single JSON object.
 - `include_audio`: `true` (default) embeds `audio_base64` alongside `audio_url`; `false` returns only `audio_url` (fetchable via `GET /v1/external-agents/{agent_id}/voice-audio/{audio_id}`).
+- `frontdesk`: optional boolean override for the opt-in voice triage front-desk (`live` vs immediate background `delegate`).
+- `detach_after_seconds`: seconds to wait for the first text `delta` before detaching the still-running turn to a background job that pre-synthesizes a `callback_ready` ring (`0` disables auto-detach; once text begins streaming, the reply finishes live instead of cutting off mid-sentence).
 - `thread_mode`, `chat_session_id`, `language`, `voice_id`, `response_format` (`mp3` or `wav`, default `mp3`), `encoding`, `sample_rate`, `channels`.
+
+The Flutter phone app also exposes a **Phone Voice Mode** sheet (waveform button in the Chat header when an external agent is active) with hands-free `AUTO` continuous calls, `HOLD` walkie-talkie mode, inline SSE MP3 playback, background detach, and an in-sheet callback banner.
 
 ## 3-Step Per-Agent Voice (TTS) Resolution
 
@@ -407,9 +413,13 @@ curl -fsS -X POST "http://127.0.0.1:8000/v1/external-agents/$AGENT_ID/voice-turn
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `ENCRYPTION_SECRET` | Required (>=32 bytes) | Master key used with HKDF-SHA256 to encrypt per-user `auth_header` secrets at rest |
+| `OMI_EXTERNAL_AGENTS_ALLOW_PRIVATE_NETS` | Auto (`true` when signup locked / single-user, `false` on open signup) | Permit external agents on RFC1918 LAN, tailnet, or `host.docker.internal` (cloud metadata, loopback, and internal Compose services stay blocked) |
+| `EXTERNAL_AGENT_VOICE_FRONTDESK_ENABLED` | `false` | Opt-in fast LLM classifier (`live` vs immediate `delegate`) for `/voice-turn` |
+| `EXTERNAL_AGENT_VOICE_DETACH_SECONDS` | `6.0` | Pre-first-token wait window before detaching a slow voice turn to a background `callback_ready` ring |
 | `EXTERNAL_AGENT_DISCOVERY_TTL_SECONDS` | `60` | In-memory cache TTL for successful `GET /agent.json` manifests |
 | `EXTERNAL_AGENT_AVATAR_TTL_SECONDS` | `300` | In-memory cache TTL for proxied 240x240 PNG avatar thumbnails |
-| `EXTERNAL_AGENT_VOICE_AUDIO_TTL_SECONDS` | `300` | In-memory cache TTL for `/v1/external-agents/{agent_id}/voice-audio/{audio_id}` clips |
+| `EXTERNAL_AGENT_VOICE_AUDIO_TTL_SECONDS` | `300` | Disk-backed TTL for `/v1/external-agents/{agent_id}/voice-audio/{audio_id}` clips |
+| `EXTERNAL_AGENT_CALLBACK_AUDIO_TTL_SECONDS` | `1800` | Disk-backed TTL for pre-synthesized `callback_ready` audio clips (shared across workers, 128 MiB default budget) |
 | `OMI_TTS_SPEECH_URL` | Unset | Optional OpenAI-compatible `/v1/audio/speech` override for Steps 2 and 3 |
 | `TTS_EXTERNAL_URL` | Unset | External TTS base URL used when `TTS_MODE=external` (or `OMI_GEMINI_TTS_URL` is unset) |
 | `TTS_EXTERNAL_API_KEY` | Unset | Optional Bearer token sent to external `/v1/audio/speech` |

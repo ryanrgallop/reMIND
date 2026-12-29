@@ -29,6 +29,12 @@ Watch Mic (16 kHz mono)
 - Open **Recording Devices** from the top-left device pill, the Home Watch card, or **Settings -> Recording Devices** to inspect live statuses for Watch, Omi Pendant (`Standby (paused for Watch)` when suppressed), and Phone Microphone together, switch the active source, toggle Watch recording remotely, flip **Upload only when charging** or **Silero VAD**, and drain queued watch chunks.
 - Starting recording directly on the watch automatically activates the watch and pauses Omi pendant capture; stopping watch recording resumes Omi automatically when connected.
 
+### Wrist Voice Codec, Approvals & Incoming Callbacks
+- Tap the agent card on the watch home screen to open the round-safe **Codec** voice screen (with synced agent portrait thumbnails, rotary/swipe agent switcher, and `FLAG_KEEP_SCREEN_ON` while a turn or ring is active).
+- **Hands-Free `AUTO` & Walkie-Talkie `HOLD` modes:** `AUTO` uses on-device Silero VAD v5 for continuous multi-turn voice calls (automatically pausing passive ambient capture via `PassiveRecordingGate` and re-arming the mic after each reply); `HOLD` provides push-to-talk.
+- **Background detach & full-screen callback ringing:** Tap **RING ME** (or let a slow lookup auto-detach) to drop your wrist while the agent finishes in the background. When the `callback_ready` ring arrives, the watch wakes with a full-screen **ANSWER / LATER** screen and repeating chime + vibration loop (~22 s before falling back to a quiet missed-call notification).
+- **Wrist approval cards:** Pending server-side approval requests buzz the watch with **ALLOW** (`allow_once`) and **DENY** actions — never "Always".
+
 ## Build & Install Requirements
 
 Google Play Services Wear OS `DataLayer` requires the phone APK and watch APK to share **both**:

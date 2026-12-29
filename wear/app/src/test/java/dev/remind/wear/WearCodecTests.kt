@@ -134,6 +134,15 @@ class WearCodecTests {
         val history = CodecTurnReducer.pushAmplitude(List(CodecUiState.AMPLITUDE_HISTORY_SIZE) { 0f }, 1.5f)
         assertEquals(CodecUiState.AMPLITUDE_HISTORY_SIZE, history.size)
         assertEquals(1f, history.last(), 0.001f)
+
+        // After cancelling/detaching (activeTurnId == null), stale in-flight BT packets must not resurrect the turn.
+        val idle = state.copy(turnState = CodecTurnState.IDLE, activeTurnId = null, awaitingAudioTurnId = null)
+        val afterStale = CodecTurnReducer.applyTurnEvent(
+            idle,
+            CodecTurnEvent(turnId = "turn_1", agentId = agent.id, event = "status", statusText = "Still thinking"),
+        )
+        assertEquals(CodecTurnState.IDLE, afterStale.turnState)
+        assertNull(afterStale.activeTurnId)
     }
 
     @Test

@@ -1,0 +1,1525 @@
+diff --git a/backend/config/mcp_scopes.py b/backend/config/mcp_scopes.py
+index 9ddf305..a74186a 100644
+--- a/backend/config/mcp_scopes.py
++++ b/backend/config/mcp_scopes.py
+@@ -37,6 +37,7 @@ MCP_OPT_IN_SCOPES = [
+     "speakers.assign",
+     "speakers.train",
+     "review.read",
++    "agents.notify",
+ ]
+ 
+ # Umbrella write scopes that satisfy their granular CRUD equivalents for
+@@ -98,6 +99,7 @@ MCP_SCOPE_PRESETS = {
+         "speakers.assign",
+         "speakers.train",
+         "review.read",
++        "agents.notify",
+     ],
+ }
+ 
+diff --git a/backend/database/approval_queue.py b/backend/database/approval_queue.py
+index 363a3de..29c9870 100644
+--- a/backend/database/approval_queue.py
++++ b/backend/database/approval_queue.py
+@@ -2,6 +2,7 @@ from __future__ import annotations
+ 
+ from datetime import datetime, timedelta, timezone
+ import threading
++import time
+ from typing import Any, Literal, Optional
+ import uuid
+ 
+@@ -231,6 +232,39 @@ def list_approval_requests(
+     return records[: max(1, min(limit, 200))]
+ 
+ 
++def _acquire_claim_redis_lock(uid: str, approval_id: str) -> Optional[tuple[Any, str, str]]:
++    try:
++        import database.redis_db as redis_db
++
++        redis_client = getattr(redis_db, 'r', None)
++    except Exception:
++        return None
++    if redis_client is None:
++        return None
++    lock_key = f'approval_claim_lock:{uid}:{approval_id}'
++    token = uuid.uuid4().hex
++    deadline = time.monotonic() + 5.0
++    try:
++        while time.monotonic() < deadline:
++            if redis_client.set(lock_key, token, nx=True, ex=10):
++                return redis_client, lock_key, token
++            time.sleep(0.02)
++    except Exception:
++        return None
++    return None
++
++
++def _release_claim_redis_lock(handle: Optional[tuple[Any, str, str]]) -> None:
++    if handle is None:
++        return
++    redis_client, lock_key, token = handle
++    try:
++        if redis_client.get(lock_key) in (token, token.encode('utf-8')):
++            redis_client.delete(lock_key)
++    except Exception:
++        pass
++
++
+ def claim_approval_decision(
+     uid: str,
+     approval_id: str,
+@@ -243,33 +277,37 @@ def claim_approval_decision(
+ ) -> tuple[Optional[ApprovalRequestRecord], Optional[str]]:
+     """Atomically claim a pending approval so allow_once can never execute twice."""
+     current = now or datetime.now(timezone.utc)
+-    with _CLAIM_LOCK:
+-        col = _approvals_collection(uid, firestore_client)
+-        snap = col.document(approval_id).get()
+-        if not getattr(snap, 'exists', False):
+-            return None, 'not_found'
+-        data = snap.to_dict()
+-        if not isinstance(data, dict):
+-            return None, 'not_found'
+-        record = _doc_to_approval(uid, snap.id, data)
+-        if record.status == 'pending' and current >= record.expires_at:
+-            col.document(record.id).set({'status': 'expired', 'resolved_at': current}, merge=True)
+-            return record.model_copy(update={'status': 'expired', 'resolved_at': current}), 'expired'
+-        if record.status != 'pending':
+-            return record, 'already_resolved'
+-
+-        next_status: ApprovalStatus = 'approved' if decision == 'allow_once' else 'denied'
+-        claimed = record.model_copy(
+-            update={
+-                'status': next_status,
+-                'decision': decision,
+-                'decided_via': decided_via,
+-                'decision_note': note,
+-                'resolved_at': current,
+-            }
+-        )
+-        col.document(record.id).set(_approval_to_doc(claimed))
+-        return claimed, None
++    redis_handle = _acquire_claim_redis_lock(uid, approval_id)
++    try:
++        with _CLAIM_LOCK:
++            col = _approvals_collection(uid, firestore_client)
++            snap = col.document(approval_id).get()
++            if not getattr(snap, 'exists', False):
++                return None, 'not_found'
++            data = snap.to_dict()
++            if not isinstance(data, dict):
++                return None, 'not_found'
++            record = _doc_to_approval(uid, snap.id, data)
++            if record.status == 'pending' and current >= record.expires_at:
++                col.document(record.id).set({'status': 'expired', 'resolved_at': current}, merge=True)
++                return record.model_copy(update={'status': 'expired', 'resolved_at': current}), 'expired'
++            if record.status != 'pending':
++                return record, 'already_resolved'
++
++            next_status: ApprovalStatus = 'approved' if decision == 'allow_once' else 'denied'
++            claimed = record.model_copy(
++                update={
++                    'status': next_status,
++                    'decision': decision,
++                    'decided_via': decided_via,
++                    'decision_note': note,
++                    'resolved_at': current,
++                }
++            )
++            col.document(record.id).set(_approval_to_doc(claimed))
++            return claimed, None
++    finally:
++        _release_claim_redis_lock(redis_handle)
+ 
+ 
+ def update_approval_outcome(
+@@ -410,3 +448,15 @@ def resolve_rings_for_approval(
+             col.document(doc_id).set({'status': status, 'acked_at': current}, merge=True)
+             updated += 1
+     return updated
++
++
++def delete_all_user_approvals_and_rings(uid: str, *, firestore_client: Any = None) -> int:
++    deleted = 0
++    for col in (_approvals_collection(uid, firestore_client), _rings_collection(uid, firestore_client)):
++        for doc_id, _data in _iter_docs(col):
++            try:
++                col.document(doc_id).delete()
++                deleted += 1
++            except Exception:
++                pass
++    return deleted
+diff --git a/backend/database/external_agents.py b/backend/database/external_agents.py
+index 009de41..916eb1c 100644
+--- a/backend/database/external_agents.py
++++ b/backend/database/external_agents.py
+@@ -316,3 +316,15 @@ def delete_external_agent(uid: str, agent_id: str, *, firestore_client: Any = No
+         return False
+     doc_ref.delete()
+     return True
++
++
++def delete_all_user_external_agents(uid: str, *, firestore_client: Any = None) -> int:
++    col = _collection(uid, firestore_client)
++    deleted = 0
++    for doc_id, _data in _iter_docs(col):
++        try:
++            col.document(doc_id).delete()
++            deleted += 1
++        except Exception:
++            pass
++    return deleted
+diff --git a/backend/models/approval_queue.py b/backend/models/approval_queue.py
+index 6332785..dd44dc3 100644
+--- a/backend/models/approval_queue.py
++++ b/backend/models/approval_queue.py
+@@ -1,12 +1,15 @@
+ from __future__ import annotations
+ 
+ from datetime import datetime
++import re
+ from typing import Any, Literal, Optional
+ 
+ from pydantic import BaseModel, Field, field_validator
+ 
+ from models.external_agent import validate_external_agent_url
+ 
++_VOICE_AUDIO_PATH_RE = re.compile(r'^/v1/external-agents/[A-Za-z0-9_-]{1,80}/voice-audio/[A-Za-z0-9_-]{1,80}$')
++
+ ApprovalKind = Literal['mcp_mutation', 'external_agent']
+ ApprovalStatus = Literal['pending', 'approved', 'denied', 'expired', 'failed']
+ ApprovalDecision = Literal['allow_once', 'deny']
+@@ -223,9 +226,9 @@ class AgentRingCreate(BaseModel):
+         cleaned = value.strip()
+         if not cleaned:
+             return None
+-        if cleaned.startswith('/'):
+-            return cleaned[:512]
+-        return validate_external_agent_url(cleaned, field_name='audio_url', strip_trailing_slash=False)
++        if not _VOICE_AUDIO_PATH_RE.fullmatch(cleaned):
++            raise ValueError('audio_url must be a server-relative /v1/external-agents/<agent_id>/voice-audio/<audio_id> path')
++        return cleaned
+ 
+     @field_validator('reply_text')
+     @classmethod
+diff --git a/backend/models/external_agent.py b/backend/models/external_agent.py
+index c68511f..71bf40f 100644
+--- a/backend/models/external_agent.py
++++ b/backend/models/external_agent.py
+@@ -6,6 +6,8 @@ from urllib.parse import urlparse
+ 
+ from pydantic import BaseModel, Field, field_validator
+ 
++from models.external_agent_net_safety import validate_outbound_url
++
+ ExternalAgentAdapterKind = Literal['openai', 'remind_agent']
+ ExternalAgentThreadMode = Literal['main', 'dedicated', 'new']
+ 
+@@ -24,6 +26,7 @@ def validate_external_agent_url(value: str, *, field_name: str = 'endpoint_url',
+         raise ValueError(f'{field_name} must include a hostname')
+     if parsed.username is not None or parsed.password is not None:
+         raise ValueError(f'{field_name} must not contain embedded credentials; use auth_header instead')
++    validate_outbound_url(url, field_name=field_name, resolve_dns=False)
+     if strip_trailing_slash and url.endswith('/'):
+         url = url.rstrip('/')
+     return url
+diff --git a/backend/models/external_agent_net_safety.py b/backend/models/external_agent_net_safety.py
+new file mode 100644
+index 0000000..2a47210
+--- /dev/null
++++ b/backend/models/external_agent_net_safety.py
+@@ -0,0 +1,168 @@
++from __future__ import annotations
++
++import ipaddress
++import os
++import socket
++from typing import Optional
++from urllib.parse import urlparse
++
++import httpx
++
++_TRUTHY = {'1', 'true', 'yes', 'on'}
++_FALSY = {'0', 'false', 'no', 'off'}
++
++# Cloud instance metadata and link-local control-plane hosts are always blocked.
++_BLOCKED_METADATA_HOSTS = frozenset(
++    {
++        '169.254.169.254',
++        'fd00:ec2::254',
++        'metadata',
++        'metadata.google.internal',
++        'metadata.goog',
++    }
++)
++
++# Internal Docker Compose service names in reMIND are never valid external agent targets.
++_BLOCKED_INTERNAL_HOSTS = frozenset(
++    {
++        'postgres',
++        'kor',
++        'redis',
++        'qdrant',
++        'pinecone-qdrant',
++        'typesense',
++        'llm-shim',
++        'speech',
++        'tts-kokoro',
++        'scheduler',
++        'omi-pusher',
++        'omi-finalizer',
++        'omi-backend',
++        'desktop-backend',
++    }
++)
++
++_PRIVATE_HOST_ALIASES = frozenset({'host.docker.internal', 'gateway.docker.internal'})
++_LOOPBACK_HOST_ALIASES = frozenset({'localhost', 'localhost.localdomain'})
++# RFC 6598 shared/CGNAT space (0x64400000/10) and cloud metadata (0x646464c8)
++_CGNAT_NET = ipaddress.IPv4Network((0x64400000, 10))
++_ALIBABA_META_IP = ipaddress.IPv4Address(0x646464C8)
++_AWS_META_V6 = ipaddress.ip_address('fd00:ec2::254')
++
++
++def allow_private_external_agent_nets() -> bool:
++    raw = os.getenv('OMI_EXTERNAL_AGENTS_ALLOW_PRIVATE_NETS', '').strip().lower()
++    if raw in _TRUTHY:
++        return True
++    if raw in _FALSY:
++        return False
++    # Safe default: block LAN / host.docker.internal targets when open signup is active,
++    # while allowing private/tailnet agents automatically on locked single-owner installs.
++    allow_signup = os.getenv('OMI_AUTH_ALLOW_SIGNUP', 'true').strip().lower() in _TRUTHY
++    single_user = os.getenv('OMI_AUTH_SINGLE_USER', 'false').strip().lower() in _TRUTHY
++    return single_user or not allow_signup
++
++
++def allow_loopback_external_agent_nets() -> bool:
++    raw = os.getenv('OMI_EXTERNAL_AGENTS_ALLOW_LOOPBACK', '').strip().lower()
++    return raw in _TRUTHY
++
++
++def _parse_ip(host: str) -> Optional[ipaddress.IPv4Address | ipaddress.IPv6Address]:
++    cleaned = host.strip().strip('[]')
++    if '%' in cleaned:
++        cleaned = cleaned.split('%', 1)[0]
++    try:
++        ip = ipaddress.ip_address(cleaned)
++    except ValueError:
++        return None
++    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
++        return ip.ipv4_mapped
++    return ip
++
++
++def check_outbound_ip(
++    ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
++    *,
++    allow_private: bool,
++    allow_loopback: bool,
++) -> Optional[str]:
++    if ip.is_link_local or ip == _ALIBABA_META_IP or ip == _AWS_META_V6:
++        return 'targets a blocked link-local or cloud metadata address'
++    if ip.is_multicast or ip.is_unspecified:
++        return 'targets a non-routable multicast or unspecified address'
++    if ip.is_loopback:
++        if not allow_loopback:
++            return 'targets a blocked loopback address'
++        return None
++    if ip.is_private or ip.is_reserved or (isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT_NET):
++        if not allow_private:
++            return 'targets a private network address (set OMI_EXTERNAL_AGENTS_ALLOW_PRIVATE_NETS=true for single-owner LAN/tailnet agents)'
++    return None
++
++
++def validate_outbound_url(
++    url: str,
++    *,
++    field_name: str = 'endpoint_url',
++    resolve_dns: bool = False,
++) -> str:
++    parsed = urlparse(url)
++    host = (parsed.hostname or '').strip().lower().rstrip('.')
++    if not host:
++        raise ValueError(f'{field_name} must include a hostname')
++
++    allow_private = allow_private_external_agent_nets()
++    allow_loopback = allow_loopback_external_agent_nets()
++
++    if host in _BLOCKED_METADATA_HOSTS:
++        raise ValueError(f'{field_name} targets a blocked cloud metadata host')
++    if host in _BLOCKED_INTERNAL_HOSTS:
++        raise ValueError(f'{field_name} targets an internal service host')
++    if host in _LOOPBACK_HOST_ALIASES or host.endswith('.localhost'):
++        if not allow_loopback:
++            raise ValueError(f'{field_name} targets a blocked loopback host')
++    if host in _PRIVATE_HOST_ALIASES and not allow_private:
++        raise ValueError(
++            f'{field_name} targets a private host alias (set OMI_EXTERNAL_AGENTS_ALLOW_PRIVATE_NETS=true on single-owner installs)'
++        )
++
++    literal_ip = _parse_ip(host)
++    if literal_ip is not None:
++        reason = check_outbound_ip(literal_ip, allow_private=allow_private, allow_loopback=allow_loopback)
++        if reason:
++            raise ValueError(f'{field_name} {reason}')
++        return url
++
++    if resolve_dns:
++        port = parsed.port or (443 if parsed.scheme.lower() == 'https' else 80)
++        try:
++            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
++        except socket.gaierror as exc:
++            raise ValueError(f'{field_name} hostname could not be resolved') from exc
++        if not infos:
++            raise ValueError(f'{field_name} hostname resolved to no addresses')
++        for _family, _socktype, _proto, _canonname, sockaddr in infos:
++            ip = _parse_ip(str(sockaddr[0]))
++            if ip is None:
++                continue
++            reason = check_outbound_ip(ip, allow_private=allow_private, allow_loopback=allow_loopback)
++            if reason:
++                raise ValueError(f'{field_name} {reason}')
++
++    return url
++
++
++async def ssrf_request_hook(request: httpx.Request) -> None:
++    try:
++        validate_outbound_url(str(request.url), field_name='url', resolve_dns=True)
++    except ValueError as exc:
++        raise httpx.ConnectError(str(exc), request=request) from exc
++
++
++def make_safe_async_client(timeout: float | httpx.Timeout) -> httpx.AsyncClient:
++    return httpx.AsyncClient(
++        timeout=timeout,
++        follow_redirects=False,
++        event_hooks={'request': [ssrf_request_hook]},
++    )
+diff --git a/backend/routers/approvals.py b/backend/routers/approvals.py
+index fe94000..17629d2 100644
+--- a/backend/routers/approvals.py
++++ b/backend/routers/approvals.py
+@@ -1,12 +1,17 @@
+ from __future__ import annotations
+ 
+ from datetime import datetime, timezone
++from collections import deque
++import os
++import threading
++import time
+ from typing import Optional
+ 
+ from fastapi import APIRouter, Depends, Header, HTTPException, Query
+ 
+ import database.approval_queue as approval_queue_db
+ import database.external_agents as external_agents_db
++import database.redis_db as redis_db
+ from dependencies import get_current_user_id
+ from models.approval_queue import (
+     AgentRingAckRequest,
+@@ -25,15 +30,69 @@ from utils.approval_queue import (
+     resolve_approval_decision,
+ )
+ from utils.executors import db_executor, run_blocking
++from utils.mcp_scopes import has_mcp_scope
+ from utils.mcp_server.auth import authenticate_mcp_request
+ 
+ router = APIRouter()
+ 
++_AGENT_NOTIFY_SCOPE = 'agents.notify'
++_RATE_LIMIT_LOCK = threading.Lock()
++_RATE_LIMIT_BUCKETS: dict[tuple[str, str], deque[float]] = {}
++
++
++def clear_approval_rate_limits() -> None:
++    with _RATE_LIMIT_LOCK:
++        _RATE_LIMIT_BUCKETS.clear()
++
++
++def _enforce_agent_action_rate_limit(uid: str, bucket: str) -> None:
++    max_per_window = max(1, int(os.getenv('OMI_AGENT_NOTIFY_RATE_LIMIT_MAX', '30')))
++    window_seconds = max(1, int(os.getenv('OMI_AGENT_NOTIFY_RATE_LIMIT_WINDOW_SECONDS', '60')))
++    redis_client = getattr(redis_db, 'r', None)
++    if redis_client is not None:
++        key = f'agent_notify_rl:{bucket}:{uid}:{int(time.time() // window_seconds)}'
++        try:
++            count = int(redis_client.incr(key))
++            if count == 1:
++                redis_client.expire(key, window_seconds + 2)
++            if count > max_per_window:
++                raise HTTPException(status_code=429, detail='Agent notification rate limit exceeded')
++            return
++        except HTTPException:
++            raise
++        except Exception:
++            pass
++
++    now = time.monotonic()
++    cutoff = now - window_seconds
++    with _RATE_LIMIT_LOCK:
++        q = _RATE_LIMIT_BUCKETS.setdefault((bucket, uid), deque())
++        while q and q[0] <= cutoff:
++            q.popleft()
++        if len(q) >= max_per_window:
++            raise HTTPException(status_code=429, detail='Agent notification rate limit exceeded')
++        q.append(now)
++
+ 
+ async def _get_uid_from_user_or_mcp_key(
+     authorization: Optional[str] = Header(default=None),
+ ) -> str:
+-    """Allow either a user Bearer JWT or a scoped MCP API key for agent-initiated rings/proposals.
++    """Allow either a user Bearer JWT or an MCP key (read-only status polling)."""
++    if not authorization:
++        raise HTTPException(status_code=401, detail='Authorization header required')
++    token = authorization[7:].strip() if authorization.startswith('Bearer ') else authorization.strip()
++    if token.startswith('omi_mcp_'):
++        mcp_ctx = await run_blocking(db_executor, authenticate_mcp_request, authorization, None)
++        if mcp_ctx is None:
++            raise HTTPException(status_code=401, detail='Invalid MCP API key')
++        return mcp_ctx.uid
++    return get_current_user_id(authorization)
++
++
++async def _get_uid_for_agent_notify(
++    authorization: Optional[str] = Header(default=None),
++) -> str:
++    """Allow user JWT or an MCP key explicitly granted `agents.notify` scope.
+ 
+     Approval decisions NEVER use this dependency — decisions require a user JWT so an
+     external agent can never approve its own pending actions.
+@@ -45,6 +104,11 @@ async def _get_uid_from_user_or_mcp_key(
+         mcp_ctx = await run_blocking(db_executor, authenticate_mcp_request, authorization, None)
+         if mcp_ctx is None:
+             raise HTTPException(status_code=401, detail='Invalid MCP API key')
++        if not has_mcp_scope(mcp_ctx.scopes, _AGENT_NOTIFY_SCOPE):
++            raise HTTPException(
++                status_code=403,
++                detail=f'MCP API key lacks required scope: {_AGENT_NOTIFY_SCOPE}',
++            )
+         return mcp_ctx.uid
+     return get_current_user_id(authorization)
+ 
+@@ -123,8 +187,9 @@ async def decide_approval_endpoint(
+ async def create_external_agent_approval_endpoint(
+     agent_id: str,
+     body: ExternalAgentApprovalCreate,
+-    uid: str = Depends(_get_uid_from_user_or_mcp_key),
++    uid: str = Depends(_get_uid_for_agent_notify),
+ ) -> ApprovalRequestResponse:
++    _enforce_agent_action_rate_limit(uid, 'approval')
+     agent = await run_blocking(db_executor, external_agents_db.get_external_agent, uid, agent_id)
+     if agent is None:
+         raise HTTPException(status_code=404, detail='External agent not found')
+@@ -157,11 +222,14 @@ async def create_external_agent_approval_endpoint(
+ async def ring_external_agent_watch_endpoint(
+     agent_id: str,
+     body: AgentRingCreate,
+-    uid: str = Depends(_get_uid_from_user_or_mcp_key),
++    uid: str = Depends(_get_uid_for_agent_notify),
+ ) -> AgentRingResponse:
++    _enforce_agent_action_rate_limit(uid, 'ring')
+     agent = await run_blocking(db_executor, external_agents_db.get_external_agent, uid, agent_id)
+     if agent is None:
+         raise HTTPException(status_code=404, detail='External agent not found')
++    if body.audio_url and not body.audio_url.startswith(f'/v1/external-agents/{agent.id}/voice-audio/'):
++        raise HTTPException(status_code=422, detail='audio_url must match the target agent voice-audio path')
+     if body.approval_id:
+         linked = await run_blocking(db_executor, approval_queue_db.get_approval_request, uid, body.approval_id)
+         if linked is None:
+diff --git a/backend/routers/external_agents.py b/backend/routers/external_agents.py
+index 4120ecd..4ba0617 100644
+--- a/backend/routers/external_agents.py
++++ b/backend/routers/external_agents.py
+@@ -8,6 +8,8 @@ from io import BytesIO
+ import json
+ import logging
+ import os
++from pathlib import Path
++import re
+ import threading
+ import time
+ from typing import Any, Optional
+@@ -52,6 +54,7 @@ from utils.external_agents import (
+     safe_error_for_chat,
+     synthesize_external_agent_speech,
+ )
++from utils.external_agents.net_safety import make_safe_async_client
+ from utils.external_agents.voice_frontdesk import (
+     DEFAULT_DELEGATE_ACK,
+     DEFAULT_TIMEOUT_DETACH_ACK,
+@@ -79,6 +82,8 @@ _MAX_AVATAR_BYTES = 5 * 1024 * 1024
+ _MAX_VOICE_TURN_AUDIO_BYTES = 25 * 1024 * 1024
+ _DEFAULT_VOICE_AUDIO_TTL_SECONDS = 300.0
+ _DEFAULT_CALLBACK_AUDIO_TTL_SECONDS = 1800.0
++_DEFAULT_VOICE_AUDIO_MAX_BYTES = 128 * 1024 * 1024
++_VOICE_AUDIO_ID_RE = re.compile(r'^[A-Za-z0-9_-]{1,80}$')
+ _AVATAR_SIZE = (240, 240)
+ 
+ 
+@@ -117,6 +122,81 @@ _CALLBACK_AUDIO_CACHE: TTLCache[tuple[str, str, str], tuple[bytes, str]] = TTLCa
+ _BACKGROUND_VOICE_TASKS: set[asyncio.Task[Any]] = set()
+ 
+ 
++def _voice_audio_storage_dir() -> Optional[Path]:
++    root = os.getenv('OMI_LOCAL_STORAGE_ROOT', '').strip()
++    if not root:
++        return None
++    target = Path(root) / 'voice-audio'
++    try:
++        target.mkdir(parents=True, exist_ok=True)
++    except OSError:
++        return None
++    return target
++
++
++def _voice_audio_budget_bytes() -> int:
++    raw = os.getenv('EXTERNAL_AGENT_VOICE_AUDIO_MAX_BYTES', '').strip()
++    if raw:
++        try:
++            return max(1024 * 1024, int(raw))
++        except ValueError:
++            pass
++    return _DEFAULT_VOICE_AUDIO_MAX_BYTES
++
++
++def _prune_voice_audio_disk(store_dir: Path, *, max_bytes: int) -> None:
++    now = time.time()
++    entries: list[tuple[float, int, Path, Path]] = []
++    total_bytes = 0
++    for meta_path in store_dir.glob('*.json'):
++        bin_path = meta_path.with_suffix('.bin')
++        try:
++            meta = json.loads(meta_path.read_text(encoding='utf-8'))
++            expires_at = float(meta.get('expires_at', 0.0))
++            size = bin_path.stat().st_size if bin_path.is_file() else 0
++            if expires_at <= now or not bin_path.is_file():
++                meta_path.unlink(missing_ok=True)
++                bin_path.unlink(missing_ok=True)
++                continue
++            entries.append((meta_path.stat().st_mtime, size, meta_path, bin_path))
++            total_bytes += size
++        except Exception:
++            meta_path.unlink(missing_ok=True)
++            bin_path.unlink(missing_ok=True)
++    if total_bytes > max_bytes:
++        entries.sort(key=lambda item: item[0])
++        for _mtime, size, meta_path, bin_path in entries:
++            meta_path.unlink(missing_ok=True)
++            bin_path.unlink(missing_ok=True)
++            total_bytes -= size
++            if total_bytes <= max_bytes:
++                break
++
++
++def _purge_voice_audio_disk(
++    store_dir: Path,
++    *,
++    uid: Optional[str] = None,
++    agent_id: Optional[str] = None,
++) -> None:
++    for meta_path in store_dir.glob('*.json'):
++        bin_path = meta_path.with_suffix('.bin')
++        if uid is None and agent_id is None:
++            meta_path.unlink(missing_ok=True)
++            bin_path.unlink(missing_ok=True)
++            continue
++        try:
++            meta = json.loads(meta_path.read_text(encoding='utf-8'))
++            if uid is not None and meta.get('uid') != uid:
++                continue
++            if agent_id is not None and meta.get('agent_id') != agent_id:
++                continue
++            meta_path.unlink(missing_ok=True)
++            bin_path.unlink(missing_ok=True)
++        except Exception:
++            pass
++
++
+ def clear_external_agent_caches() -> None:
+     with _DISCOVERY_CACHE_LOCK:
+         _DISCOVERY_CACHE.clear()
+@@ -125,6 +205,9 @@ def clear_external_agent_caches() -> None:
+     with _VOICE_AUDIO_CACHE_LOCK:
+         _VOICE_AUDIO_CACHE.clear()
+         _CALLBACK_AUDIO_CACHE.clear()
++        store_dir = _voice_audio_storage_dir()
++        if store_dir is not None:
++            _purge_voice_audio_disk(store_dir)
+ 
+ 
+ def invalidate_agent_caches(uid: str, agent_id: str) -> None:
+@@ -139,6 +222,26 @@ def invalidate_agent_caches(uid: str, agent_id: str) -> None:
+             _VOICE_AUDIO_CACHE.pop(key, None)
+         for key in [k for k in _CALLBACK_AUDIO_CACHE.keys() if k[0] == uid and k[1] == agent_id]:
+             _CALLBACK_AUDIO_CACHE.pop(key, None)
++        store_dir = _voice_audio_storage_dir()
++        if store_dir is not None:
++            _purge_voice_audio_disk(store_dir, uid=uid, agent_id=agent_id)
++
++
++def invalidate_user_external_agent_caches(uid: str) -> None:
++    with _DISCOVERY_CACHE_LOCK:
++        for key in [k for k in _DISCOVERY_CACHE.keys() if k[0] == uid]:
++            _DISCOVERY_CACHE.pop(key, None)
++    with _AVATAR_CACHE_LOCK:
++        for key in [k for k in _AVATAR_CACHE.keys() if k[0] == uid]:
++            _AVATAR_CACHE.pop(key, None)
++    with _VOICE_AUDIO_CACHE_LOCK:
++        for key in [k for k in _VOICE_AUDIO_CACHE.keys() if k[0] == uid]:
++            _VOICE_AUDIO_CACHE.pop(key, None)
++        for key in [k for k in _CALLBACK_AUDIO_CACHE.keys() if k[0] == uid]:
++            _CALLBACK_AUDIO_CACHE.pop(key, None)
++        store_dir = _voice_audio_storage_dir()
++        if store_dir is not None:
++            _purge_voice_audio_disk(store_dir, uid=uid)
+ 
+ 
+ def _auth_fingerprint(encrypted_header: Optional[str]) -> str:
+@@ -296,7 +399,7 @@ def _safe_http_error_summary(exc: Exception) -> str:
+ 
+ 
+ def _make_http_client(timeout: float) -> httpx.AsyncClient:
+-    return httpx.AsyncClient(timeout=timeout, follow_redirects=False)
++    return make_safe_async_client(timeout)
+ 
+ 
+ async def _fetch_agent_manifest(
+@@ -590,7 +693,7 @@ async def get_external_agent_avatar_endpoint(
+             raise HTTPException(status_code=500, detail='Stored agent credentials could not be decrypted') from exc
+ 
+     try:
+-        async with httpx.AsyncClient(timeout=_AVATAR_TIMEOUT_SECONDS, follow_redirects=not same_origin) as client:
++        async with _make_http_client(_AVATAR_TIMEOUT_SECONDS) as client:
+             resp = await client.get(source_url, headers=headers)
+     except Exception as exc:
+         raise HTTPException(status_code=502, detail=_safe_http_error_summary(exc)) from exc
+@@ -725,12 +828,68 @@ def _store_voice_audio(
+     persistent_callback: bool = False,
+ ) -> str:
+     audio_id = str(uuid.uuid4())
++    ttl = (
++        _float_env('EXTERNAL_AGENT_CALLBACK_AUDIO_TTL_SECONDS', _DEFAULT_CALLBACK_AUDIO_TTL_SECONDS)
++        if persistent_callback
++        else _float_env('EXTERNAL_AGENT_VOICE_AUDIO_TTL_SECONDS', _DEFAULT_VOICE_AUDIO_TTL_SECONDS)
++    )
+     with _VOICE_AUDIO_CACHE_LOCK:
++        store_dir = _voice_audio_storage_dir()
++        if store_dir is not None:
++            bin_path = store_dir / f'{audio_id}.bin'
++            meta_path = store_dir / f'{audio_id}.json'
++            tmp_bin = store_dir / f'{audio_id}.bin.tmp'
++            tmp_meta = store_dir / f'{audio_id}.json.tmp'
++            try:
++                tmp_bin.write_bytes(audio_bytes)
++                tmp_bin.replace(bin_path)
++                meta = {
++                    'uid': uid,
++                    'agent_id': agent_id,
++                    'content_type': content_type,
++                    'expires_at': time.time() + ttl,
++                    'size': len(audio_bytes),
++                }
++                tmp_meta.write_text(json.dumps(meta), encoding='utf-8')
++                tmp_meta.replace(meta_path)
++                _prune_voice_audio_disk(store_dir, max_bytes=_voice_audio_budget_bytes())
++                return f'/v1/external-agents/{agent_id}/voice-audio/{audio_id}'
++            except OSError:
++                tmp_bin.unlink(missing_ok=True)
++                tmp_meta.unlink(missing_ok=True)
+         cache = _CALLBACK_AUDIO_CACHE if persistent_callback else _VOICE_AUDIO_CACHE
+         cache[(uid, agent_id, audio_id)] = (audio_bytes, content_type)
+     return f'/v1/external-agents/{agent_id}/voice-audio/{audio_id}'
+ 
+ 
++def _load_voice_audio(uid: str, agent_id: str, audio_id: str) -> Optional[tuple[bytes, str]]:
++    if not _VOICE_AUDIO_ID_RE.fullmatch(audio_id):
++        return None
++    key = (uid, agent_id, audio_id)
++    with _VOICE_AUDIO_CACHE_LOCK:
++        entry = _VOICE_AUDIO_CACHE.get(key) or _CALLBACK_AUDIO_CACHE.get(key)
++        if entry is not None:
++            return entry
++        store_dir = _voice_audio_storage_dir()
++        if store_dir is None:
++            return None
++        meta_path = store_dir / f'{audio_id}.json'
++        bin_path = store_dir / f'{audio_id}.bin'
++        if not meta_path.is_file() or not bin_path.is_file():
++            return None
++        try:
++            meta = json.loads(meta_path.read_text(encoding='utf-8'))
++            if float(meta.get('expires_at', 0.0)) <= time.time():
++                meta_path.unlink(missing_ok=True)
++                bin_path.unlink(missing_ok=True)
++                return None
++            if meta.get('uid') != uid or meta.get('agent_id') != agent_id:
++                return None
++            return bin_path.read_bytes(), str(meta.get('content_type') or 'audio/mpeg')
++        except Exception:
++            return None
++
++
+ def _spawn_background_voice_task(coro: Any) -> asyncio.Task[Any]:
+     task = asyncio.create_task(coro)
+     _BACKGROUND_VOICE_TASKS.add(task)
+@@ -933,9 +1092,7 @@ async def get_external_agent_voice_audio_endpoint(
+     audio_id: str,
+     uid: str = Depends(get_current_user_id),
+ ) -> Response:
+-    key = (uid, agent_id, audio_id)
+-    with _VOICE_AUDIO_CACHE_LOCK:
+-        entry = _VOICE_AUDIO_CACHE.get(key) or _CALLBACK_AUDIO_CACHE.get(key)
++    entry = _load_voice_audio(uid, agent_id, audio_id)
+     if entry is None:
+         raise HTTPException(status_code=404, detail='Synthesized voice audio not found or expired')
+     audio_bytes, content_type = entry
+@@ -1160,49 +1317,6 @@ async def external_agent_voice_turn_endpoint(
+                 },
+             )
+ 
+-            if decision.action == 'reply':
+-                ai_message, resolved_thread_id = await run_blocking(
+-                    db_executor,
+-                    finalize_external_agent_turn,
+-                    uid,
+-                    ctx,
+-                    decision.text,
+-                    external_thread_id=ctx.stored_external_thread_id,
+-                )
+-                audio_url, audio_b64, audio_ct, tts_source, tts_voice, tts_error = await _synthesize_reply_audio(
+-                    decision.text
+-                )
+-                if audio_url is not None:
+-                    yield _sse_event(
+-                        'audio',
+-                        {
+-                            'audio_url': audio_url,
+-                            'audio_base64': audio_b64,
+-                            'audio_content_type': audio_ct,
+-                            'tts_source': tts_source,
+-                            'tts_voice_id': tts_voice,
+-                        },
+-                    )
+-                result = ExternalAgentVoiceTurnResponse(
+-                    agent_id=record.id,
+-                    chat_session_id=ctx.chat_session.id,
+-                    external_thread_id=resolved_thread_id,
+-                    user_message_id=ctx.user_message.id,
+-                    ai_message_id=ai_message.id,
+-                    transcript=cleaned_transcript,
+-                    reply_text=decision.text,
+-                    delegated=False,
+-                    routing_mode='frontdesk_reply',
+-                    audio_url=audio_url,
+-                    audio_base64=audio_b64,
+-                    audio_content_type=audio_ct,
+-                    tts_source=tts_source,
+-                    tts_voice_id=tts_voice,
+-                    tts_error=tts_error,
+-                )
+-                yield _sse_event('done', result.model_dump(mode='json'))
+-                return
+-
+             if decision.action == 'delegate':
+                 job_id = uuid.uuid4().hex[:16]
+                 ack_text = decision.text or DEFAULT_DELEGATE_ACK
+@@ -1248,6 +1362,9 @@ async def external_agent_voice_turn_endpoint(
+             event_queue, producer_task = _start_voice_stream_producer(uid, ctx, adapter)
+             handed_off = False
+             finished_stream = False
++            first_delta_seen = False
++            # Detach window applies while waiting for the first text delta (tool/cold-boot wait);
++            # once text is actively streaming, let the spoken reply finish instead of cutting mid-sentence.
+             deadline = (time.monotonic() + detach_after_seconds) if detach_after_seconds > 0 else None
+ 
+             try:
+@@ -1336,6 +1453,10 @@ async def external_agent_voice_turn_endpoint(
+                             },
+                         )
+                     elif event.type == 'delta' and event.text:
++                        if not first_delta_seen:
++                            first_delta_seen = True
++                            if deadline is not None:
++                                deadline = time.monotonic() + max(30.0, detach_after_seconds * 4.0)
+                         accumulated.append(event.text)
+                         yield _sse_event('delta', {'text': event.text})
+                     elif event.type == 'done':
+@@ -1413,34 +1534,6 @@ async def external_agent_voice_turn_endpoint(
+ 
+         return StreamingResponse(_voice_turn_sse(), media_type='text/event-stream')
+ 
+-    if decision.action == 'reply':
+-        ai_message, resolved_thread_id = await run_blocking(
+-            db_executor,
+-            finalize_external_agent_turn,
+-            uid,
+-            ctx,
+-            decision.text,
+-            external_thread_id=ctx.stored_external_thread_id,
+-        )
+-        audio_url, audio_b64, audio_ct, tts_source, tts_voice, tts_error = await _synthesize_reply_audio(decision.text)
+-        return ExternalAgentVoiceTurnResponse(
+-            agent_id=record.id,
+-            chat_session_id=ctx.chat_session.id,
+-            external_thread_id=resolved_thread_id,
+-            user_message_id=ctx.user_message.id,
+-            ai_message_id=ai_message.id,
+-            transcript=cleaned_transcript,
+-            reply_text=decision.text,
+-            delegated=False,
+-            routing_mode='frontdesk_reply',
+-            audio_url=audio_url,
+-            audio_base64=audio_b64,
+-            audio_content_type=audio_ct,
+-            tts_source=tts_source,
+-            tts_voice_id=tts_voice,
+-            tts_error=tts_error,
+-        )
+-
+     if decision.action == 'delegate':
+         job_id = uuid.uuid4().hex[:16]
+         ack_text = decision.text or DEFAULT_DELEGATE_ACK
+@@ -1469,6 +1562,7 @@ async def external_agent_voice_turn_endpoint(
+     final_text_json: Optional[str] = None
+     returned_thread_id_json: Optional[str] = None
+     event_queue_json, producer_task_json = _start_voice_stream_producer(uid, ctx, adapter)
++    first_delta_seen_json = False
+     deadline_json = (time.monotonic() + detach_after_seconds) if detach_after_seconds > 0 else None
+ 
+     try:
+@@ -1515,6 +1609,10 @@ async def external_agent_voice_turn_endpoint(
+             if event.type == 'approval_request':
+                 await run_blocking(db_executor, enqueue_turn_approval_event, uid, ctx, event)
+             elif event.type == 'delta' and event.text:
++                if not first_delta_seen_json:
++                    first_delta_seen_json = True
++                    if deadline_json is not None:
++                        deadline_json = time.monotonic() + max(30.0, detach_after_seconds * 4.0)
+                 accumulated_json.append(event.text)
+             elif event.type == 'done':
+                 final_text_json = event.text if event.text is not None else ''.join(accumulated_json)
+diff --git a/backend/services/users/account_deletion.py b/backend/services/users/account_deletion.py
+index 37d1af8..f684d00 100644
+--- a/backend/services/users/account_deletion.py
++++ b/backend/services/users/account_deletion.py
+@@ -250,6 +250,18 @@ def purge_derived_user_data(uid: str) -> PurgeResult:
+         record_failure('required_failures', 'canonical_derived_data', e)
+         logger.error(f'delete_account purge canonical vectors failed for {uid}: {sanitize(str(e))}')
+ 
++    try:
++        import database.approval_queue as approval_queue_db
++        import database.external_agents as external_agents_db
++        from routers.external_agents import invalidate_user_external_agent_caches
++
++        external_agents_db.delete_all_user_external_agents(uid)
++        approval_queue_db.delete_all_user_approvals_and_rings(uid)
++        invalidate_user_external_agent_caches(uid)
++    except Exception as e:
++        record_failure('best_effort_failures', 'external_agents_cleanup', e)
++        logger.warning(f'delete_account external agents cleanup failed for {uid}: {sanitize(str(e))}')
++
+     return result
+ 
+ 
+diff --git a/backend/tests/unit/test_selfhost_agents_hardening.py b/backend/tests/unit/test_selfhost_agents_hardening.py
+new file mode 100644
+index 0000000..e6097e1
+--- /dev/null
++++ b/backend/tests/unit/test_selfhost_agents_hardening.py
+@@ -0,0 +1,249 @@
++from __future__ import annotations
++
++import asyncio
++from io import BytesIO
++import socket
++from typing import Any, AsyncIterator
++import wave
++
++from fastapi import FastAPI
++from fastapi.testclient import TestClient
++import httpx
++import pytest
++
++import database.approval_queue as approval_queue_db
++import database.chat as chat_db
++import database.external_agents as external_agents_db
++from dependencies import get_current_user_id
++from models.approval_queue import AgentRingCreate
++from models.external_agent import (
++    ExternalAgentCreate,
++    ExternalAgentDiscoveredMetadata,
++    validate_external_agent_url,
++)
++import routers.approvals as approvals_router
++import routers.external_agents as external_agents_router
++import utils.approval_queue as approval_queue_utils
++from utils.external_agents import ExternalAgentEvent, ExternalAgentSpeechResult
++from utils.external_agents.net_safety import ssrf_request_hook, validate_outbound_url
++from utils.external_agents.voice_frontdesk import is_frontdesk_enabled
++from utils.mcp_memories import McpVerifiedAuth, build_mcp_default_memory_read_context
++from utils.mcp_server.auth import MCPAuthContext
++from tests.unit.test_selfhost_voice_callbacks import _MemFirestore
++
++
++def _make_wav_bytes() -> bytes:
++    buf = BytesIO()
++    with wave.open(buf, 'wb') as wf:
++        wf.setnchannels(1)
++        wf.setsampwidth(2)
++        wf.setframerate(16000)
++        wf.writeframes(b'\x00\x01' * 1600)
++    return buf.getvalue()
++
++
++def test_ssrf_blocks_metadata_internal_loopback_and_private_when_signup_open(monkeypatch: pytest.MonkeyPatch):
++    monkeypatch.delenv('OMI_EXTERNAL_AGENTS_ALLOW_PRIVATE_NETS', raising=False)
++    monkeypatch.delenv('OMI_EXTERNAL_AGENTS_ALLOW_LOOPBACK', raising=False)
++    monkeypatch.setenv('OMI_AUTH_ALLOW_SIGNUP', 'true')
++    monkeypatch.setenv('OMI_AUTH_SINGLE_USER', 'false')
++
++    for blocked in (
++        'http://169.254.169.254/latest/meta-data/',
++        'http://metadata.google.internal/computeMetadata/v1/',
++        'http://qdrant:6333/collections',
++        'http://llm-shim:8085/v1',
++        'http://127.0.0.1:8080/v1/health',
++        'http://localhost:8000',
++        'http://host.docker.internal:18798',
++        'http://192.168.1.50:8080',
++        'http://10.0.0.5:8080',
++    ):
++        with pytest.raises(ValueError):
++            validate_external_agent_url(blocked)
++
++    # Public HTTPS target passes static validation.
++    assert validate_external_agent_url('https://agent.example.com/v1') == 'https://agent.example.com/v1'
++
++    # Locked single-owner install automatically permits LAN/host.docker.internal while still blocking metadata & compose hosts.
++    monkeypatch.setenv('OMI_AUTH_ALLOW_SIGNUP', 'false')
++    assert validate_external_agent_url('http://host.docker.internal:18798') == 'http://host.docker.internal:18798'
++    assert validate_external_agent_url('http://192.168.1.50:8080') == 'http://192.168.1.50:8080'
++    for still_blocked in (
++        'http://169.254.169.254/latest/meta-data/',
++        'http://qdrant:6333',
++        'http://127.0.0.1:8080',
++    ):
++        with pytest.raises(ValueError):
++            validate_external_agent_url(still_blocked)
++
++
++@pytest.mark.asyncio
++async def test_ssrf_request_hook_blocks_dns_rebinding_to_metadata(monkeypatch: pytest.MonkeyPatch):
++    monkeypatch.setenv('OMI_AUTH_ALLOW_SIGNUP', 'false')
++    monkeypatch.setattr(
++        socket,
++        'getaddrinfo',
++        lambda host, port, type=0: [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('169.254.169.254', port))],
++    )
++    req = httpx.Request('GET', 'https://evil-rebind.example.com/avatar.png')
++    with pytest.raises(httpx.ConnectError):
++        await ssrf_request_hook(req)
++
++    with pytest.raises(ValueError):
++        validate_outbound_url('https://evil-rebind.example.com/avatar.png', resolve_dns=True)
++
++
++def test_ring_audio_url_rejects_external_urls_and_enforces_rate_limit(monkeypatch: pytest.MonkeyPatch):
++    with pytest.raises(ValueError):
++        AgentRingCreate(
++            reason='callback_ready',
++            title='Steal JWT',
++            message='Tap play',
++            audio_url='https://attacker.example.com/steal.mp3',
++        )
++
++    valid = AgentRingCreate(
++        reason='callback_ready',
++        title='Ready',
++        message='Tap play',
++        audio_url='/v1/external-agents/agent_1/voice-audio/clip_1',
++    )
++    assert valid.audio_url == '/v1/external-agents/agent_1/voice-audio/clip_1'
++
++    db = _MemFirestore()
++    monkeypatch.setattr(external_agents_db, 'get_firestore_client', lambda: db)
++    monkeypatch.setattr(approval_queue_db, 'get_firestore_client', lambda: db)
++    monkeypatch.setattr(approval_queue_utils, 'send_proactive_ring_push_best_effort', lambda _uid, _ring: False)
++    monkeypatch.setenv('OMI_AGENT_NOTIFY_RATE_LIMIT_MAX', '2')
++    monkeypatch.setenv('OMI_AGENT_NOTIFY_RATE_LIMIT_WINDOW_SECONDS', '60')
++    approvals_router.clear_approval_rate_limits()
++
++    agent = external_agents_db.create_external_agent(
++        'uid-1',
++        ExternalAgentCreate(name='Gaia', adapter='remind_agent', endpoint_url='https://agent.example.com'),
++        firestore_client=db,
++    )
++
++    mcp_ctx = MCPAuthContext(
++        uid='uid-1',
++        auth_type='legacy_mcp_key',
++        scopes=['agents.notify'],
++        app_id='mcp-api',
++        key_id='key-1',
++        memory_context=build_mcp_default_memory_read_context(
++            McpVerifiedAuth(uid='uid-1', app_id='mcp-api', key_id='key-1', scopes=('agents.notify',))
++        ),
++    )
++    monkeypatch.setattr(approvals_router, 'authenticate_mcp_request', lambda _a, _r: mcp_ctx)
++
++    app = FastAPI()
++    app.include_router(approvals_router.router)
++    client = TestClient(app)
++    headers = {'Authorization': 'Bearer omi_mcp_0123456789abcdef0123456789abcdef'}
++
++    # Mismatched agent_id in audio_url is rejected with 422.
++    bad_agent = client.post(
++        f'/v1/external-agents/{agent.id}/ring',
++        headers=headers,
++        json={
++            'reason': 'callback_ready',
++            'title': 'Mismatch',
++            'message': 'Wrong agent path',
++            'audio_url': '/v1/external-agents/other_agent/voice-audio/clip_1',
++        },
++    )
++    assert bad_agent.status_code == 422
++
++    # First two succeed (rate limit already incremented by 1 above? Let's reset first to test cleanly).
++    approvals_router.clear_approval_rate_limits()
++    for _ in range(2):
++        r = client.post(
++            f'/v1/external-agents/{agent.id}/ring',
++            headers=headers,
++            json={'reason': 'completed_work', 'title': 'Done', 'message': 'Finished'},
++        )
++        assert r.status_code == 201
++    third = client.post(
++        f'/v1/external-agents/{agent.id}/ring',
++        headers=headers,
++        json={'reason': 'completed_work', 'title': 'Spam', 'message': 'Too many'},
++    )
++    assert third.status_code == 429
++
++
++def test_disk_backed_voice_audio_store_survives_memory_cache_clear(tmp_path, monkeypatch: pytest.MonkeyPatch):
++    monkeypatch.setenv('OMI_LOCAL_STORAGE_ROOT', str(tmp_path))
++    monkeypatch.setenv('EXTERNAL_AGENT_VOICE_AUDIO_MAX_BYTES', str(2 * 1024 * 1024))
++    external_agents_router.clear_external_agent_caches()
++
++    url = external_agents_router._store_voice_audio('uid-1', 'agent_a', b'ID3-fake-mp3', 'audio/mpeg', persistent_callback=True)
++    audio_id = url.rsplit('/', 1)[-1]
++
++    # Simulate another worker or container restart by clearing in-memory caches only.
++    with external_agents_router._VOICE_AUDIO_CACHE_LOCK:
++        external_agents_router._VOICE_AUDIO_CACHE.clear()
++        external_agents_router._CALLBACK_AUDIO_CACHE.clear()
++
++    loaded = external_agents_router._load_voice_audio('uid-1', 'agent_a', audio_id)
++    assert loaded == (b'ID3-fake-mp3', 'audio/mpeg')
++    # Cross-user and cross-agent lookups fail closed.
++    assert external_agents_router._load_voice_audio('uid-2', 'agent_a', audio_id) is None
++    assert external_agents_router._load_voice_audio('uid-1', 'agent_b', audio_id) is None
++
++    # Account purge removes disk clips cleanly.
++    external_agents_router.invalidate_user_external_agent_caches('uid-1')
++    assert external_agents_router._load_voice_audio('uid-1', 'agent_a', audio_id) is None
++
++
++@pytest.mark.asyncio
++async def test_stream_aware_detach_does_not_cut_off_active_streaming_reply(monkeypatch: pytest.MonkeyPatch):
++    db = _MemFirestore()
++    monkeypatch.delenv('EXTERNAL_AGENT_VOICE_FRONTDESK_ENABLED', raising=False)
++    assert is_frontdesk_enabled() is False
++    monkeypatch.setattr(external_agents_db, 'get_firestore_client', lambda: db)
++    monkeypatch.setattr(approval_queue_db, 'get_firestore_client', lambda: db)
++    monkeypatch.setattr(chat_db, 'db', db)
++    external_agents_router.clear_external_agent_caches()
++
++    agent = external_agents_db.create_external_agent(
++        'test-uid',
++        ExternalAgentCreate(name='Gaia', adapter='remind_agent', endpoint_url='https://agent.example.com'),
++        firestore_client=db,
++    )
++
++    async def _fake_discover(*_a, **_kw):
++        return ExternalAgentDiscoveredMetadata(chat=True, streaming=True, native_tts=True, source='manifest', reachable=True)
++
++    async def _fake_tts(*_a, **_kw):
++        return ExternalAgentSpeechResult(audio=b'AUDIO', content_type='audio/mpeg', source='adapter_native')
++
++    async def _active_stream(*_a, **_kw) -> AsyncIterator[ExternalAgentEvent]:
++        # First delta arrives quickly (< 0.15s), then stream continues past 0.15s total duration.
++        await asyncio.sleep(0.03)
++        yield ExternalAgentEvent(type='delta', text='First part ')
++        await asyncio.sleep(0.18)
++        yield ExternalAgentEvent(type='delta', text='second part.')
++        yield ExternalAgentEvent(type='done', text='First part second part.')
++
++    monkeypatch.setattr(external_agents_router, 'discover_agent_metadata', _fake_discover)
++    monkeypatch.setattr(external_agents_router, 'synthesize_external_agent_speech', _fake_tts)
++    monkeypatch.setattr(external_agents_router, 'resolve_voice_message_language', lambda _u, _l: 'en')
++    monkeypatch.setattr(external_agents_router, 'transcribe_pcm_bytes', lambda *_a, **_kw: ('Tell me more', 'en'))
++    monkeypatch.setattr(external_agents_router, 'stream_external_agent_turn_events', _active_stream)
++
++    app = FastAPI()
++    app.include_router(external_agents_router.router)
++    app.dependency_overrides[get_current_user_id] = lambda: 'test-uid'
++
++    transport = httpx.ASGITransport(app=app)
++    async with httpx.AsyncClient(transport=transport, base_url='http://test') as client:
++        resp = await client.post(
++            f'/v1/external-agents/{agent.id}/voice-turn?stream=false&include_audio=false&detach_after_seconds=0.12',
++            files={'file': ('clip.wav', _make_wav_bytes(), 'audio/wav')},
++        )
++        assert resp.status_code == 200
++        body = resp.json()
++        assert body['delegated'] is False
++        assert body['routing_mode'] == 'live_agent'
++        assert body['reply_text'] == 'First part second part.'
+diff --git a/backend/tests/unit/test_selfhost_approval_queue.py b/backend/tests/unit/test_selfhost_approval_queue.py
+index 4537870..1285e32 100644
+--- a/backend/tests/unit/test_selfhost_approval_queue.py
++++ b/backend/tests/unit/test_selfhost_approval_queue.py
+@@ -174,11 +174,14 @@ def _tool_call(name: str, arguments: dict[str, Any], msg_id: int = 1) -> dict[st
+ @pytest.fixture
+ def fake_db(monkeypatch: pytest.MonkeyPatch) -> _FakeFirestore:
+     monkeypatch.setenv('ENCRYPTION_SECRET', 'test_approval_queue_encryption_secret_at_least_48_chars')
++    monkeypatch.setenv('OMI_EXTERNAL_AGENTS_ALLOW_LOOPBACK', 'true')
++    monkeypatch.setenv('OMI_EXTERNAL_AGENTS_ALLOW_PRIVATE_NETS', 'true')
+     db = _FakeFirestore()
+     monkeypatch.setattr(approval_queue_db, 'get_firestore_client', lambda: db)
+     monkeypatch.setattr(external_agents_db, 'get_firestore_client', lambda: db)
+     monkeypatch.setattr(mcp_api_key_db, '_db', lambda: db)
+     monkeypatch.setattr(approval_service, 'send_proactive_ring_push_best_effort', lambda _uid, _ring: False)
++    approvals_router.clear_approval_rate_limits()
+     external_agents_router.clear_external_agent_caches()
+     return db
+ 
+@@ -440,13 +443,35 @@ def test_proactive_ring_mcp_auth_and_decision_rejects_mcp_key(
+     monkeypatch.setattr(
+         approvals_router,
+         'authenticate_mcp_request',
+-        lambda auth, _req: _auth(['conversations.read']) if auth == 'Bearer omi_mcp_0123456789abcdef0123456789abcdef' else None,
++        lambda auth, _req: (
++            _auth(['conversations.read', 'agents.notify'])
++            if auth == 'Bearer omi_mcp_0123456789abcdef0123456789abcdef'
++            else (_auth(['conversations.read']) if auth == 'Bearer omi_mcp_readonly000000000000000000000000' else None)
++        ),
+     )
+ 
+     app = FastAPI()
+     app.include_router(approvals_router.router)
+     client = TestClient(app)
+ 
++    ro_headers = {'Authorization': 'Bearer omi_mcp_readonly000000000000000000000000'}
++    assert (
++        client.post(
++            f'/v1/external-agents/{agent.id}/ring',
++            headers=ro_headers,
++            json={'reason': 'completed_work', 'title': 'Hi', 'message': 'Blocked without scope'},
++        ).status_code
++        == 403
++    )
++    assert (
++        client.post(
++            f'/v1/external-agents/{agent.id}/approval-requests',
++            headers=ro_headers,
++            json={'title': 'Blocked', 'summary': 'No agents.notify scope'},
++        ).status_code
++        == 403
++    )
++
+     mcp_headers = {'Authorization': 'Bearer omi_mcp_0123456789abcdef0123456789abcdef'}
+ 
+     # Agent with MCP key can create a proactive watch ring and an approval request.
+diff --git a/backend/tests/unit/test_selfhost_external_agent_adapters.py b/backend/tests/unit/test_selfhost_external_agent_adapters.py
+index e87441c..286126f 100644
+--- a/backend/tests/unit/test_selfhost_external_agent_adapters.py
++++ b/backend/tests/unit/test_selfhost_external_agent_adapters.py
+@@ -93,6 +93,12 @@ class _StreamingMockServer:
+         self._thread.join(timeout=2)
+ 
+ 
++@pytest.fixture(autouse=True)
++def _allow_local_mock_servers(monkeypatch: pytest.MonkeyPatch) -> None:
++    monkeypatch.setenv('OMI_EXTERNAL_AGENTS_ALLOW_LOOPBACK', 'true')
++    monkeypatch.setenv('OMI_EXTERNAL_AGENTS_ALLOW_PRIVATE_NETS', 'true')
++
++
+ def _send_bytes(handler: BaseHTTPRequestHandler, status: int, content_type: str, data: bytes, extra_headers: dict[str, str] | None = None) -> None:
+     handler.send_response(status)
+     handler.send_header('Content-Type', content_type)
+diff --git a/backend/tests/unit/test_selfhost_external_agent_routing.py b/backend/tests/unit/test_selfhost_external_agent_routing.py
+index 826a417..898bd1d 100644
+--- a/backend/tests/unit/test_selfhost_external_agent_routing.py
++++ b/backend/tests/unit/test_selfhost_external_agent_routing.py
+@@ -261,6 +261,12 @@ class _MockHttpServer:
+         self._thread.join(timeout=2)
+ 
+ 
++@pytest.fixture(autouse=True)
++def _allow_local_mock_servers(monkeypatch: pytest.MonkeyPatch) -> None:
++    monkeypatch.setenv('OMI_EXTERNAL_AGENTS_ALLOW_LOOPBACK', 'true')
++    monkeypatch.setenv('OMI_EXTERNAL_AGENTS_ALLOW_PRIVATE_NETS', 'true')
++
++
+ def _make_sine_wav_bytes(duration_s: float = 0.25, sample_rate: int = 16000, freq: float = 440.0) -> bytes:
+     n_samples = int(duration_s * sample_rate)
+     samples = [int(12000 * math.sin(2.0 * math.pi * freq * i / sample_rate)) for i in range(n_samples)]
+diff --git a/backend/tests/unit/test_selfhost_external_agents.py b/backend/tests/unit/test_selfhost_external_agents.py
+index d83ebcf..13dbb91 100644
+--- a/backend/tests/unit/test_selfhost_external_agents.py
++++ b/backend/tests/unit/test_selfhost_external_agents.py
+@@ -145,6 +145,8 @@ class _LocalMockServer:
+ @pytest.fixture
+ def fake_db(monkeypatch: pytest.MonkeyPatch) -> _FakeFirestore:
+     monkeypatch.setenv('ENCRYPTION_SECRET', 'test_external_agents_encryption_secret_at_least_48_chars')
++    monkeypatch.setenv('OMI_EXTERNAL_AGENTS_ALLOW_LOOPBACK', 'true')
++    monkeypatch.setenv('OMI_EXTERNAL_AGENTS_ALLOW_PRIVATE_NETS', 'true')
+     db = _FakeFirestore()
+     monkeypatch.setattr(external_agents_db, 'get_firestore_client', lambda: db)
+     external_agents_router.clear_external_agent_caches()
+diff --git a/backend/tests/unit/test_selfhost_voice_callbacks.py b/backend/tests/unit/test_selfhost_voice_callbacks.py
+index ffbbdf4..a0479a9 100644
+--- a/backend/tests/unit/test_selfhost_voice_callbacks.py
++++ b/backend/tests/unit/test_selfhost_voice_callbacks.py
+@@ -242,8 +242,9 @@ def voice_callback_env(monkeypatch: pytest.MonkeyPatch):
+ 
+ 
+ def test_frontdesk_json_parsing_and_speech_summary():
++    # "reply" is intentionally mapped to "live" so Option-A thread ownership stays intact.
+     assert _parse_frontdesk_json('{"action": "reply", "text": "Hey there!"}') == FrontdeskDecision(
+-        action='reply', text='Hey there!'
++        action='live', text=''
+     )
+     assert _parse_frontdesk_json('```json\n{"action": "delegate", "text": "On it, calling back."}\n```') == (
+         FrontdeskDecision(action='delegate', text='On it, calling back.')
+@@ -282,19 +283,21 @@ async def test_frontdesk_decide_fails_open_when_unconfigured(monkeypatch: pytest
+     assert decision == FrontdeskDecision(action='live', text='')
+ 
+ 
+-def test_voice_turn_frontdesk_reply_bypasses_external_agent(voice_callback_env, monkeypatch: pytest.MonkeyPatch):
++def test_voice_turn_frontdesk_defaults_off_and_never_bypasses_agent(voice_callback_env, monkeypatch: pytest.MonkeyPatch):
+     agent = voice_callback_env['agent']
+-    called = {'count': 0}
++    monkeypatch.delenv('EXTERNAL_AGENT_VOICE_FRONTDESK_ENABLED', raising=False)
++    frontdesk_calls = {'count': 0}
+ 
+-    async def _fake_decide(*args, **kwargs):
+-        return FrontdeskDecision(action='reply', text='Hey! Good to hear from you.')
++    async def _should_not_call_frontdesk(*args, **kwargs):
++        frontdesk_calls['count'] += 1
++        return FrontdeskDecision(action='delegate', text='unexpected')
+ 
+-    async def _unexpected_stream(*args, **kwargs):
+-        called['count'] += 1
+-        yield ExternalAgentEvent(type='done', text='should not run')
++    async def _live_stream(*args, **kwargs):
++        yield ExternalAgentEvent(type='delta', text='Direct from agent.')
++        yield ExternalAgentEvent(type='done', text='Direct from agent.')
+ 
+-    monkeypatch.setattr(external_agents_router, 'frontdesk_decide', _fake_decide)
+-    monkeypatch.setattr(external_agents_router, 'stream_external_agent_turn_events', _unexpected_stream)
++    monkeypatch.setattr(external_agents_router, 'frontdesk_decide', _should_not_call_frontdesk)
++    monkeypatch.setattr(external_agents_router, 'stream_external_agent_turn_events', _live_stream)
+ 
+     client = TestClient(voice_callback_env['app'])
+     resp = client.post(
+@@ -303,10 +306,10 @@ def test_voice_turn_frontdesk_reply_bypasses_external_agent(voice_callback_env,
+     )
+     assert resp.status_code == 200
+     body = resp.json()
+-    assert called['count'] == 0
++    assert frontdesk_calls['count'] == 0
+     assert body['delegated'] is False
+-    assert body['routing_mode'] == 'frontdesk_reply'
+-    assert body['reply_text'] == 'Hey! Good to hear from you.'
++    assert body['routing_mode'] == 'live_agent'
++    assert body['reply_text'] == 'Direct from agent.'
+     assert body['ai_message_id']
+     assert body['audio_url'].startswith(f'/v1/external-agents/{agent.id}/voice-audio/')
+ 
+@@ -333,7 +336,7 @@ async def test_voice_turn_frontdesk_delegate_runs_background_and_rings(
+     transport = httpx.ASGITransport(app=voice_callback_env['app'])
+     async with httpx.AsyncClient(transport=transport, base_url='http://test') as client:
+         resp = await client.post(
+-            f'/v1/external-agents/{agent.id}/voice-turn?stream=true&include_audio=false',
++            f'/v1/external-agents/{agent.id}/voice-turn?stream=true&include_audio=false&frontdesk=true',
+             files={'file': ('clip.wav', _make_wav_bytes(), 'audio/wav')},
+         )
+         assert resp.status_code == 200
+diff --git a/backend/utils/external_agents/base.py b/backend/utils/external_agents/base.py
+index 77226cf..f185ebe 100644
+--- a/backend/utils/external_agents/base.py
++++ b/backend/utils/external_agents/base.py
+@@ -15,6 +15,7 @@ from models.external_agent import (
+     ExternalAgentThreadMode,
+     validate_external_agent_url,
+ )
++from utils.external_agents.net_safety import make_safe_async_client
+ 
+ ExternalAgentEventType = Literal['status', 'tool', 'delta', 'approval_request', 'done']
+ 
+@@ -23,7 +24,7 @@ DEFAULT_CONNECT_TIMEOUT_SECONDS = 10.0
+ DEFAULT_STREAM_TIMEOUT_SECONDS = 60.0
+ DEFAULT_TTS_TIMEOUT_SECONDS = 20.0
+ DEFAULT_MAX_MANIFEST_BYTES = 256 * 1024
+-DEFAULT_MAX_TTS_BYTES = 25 * 1024 * 1024
++DEFAULT_MAX_TTS_BYTES = 15 * 1024 * 1024
+ 
+ _URL_RE = re.compile(r'(?:https?|wss?)://[^\s\'"<>]+', re.IGNORECASE)
+ _AUTH_TOKEN_RE = re.compile(r'\b(?:Bearer|Basic|Token)\s+[^\s\'"<>]+', re.IGNORECASE)
+@@ -487,8 +488,7 @@ class ExternalAgentAdapter(ABC):
+     def _make_client(self, timeout: httpx.Timeout) -> httpx.AsyncClient:
+         if self._client_factory is not None:
+             return self._client_factory(timeout)
+-        # Never auto-follow redirects so configured auth headers cannot leak cross-origin.
+-        return httpx.AsyncClient(timeout=timeout, follow_redirects=False)
++        return make_safe_async_client(timeout)
+ 
+     def _sanitize_message(self, message: Optional[str], *, fallback: str) -> str:
+         return sanitize_error_message(
+diff --git a/backend/utils/external_agents/net_safety.py b/backend/utils/external_agents/net_safety.py
+new file mode 100644
+index 0000000..23b5e5f
+--- /dev/null
++++ b/backend/utils/external_agents/net_safety.py
+@@ -0,0 +1,17 @@
++from models.external_agent_net_safety import (
++    allow_loopback_external_agent_nets,
++    allow_private_external_agent_nets,
++    check_outbound_ip,
++    make_safe_async_client,
++    ssrf_request_hook,
++    validate_outbound_url,
++)
++
++__all__ = [
++    'allow_loopback_external_agent_nets',
++    'allow_private_external_agent_nets',
++    'check_outbound_ip',
++    'make_safe_async_client',
++    'ssrf_request_hook',
++    'validate_outbound_url',
++]
+diff --git a/backend/utils/external_agents/voice_frontdesk.py b/backend/utils/external_agents/voice_frontdesk.py
+index 881291b..645ac78 100644
+--- a/backend/utils/external_agents/voice_frontdesk.py
++++ b/backend/utils/external_agents/voice_frontdesk.py
+@@ -12,23 +12,22 @@ import httpx
+ 
+ logger = logging.getLogger(__name__)
+ 
+-FrontdeskAction = Literal['reply', 'live', 'delegate']
++FrontdeskAction = Literal['live', 'delegate']
+ 
+ DEFAULT_FRONTDESK_TIMEOUT_SECONDS = 4.0
+ DEFAULT_VOICE_DETACH_SECONDS = 6.0
+ DEFAULT_DELEGATE_ACK = "Got it — give me a minute to work on that, and I'll call you back when it's ready."
+ DEFAULT_TIMEOUT_DETACH_ACK = "Still checking that for you — I'll ring you as soon as it's ready."
+ 
+-_FRONTDESK_SYSTEM_PROMPT = """You are the fast voice front-desk for an AI assistant named {agent_name}.
+-The user is talking over a hands-free watch or phone voice link and wants snappy, natural conversation.
++_FRONTDESK_SYSTEM_PROMPT = """You are the fast voice routing front-desk for an AI assistant named {agent_name}.
++The user is talking over a hands-free watch or phone voice link.
+ 
+-Decide how to handle the user's latest spoken message and return STRICT JSON only:
+-{{"action": "reply" | "live" | "delegate", "text": "..."}}
++Decide whether the user's latest spoken message should run live or detach immediately to a background callback, and return STRICT JSON only:
++{{"action": "live" | "delegate", "text": "..."}}
+ 
+ Rules:
+-1. "reply": ONLY for pure chitchat, greetings, acknowledgements, simple general knowledge, or follow-ups already answered by the recent messages below. Write a brief, natural spoken answer (1-2 short sentences, no markdown) in "text". NEVER fabricate personal data, calendar events, messages, emails, files, or tool results.
+-2. "live": For quick lookups or short actions that need the full agent's tools/memory and should feel fast if ready quickly — e.g. checking calendar/schedule, recent messages/texts/emails, today's tasks/reminders, weather, quick memory/contact lookups, or short status questions. Set "text" to "".
+-3. "delegate": For heavy, open-ended, or multi-step jobs that will take noticeable time — e.g. deep research, analyzing documents or codebases, writing long drafts/reports, multi-step investigations, or complex workflows. Write a brief, natural 1-sentence first-person handoff in "text" telling the user you're on it and will call them back when it's ready.
++1. "live": For greetings, chitchat, quick questions, short lookups (calendar, recent messages, tasks, reminders, weather, contacts), or anything the agent can answer directly. Set "text" to "".
++2. "delegate": ONLY for heavy, open-ended, or multi-step jobs that will clearly take noticeable time — e.g. deep research, analyzing documents or codebases, writing long drafts/reports, or multi-step investigations. Write ONE short, natural spoken handoff sentence (no markdown) in "text" telling the user you're on it and will call them back when it's ready.
+ 
+ Return ONLY the JSON object, with no extra prose or markdown fences."""
+ 
+@@ -51,8 +50,10 @@ class FrontdeskDecision:
+ def is_frontdesk_enabled(override: Optional[bool] = None) -> bool:
+     if override is not None:
+         return override
+-    raw = os.getenv('EXTERNAL_AGENT_VOICE_FRONTDESK_ENABLED', 'true').strip().lower()
+-    return raw not in {'0', 'false', 'no', 'off'}
++    # Opt-in by default so stock BYO-LLM stacks (e.g. local reasoning models) never stall
++    # or waste GPU cycles before the external agent starts.
++    raw = os.getenv('EXTERNAL_AGENT_VOICE_FRONTDESK_ENABLED', 'false').strip().lower()
++    return raw in {'1', 'true', 'yes', 'on'}
+ 
+ 
+ def resolve_detach_seconds(override: Optional[float] = None) -> float:
+@@ -123,8 +124,6 @@ def _parse_frontdesk_json(raw_content: str) -> FrontdeskDecision:
+ 
+     action = str(parsed.get('action') or '').strip().lower()
+     text = str(parsed.get('text') or '').strip()
+-    if action == 'reply' and text:
+-        return FrontdeskDecision(action='reply', text=text[:500])
+     if action == 'delegate':
+         return FrontdeskDecision(action='delegate', text=(text[:260] if text else DEFAULT_DELEGATE_ACK))
+     return FrontdeskDecision(action='live')
+@@ -138,10 +137,10 @@ async def frontdesk_decide(
+     timeout_seconds: Optional[float] = None,
+     client_factory: Optional[Callable[[httpx.Timeout], httpx.AsyncClient]] = None,
+ ) -> FrontdeskDecision:
+-    """Classify a voice turn into reply / live / delegate using the configured fast LLM.
++    """Classify a voice turn into live / delegate using an opt-in fast LLM.
+ 
+-    Always fails open to `live` when unconfigured, unreachable, or slow so the full
+-    external agent remains the authoritative fallback.
++    Never synthesizes a substitute reply on behalf of the external agent, keeping
++    Option-A canonical thread ownership intact. Always fails open to `live`.
+     """
+     cfg = _resolve_frontdesk_llm_config()
+     if cfg is None:
+@@ -165,7 +164,8 @@ async def frontdesk_decide(
+         'model': model,
+         'messages': messages,
+         'temperature': 0.2,
+-        'max_tokens': 180,
++        'max_tokens': 160,
++        'reasoning_effort': 'low',
+         'response_format': {'type': 'json_object'},
+     }
+     headers = {
+@@ -180,6 +180,7 @@ async def frontdesk_decide(
+             resp = await client.post(url, headers=headers, json=payload)
+             if resp.status_code == 400:
+                 payload.pop('response_format', None)
++                payload.pop('reasoning_effort', None)
+                 resp = await client.post(url, headers=headers, json=payload)
+             if resp.status_code != 200:
+                 logger.debug('Voice front-desk HTTP %s; routing to live agent', resp.status_code)
+diff --git a/backend/utils/mcp_server/metadata.py b/backend/utils/mcp_server/metadata.py
+index c8e661f..29bb700 100644
+--- a/backend/utils/mcp_server/metadata.py
++++ b/backend/utils/mcp_server/metadata.py
+@@ -48,6 +48,7 @@ SCOPE_PERMISSION_TEXT.update(
+         "speakers.assign": "Assign speakers to transcript segments",
+         "speakers.train": "Enroll voice samples when assigning speakers",
+         "review.read": "Read pending speaker and task review queues",
++        "agents.notify": "Ring your watch and enqueue external agent approval requests",
+     }
+ )
+ 
+diff --git a/backend/utils/stt/pre_recorded.py b/backend/utils/stt/pre_recorded.py
+index 27d7e06..cc7c404 100644
+--- a/backend/utils/stt/pre_recorded.py
++++ b/backend/utils/stt/pre_recorded.py
+@@ -1162,7 +1162,9 @@ def parakeet_prerecorded_from_bytes(
+             url = api_url.rstrip('/') + '/v1/transcribe'
+             data = {}
+ 
+-        keyterm_headers = selfhost_keyterms.headers(keywords)  # selfhost
++        keyterm_headers = dict(selfhost_keyterms.headers(keywords))  # selfhost
++        if not use_v2 and current_parakeet_caller() == 'voice_message':
++            keyterm_headers['X-Omi-STT-Surface'] = 'interactive'
+         with httpx.Client(timeout=_verification_timeout(_PARAKEET_TIMEOUT), headers=keyterm_headers) as client:
+             with observe_parakeet_request('v2' if use_v2 else 'v1'):
+                 record_vendor_payload('parakeet', 'v2' if use_v2 else 'v1', len(audio_bytes))

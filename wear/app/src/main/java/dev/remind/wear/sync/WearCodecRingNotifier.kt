@@ -28,8 +28,8 @@ object WearCodecRingNotifier {
     private const val TAG = "RemindCodecRing"
     private const val CHANNEL_ID = "remind_codec_call_v2"
     private const val MISSED_CHANNEL_ID = "remind_codec_missed_v1"
-    private const val NOTIFICATION_ID_RING = 4202
-    private const val NOTIFICATION_ID_MISSED = 4203
+    private const val NOTIFICATION_ID_RING = 4210
+    private const val NOTIFICATION_ID_MISSED = 4211
     private const val RING_DURATION_MS = 22_000L
     private const val RING_INTERVAL_MS = 2_200L
     private val CODEC_RING_PATTERN_MS = longArrayOf(0L, 140L, 90L, 140L, 200L, 180L)

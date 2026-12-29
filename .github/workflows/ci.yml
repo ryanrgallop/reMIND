@@ -47,6 +47,32 @@ jobs:
           (cd "$WORK" && python3 "$OLDPWD/mobile/patches/apply_home_auth.py")
           echo "All backend, auth, and mobile patches applied cleanly."
 
+      - name: Run mock-agent-server smoke test and speech DecodeQueue unit tests
+        run: |
+          python3 scripts/test-mock-agent-server.py
+          python3 -m pip install --quiet pytest
+          PYTHONPATH=services/speech pytest -q services/speech/tests/test_decode_queue.py
+
+  backend-unit-tests:
+    name: Backend Self-Host Unit Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build omi-backend runtime image and run selfhost unit tests
+        run: |
+          docker build -f omi-backend/Dockerfile -t omi-selfhost-runtime:ci .
+          docker run --rm -e PYTHONDONTWRITEBYTECODE=1 --entrypoint pytest omi-selfhost-runtime:ci -q -o cache_dir=/tmp/pytest-cache \
+            tests/unit/test_selfhost_mcp_scopes.py \
+            tests/unit/test_selfhost_external_agents.py \
+            tests/unit/test_selfhost_external_agent_adapters.py \
+            tests/unit/test_selfhost_external_agent_routing.py \
+            tests/unit/test_selfhost_approval_queue.py \
+            tests/unit/test_selfhost_voice_callbacks.py \
+            tests/unit/test_selfhost_agents_hardening.py
+
   wear-os:
     name: Wear OS Unit Tests & APK Build
     runs-on: ubuntu-latest

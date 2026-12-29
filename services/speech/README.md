@@ -31,7 +31,7 @@ Set `SPEECH_ROLE` to run everything in one container (`all`, default) or isolate
 | `STT_EXTERNAL_API_KEY` | `""` | Optional bearer token for `STT_EXTERNAL_URL` |
 | `STT_EXTERNAL_TIMEOUT_SECONDS` | `120` | Upstream HTTP read timeout in seconds |
 | `SPEECH_MAX_CONCURRENCY` | `1` (`2` external) | Max concurrent STT decodes |
-| `SPEECH_LIVE_FIRST` | `true` | Prioritize `X-Omi-STT-Surface: live-window` over backfill |
+| `SPEECH_LIVE_FIRST` | `true` | Prioritize `X-Omi-STT-Surface: live-window` and `interactive` (`/voice-turn`, PTT) over backfill |
 | `LID_ENABLED` | `true` | Enable `/v2/language` |
 | `LID_MODEL` | `whisper-base` | Language ID model (`openai/whisper-base`) |
 | `LID_EXTERNAL_URL` | `""` | Optional external LID service URL |

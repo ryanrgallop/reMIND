@@ -80,11 +80,14 @@ object WearCodecBridge {
     private var codecScreenOpen = false
     @Volatile
     private var continuousCallActive = false
+    @Volatile
+    private var pendingStartTurnId: String? = null
 
     fun setCodecScreenOpen(open: Boolean) {
         codecScreenOpen = open
         if (!open) {
             continuousCallActive = false
+            pendingStartTurnId = null
             rearmJob?.cancel()
             rearmJob = null
         }
@@ -240,7 +243,7 @@ object WearCodecBridge {
             return
         }
         val currentState = WearCodecStore.state.value.turnState
-        if (currentState == CodecTurnState.LISTENING) return
+        if (currentState == CodecTurnState.LISTENING || pendingStartTurnId != null) return
 
         rearmJob?.cancel()
         rearmJob = null
@@ -258,19 +261,27 @@ object WearCodecBridge {
 
         val vadAutoStop = WearCodecStore.state.value.inputMode == CodecInputMode.HANDS_FREE_VAD
         continuousCallActive = vadAutoStop
+        val turnId = "turn_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(8)}"
+        pendingStartTurnId = turnId
 
         scope.launch {
             val pausedPassive = acquirePassiveGate()
-            val turnId = "turn_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(8)}"
             // Pulse haptic BEFORE opening AudioRecord so chassis vibration never leaks into VAD.
             pulseHaptic(appContext, strong = !fromAutoRearm)
             delay(120L)
-            if (fromAutoRearm && (!codecScreenOpen || !continuousCallActive)) {
+            val aborted = !codecScreenOpen ||
+                pendingStartTurnId != turnId ||
+                (fromAutoRearm && !continuousCallActive)
+            if (aborted) {
+                if (pendingStartTurnId == turnId) {
+                    pendingStartTurnId = null
+                }
                 releasePassiveGate()
                 return@launch
             }
             val recorder = CodecAudioRecorder(appContext)
             activeRecorder = recorder
+            pendingStartTurnId = null
             WearCodecStore.beginListening(turnId, agent.id, passivePaused = pausedPassive)
 
             val started = recorder.start(
@@ -386,6 +397,7 @@ object WearCodecBridge {
 
     private fun stopPlaybackAndCancelInternal(context: Context, notifyPhone: Boolean) {
         val prevTurnId = WearCodecStore.state.value.activeTurnId
+        pendingStartTurnId = null
         turnTimeoutJob?.cancel()
         turnTimeoutJob = null
         activeRecorder?.cancel()
