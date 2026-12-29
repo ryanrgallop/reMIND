@@ -38,7 +38,7 @@ enum class CodecVadDecision {
 class CodecVadEndpointDetector(
     private val minSpeechMs: Long = 180L,
     private val trailingSilenceMs: Long = 1_200L,
-    private val noSpeechTimeoutMs: Long = 6_000L,
+    private val noSpeechTimeoutMs: Long = 8_000L,
     private val minTotalDurationMs: Long = 600L,
 ) {
     private var noiseFloor = 0.025f

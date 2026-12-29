@@ -121,6 +121,7 @@ data class CodecUiState(
     val activeTurnId: String? = null,
     val awaitingAudioTurnId: String? = null,
     val speechDetected: Boolean = false,
+    val lastTurnDelegated: Boolean = false,
     val amplitude: Float = 0f,
     val amplitudeHistory: List<Float> = List(AMPLITUDE_HISTORY_SIZE) { 0f },
     val listeningStartedAtMs: Long = 0L,
@@ -358,6 +359,7 @@ object CodecTurnReducer {
                             CodecTurnState.THINKING
                         },
                         awaitingAudioTurnId = event.turnId,
+                        lastTurnDelegated = event.delegated,
                         transcript = transcript,
                         captionText = caption,
                         captionsByAgent = updatedCaptions,
@@ -370,6 +372,7 @@ object CodecTurnReducer {
                         turnState = CodecTurnState.IDLE,
                         activeTurnId = null,
                         awaitingAudioTurnId = null,
+                        lastTurnDelegated = event.delegated,
                         amplitude = 0f,
                         amplitudeHistory = List(CodecUiState.AMPLITUDE_HISTORY_SIZE) { 0f },
                         transcript = transcript,

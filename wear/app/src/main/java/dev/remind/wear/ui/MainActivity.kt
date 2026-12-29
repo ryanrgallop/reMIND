@@ -9,6 +9,13 @@ import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -36,11 +43,20 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -63,8 +79,13 @@ import dev.remind.wear.audio.WearRecorderService
 import dev.remind.wear.sync.WearChunkQueue
 import dev.remind.wear.sync.WearCodecBridge
 import dev.remind.wear.sync.WearCodecStore
+import dev.remind.wear.sync.WearPortraitCache
 import dev.remind.wear.sync.WearSyncManager
 import kotlinx.coroutines.delay
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.roundToInt
+import kotlin.math.sin
 
 private val Surface0 = Color(0xFF0A071D)
 private val Surface1 = Color(0xFF161133)
@@ -150,6 +171,10 @@ class MainActivity : ComponentActivity() {
                     WearCodecBridge.launchSyncAgents(applicationContext)
                 }
 
+                LaunchedEffect(codecOpen) {
+                    WearCodecBridge.setCodecScreenOpen(codecOpen)
+                }
+
                 if (codecOpen) {
                     CodecScreen(
                         state = codecState,
@@ -166,6 +191,9 @@ class MainActivity : ComponentActivity() {
                         onFinishPushToTalk = {
                             WearCodecBridge.finishPushToTalk(applicationContext)
                         },
+                        onInterruptAndListen = {
+                            WearCodecBridge.interruptAndListen(applicationContext)
+                        },
                         onCancelTurn = {
                             WearCodecBridge.cancelActiveTurn(applicationContext)
                         },
@@ -173,6 +201,7 @@ class MainActivity : ComponentActivity() {
                             WearCodecBridge.detachActiveTurn(applicationContext)
                         },
                         onScreenClosed = {
+                            WearCodecBridge.setCodecScreenOpen(false)
                             WearCodecBridge.onCodecScreenClosed(applicationContext)
                         },
                         onRefreshAgents = {
@@ -188,6 +217,7 @@ class MainActivity : ComponentActivity() {
                             WearCodecBridge.answerCallbackRing(applicationContext, ring)
                         },
                         onBack = {
+                            WearCodecBridge.setCodecScreenOpen(false)
                             WearCodecBridge.onCodecScreenClosed(applicationContext)
                             showCodecScreen.value = false
                         },
@@ -195,7 +225,9 @@ class MainActivity : ComponentActivity() {
                 } else {
                     RemindWatchScreen(
                         state = state,
+                        activeAgentId = codecState.activeAgent?.id,
                         activeAgentName = codecState.activeAgent?.label,
+                        avatarRevision = codecState.avatarRevision,
                         pendingApprovalsCount = codecState.pendingApprovals.size,
                         hasIncomingRing = codecState.activeRing != null,
                         onOpenCodec = {
@@ -317,7 +349,9 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun RemindWatchScreen(
     state: WearUiState,
+    activeAgentId: String?,
     activeAgentName: String?,
+    avatarRevision: Int,
     pendingApprovalsCount: Int,
     hasIncomingRing: Boolean,
     onOpenCodec: () -> Unit,
@@ -326,8 +360,13 @@ private fun RemindWatchScreen(
     onToggleVad: (Boolean) -> Unit,
     onSyncNow: () -> Unit,
 ) {
+    val context = LocalContext.current
     val listState = rememberScalingLazyListState()
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+
+    val agentBitmap = remember(activeAgentId, avatarRevision) {
+        activeAgentId?.let { WearPortraitCache.loadBitmap(context, it) }
+    }
 
     LaunchedEffect(state.isRecording) {
         while (state.isRecording) {
@@ -336,14 +375,21 @@ private fun RemindWatchScreen(
         }
     }
 
+    val cardBg = Color(0xFF0E1412)
+    val cardBorder = Color(0xFF1F2D28)
+
     Scaffold(
         timeText = { TimeText() },
         positionIndicator = { PositionIndicator(scalingLazyListState = listState) },
         modifier = Modifier
             .fillMaxSize()
             .background(
-                Brush.verticalGradient(
-                    colors = listOf(Color(0xFF1D1344), Surface0, Surface0),
+                Brush.radialGradient(
+                    colors = listOf(
+                        if (state.isRecording) Color(0xFF22130D) else Color(0xFF0A1D16),
+                        Color.Black,
+                        Color.Black,
+                    ),
                 ),
             ),
     ) {
@@ -351,18 +397,8 @@ private fun RemindWatchScreen(
             state = listState,
             modifier = Modifier.fillMaxSize(),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            item {
-                Text(
-                    text = "reMIND",
-                    color = TextPrimary,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    letterSpacing = 1.2.sp,
-                )
-            }
-
             item {
                 RecordRingButton(
                     isRecording = state.isRecording,
@@ -380,65 +416,133 @@ private fun RemindWatchScreen(
             item {
                 val statusLine = when {
                     state.lastError != null -> state.lastError
-                    state.isSyncing -> "Syncing to phone..."
-                    state.isRecording && state.vadEnabled && state.pieceActive -> "Voice captured"
-                    state.isRecording && state.vadEnabled -> "Listening (VAD idle)"
-                    state.isRecording -> "Recording continuous"
+                    state.isSyncing -> "Syncing..."
+                    state.isRecording && state.vadEnabled && state.pieceActive -> "Voice active"
+                    state.isRecording && state.vadEnabled -> "Ambient VAD ready"
+                    state.isRecording -> "Capturing audio"
                     state.queuedChunks > 0 && state.uploadOnlyOnCharger && !state.isCharging ->
-                        "${state.queuedChunks} queued · waiting for charger"
+                        "${state.queuedChunks} queued · charger"
                     state.queuedChunks > 0 ->
                         "${state.queuedChunks} queued · ${formatBytes(state.queuedBytes)}"
-                    state.phoneConnected -> "Linked · ${state.phoneName.ifEmpty { "Phone" }}"
-                    else -> "Offline buffer ready"
+                    state.phoneConnected -> "Linked"
+                    else -> "Offline buffer"
                 }
-                Text(
-                    text = statusLine,
-                    color = when {
-                        state.lastError != null -> HermesOrange
-                        state.isRecording && state.voiceDetected -> CyberCyan
-                        state.phoneConnected -> CyberCyan
-                        else -> TextSecondary
-                    },
-                    fontSize = 11.sp,
-                    fontFamily = FontFamily.Monospace,
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier.padding(horizontal = 12.dp),
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center,
+                    modifier = Modifier.padding(horizontal = 16.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .clip(CircleShape)
+                            .background(
+                                when {
+                                    state.lastError != null -> HermesOrange
+                                    state.isRecording && state.voiceDetected -> CyberCyan
+                                    state.isRecording -> HermesOrange
+                                    state.phoneConnected -> CodecGreen
+                                    else -> TextSecondary
+                                },
+                            ),
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = statusLine,
+                        color = TextSecondary,
+                        fontSize = 10.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
 
             item {
                 val codecAttention = pendingApprovalsCount > 0 || hasIncomingRing
                 val codecAccent = if (codecAttention) HermesOrange else CodecGreen
-                val codecSubtitle = when {
+                val agentLabel = activeAgentName?.ifBlank { null } ?: "Ask Agent"
+                val subLabel = when {
                     pendingApprovalsCount == 1 -> "1 approval waiting"
-                    pendingApprovalsCount > 1 -> "$pendingApprovalsCount approvals waiting"
-                    hasIncomingRing -> "Incoming call"
-                    else -> activeAgentName?.ifBlank { null } ?: "Ask Agent"
+                    pendingApprovalsCount > 1 -> "$pendingApprovalsCount approvals"
+                    hasIncomingRing -> "Incoming callback"
+                    else -> "Voice call"
                 }
-                Chip(
-                    onClick = onOpenCodec,
-                    label = {
-                        Text(
-                            text = if (pendingApprovalsCount > 0) "CODEC · APPROVE" else "CODEC",
-                            color = codecAccent,
-                            fontSize = 12.sp,
-                            fontFamily = FontFamily.Monospace,
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = 1.sp,
-                        )
-                    },
-                    secondaryLabel = {
-                        Text(
-                            text = codecSubtitle,
-                            color = if (codecAttention) TextPrimary else TextSecondary,
-                            fontSize = 10.sp,
-                        )
-                    },
-                    colors = ChipDefaults.chipColors(backgroundColor = Color(0xFF081A13)),
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier
-                        .fillMaxWidth(0.88f)
-                        .border(1.dp, codecAccent.copy(alpha = 0.75f), RoundedCornerShape(24.dp)),
-                )
+                        .fillMaxWidth(0.84f)
+                        .clip(RoundedCornerShape(26.dp))
+                        .background(cardBg)
+                        .border(
+                            width = if (codecAttention) 1.5.dp else 1.dp,
+                            color = if (codecAttention) codecAccent else codecAccent.copy(alpha = 0.45f),
+                            shape = RoundedCornerShape(26.dp),
+                        )
+                        .clickable(onClick = onOpenCodec)
+                        .padding(start = 8.dp, end = 12.dp, top = 7.dp, bottom = 7.dp),
+                ) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xFF15241E))
+                            .border(1.dp, codecAccent.copy(alpha = 0.7f), CircleShape),
+                    ) {
+                        if (agentBitmap != null && !agentBitmap.isRecycled) {
+                            Canvas(modifier = Modifier.fillMaxSize()) {
+                                val img = agentBitmap.asImageBitmap()
+                                val side = minOf(img.width, img.height)
+                                val srcX = (img.width - side) / 2
+                                val srcY = (img.height - side) / 2
+                                val dstSide = minOf(size.width, size.height).roundToInt().coerceAtLeast(1)
+                                drawImage(
+                                    image = img,
+                                    srcOffset = IntOffset(srcX, srcY),
+                                    srcSize = IntSize(side, side),
+                                    dstOffset = IntOffset.Zero,
+                                    dstSize = IntSize(dstSide, dstSide),
+                                )
+                            }
+                        } else {
+                            Text(
+                                text = agentLabel.take(2).uppercase(),
+                                color = codecAccent,
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold,
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.width(10.dp))
+
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = agentLabel,
+                            color = TextPrimary,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = subLabel,
+                            color = if (codecAttention) codecAccent else TextSecondary,
+                            fontSize = 10.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+
+                    Text(
+                        text = "›",
+                        color = codecAccent,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
             }
 
             if (state.queuedChunks > 0) {
@@ -450,13 +554,13 @@ private fun RemindWatchScreen(
                             Text(
                                 text = if (state.isSyncing) "Syncing..." else "Sync now (${state.queuedChunks})",
                                 color = TextPrimary,
-                                fontSize = 12.sp,
+                                fontSize = 11.5.sp,
                             )
                         },
-                        colors = ChipDefaults.chipColors(backgroundColor = Surface1),
+                        colors = ChipDefaults.chipColors(backgroundColor = cardBg),
                         modifier = Modifier
-                            .fillMaxWidth(0.88f)
-                            .border(1.dp, CyberCyan.copy(alpha = 0.5f), RoundedCornerShape(24.dp)),
+                            .fillMaxWidth(0.84f)
+                            .border(1.dp, CyberCyan.copy(alpha = 0.45f), RoundedCornerShape(24.dp)),
                     )
                 }
             }
@@ -469,24 +573,26 @@ private fun RemindWatchScreen(
                         Text(
                             text = "Upload on charger",
                             color = TextPrimary,
-                            fontSize = 12.sp,
+                            fontSize = 11.5.sp,
                         )
                     },
                     secondaryLabel = {
                         Text(
-                            text = if (state.uploadOnlyOnCharger) "Saves BT battery" else "Sync immediately",
+                            text = if (state.uploadOnlyOnCharger) "Saves battery" else "Sync immediately",
                             color = TextSecondary,
-                            fontSize = 10.sp,
+                            fontSize = 9.5.sp,
                         )
                     },
                     toggleControl = { Switch(checked = state.uploadOnlyOnCharger) },
                     colors = ToggleChipDefaults.toggleChipColors(
-                        checkedStartBackgroundColor = Surface1,
-                        checkedEndBackgroundColor = Color(0xFF241B4D),
-                        uncheckedStartBackgroundColor = Surface1,
-                        uncheckedEndBackgroundColor = Surface1,
+                        checkedStartBackgroundColor = cardBg,
+                        checkedEndBackgroundColor = Color(0xFF10221C),
+                        uncheckedStartBackgroundColor = cardBg,
+                        uncheckedEndBackgroundColor = cardBg,
                     ),
-                    modifier = Modifier.fillMaxWidth(0.92f),
+                    modifier = Modifier
+                        .fillMaxWidth(0.88f)
+                        .border(1.dp, cardBorder, RoundedCornerShape(24.dp)),
                 )
             }
 
@@ -498,24 +604,26 @@ private fun RemindWatchScreen(
                         Text(
                             text = "Silero VAD gate",
                             color = TextPrimary,
-                            fontSize = 12.sp,
+                            fontSize = 11.5.sp,
                         )
                     },
                     secondaryLabel = {
                         Text(
                             text = if (state.vadEnabled) "Skips silence" else "Continuous",
                             color = TextSecondary,
-                            fontSize = 10.sp,
+                            fontSize = 9.5.sp,
                         )
                     },
                     toggleControl = { Switch(checked = state.vadEnabled) },
                     colors = ToggleChipDefaults.toggleChipColors(
-                        checkedStartBackgroundColor = Surface1,
-                        checkedEndBackgroundColor = Color(0xFF241B4D),
-                        uncheckedStartBackgroundColor = Surface1,
-                        uncheckedEndBackgroundColor = Surface1,
+                        checkedStartBackgroundColor = cardBg,
+                        checkedEndBackgroundColor = Color(0xFF10221C),
+                        uncheckedStartBackgroundColor = cardBg,
+                        uncheckedEndBackgroundColor = cardBg,
                     ),
-                    modifier = Modifier.fillMaxWidth(0.92f),
+                    modifier = Modifier
+                        .fillMaxWidth(0.88f)
+                        .border(1.dp, cardBorder, RoundedCornerShape(24.dp)),
                 )
             }
         }
@@ -530,50 +638,111 @@ private fun RecordRingButton(
     elapsedSec: Long,
     onClick: () -> Unit,
 ) {
-    val borderBrush = if (isRecording) {
-        Brush.sweepGradient(listOf(HermesOrange, DuskMagenta, CyberCyan, HermesOrange))
-    } else {
-        Brush.linearGradient(listOf(HermesOrange.copy(alpha = 0.8f), BorderGlow))
+    val infiniteTransition = rememberInfiniteTransition(label = "rec_dial")
+    val sweepAngle by infiniteTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = 360f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 2_400, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart,
+        ),
+        label = "rec_sweep",
+    )
+
+    val dialAccent = when {
+        isRecording && (voiceDetected || !vadEnabled) -> CyberCyan
+        isRecording -> HermesOrange
+        else -> HermesOrange
     }
 
     Box(
         contentAlignment = Alignment.Center,
         modifier = Modifier
-            .size(96.dp)
+            .size(104.dp)
             .clip(CircleShape)
-            .background(Surface1)
-            .border(width = if (isRecording) 3.dp else 2.dp, brush = borderBrush, shape = CircleShape)
+            .background(Color(0xFF0B0F0E))
             .clickable(onClick = onClick),
     ) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val center = Offset(size.width / 2f, size.height / 2f)
+            val outerR = (minOf(size.width, size.height) / 2f) - 2.dp.toPx()
+            val tickCount = 24
+            for (i in 0 until tickCount) {
+                val angle = (i.toFloat() / tickCount) * 2f * PI.toFloat()
+                val major = i % 6 == 0
+                val innerR = outerR - if (major) 6.dp.toPx() else 3.5.dp.toPx()
+                drawLine(
+                    color = if (isRecording) {
+                        dialAccent.copy(alpha = if (major) 0.7f else 0.28f)
+                    } else {
+                        Color(0xFF2B3A35)
+                    },
+                    start = Offset(center.x + cos(angle) * innerR, center.y + sin(angle) * innerR),
+                    end = Offset(center.x + cos(angle) * outerR, center.y + sin(angle) * outerR),
+                    strokeWidth = if (major) 1.6.dp.toPx() else 1.dp.toPx(),
+                    cap = StrokeCap.Round,
+                )
+            }
+
+            val ringR = outerR - 9.dp.toPx()
+            drawCircle(
+                color = if (isRecording) dialAccent.copy(alpha = 0.24f) else Color(0xFF1F2B27),
+                radius = ringR,
+                center = center,
+                style = Stroke(width = 2.dp.toPx()),
+            )
+            if (isRecording) {
+                drawArc(
+                    color = dialAccent,
+                    startAngle = sweepAngle,
+                    sweepAngle = 115f,
+                    useCenter = false,
+                    topLeft = Offset(center.x - ringR, center.y - ringR),
+                    size = Size(ringR * 2f, ringR * 2f),
+                    style = Stroke(width = 2.5.dp.toPx(), cap = StrokeCap.Round),
+                )
+            }
+        }
+
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             if (isRecording) {
                 Box(
                     modifier = Modifier
-                        .size(22.dp)
-                        .clip(RoundedCornerShape(5.dp))
+                        .size(18.dp)
+                        .clip(RoundedCornerShape(4.dp))
                         .background(HermesOrange),
                 )
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
                     text = formatElapsed(elapsedSec),
                     color = if (voiceDetected || !vadEnabled) CyberCyan else TextPrimary,
-                    fontSize = 12.sp,
+                    fontSize = 11.5.sp,
                     fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Medium,
+                    fontWeight = FontWeight.SemiBold,
                 )
             } else {
                 Box(
+                    contentAlignment = Alignment.Center,
                     modifier = Modifier
-                        .size(28.dp)
+                        .size(30.dp)
                         .clip(CircleShape)
-                        .background(HermesOrange),
-                )
-                Spacer(modifier = Modifier.height(4.dp))
+                        .background(HermesOrange.copy(alpha = 0.18f))
+                        .border(1.5.dp, HermesOrange, CircleShape),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(12.dp)
+                            .clip(CircleShape)
+                            .background(HermesOrange),
+                    )
+                }
+                Spacer(modifier = Modifier.height(6.dp))
                 Text(
-                    text = "REC",
+                    text = "CAPTURE",
                     color = TextSecondary,
-                    fontSize = 10.sp,
+                    fontSize = 9.sp,
                     fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
                     letterSpacing = 1.sp,
                 )
             }

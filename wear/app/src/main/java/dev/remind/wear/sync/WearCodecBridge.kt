@@ -2,6 +2,10 @@ package dev.remind.wear.sync
 
 import android.content.Context
 import android.net.Uri
+import android.os.Build
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import android.util.Log
 import com.google.android.gms.wearable.Asset
 import com.google.android.gms.wearable.ChannelClient
@@ -47,6 +51,7 @@ object WearCodecBridge {
     const val PATH_CODEC_APPROVAL_RESULT = "/remind/codec/approval-result"
 
     private const val TURN_TIMEOUT_MS = 90_000L
+    private const val AUTO_REARM_DELAY_MS = 350L
     private const val MAX_AVATAR_READ_BYTES = 512 * 1024
 
     data class ReplyAudioMeta(
@@ -69,6 +74,42 @@ object WearCodecBridge {
     private var activePlayer: CodecAudioPlayer? = null
     @Volatile
     private var turnTimeoutJob: Job? = null
+    @Volatile
+    private var rearmJob: Job? = null
+    @Volatile
+    private var codecScreenOpen = false
+    @Volatile
+    private var continuousCallActive = false
+
+    fun setCodecScreenOpen(open: Boolean) {
+        codecScreenOpen = open
+        if (!open) {
+            continuousCallActive = false
+            rearmJob?.cancel()
+            rearmJob = null
+        }
+    }
+
+    private fun pulseHaptic(context: Context, strong: Boolean = false) {
+        try {
+            val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                (context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)?.defaultVibrator
+            } else {
+                @Suppress("DEPRECATION")
+                context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+            } ?: return
+            if (!vibrator.hasVibrator()) return
+            val durationMs = if (strong) 38L else 22L
+            val amplitude = if (strong) 180 else 115
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                vibrator.vibrate(VibrationEffect.createOneShot(durationMs, amplitude))
+            } else {
+                @Suppress("DEPRECATION")
+                vibrator.vibrate(durationMs)
+            }
+        } catch (_: Throwable) {
+        }
+    }
 
     fun parseReplyAudioPath(path: String): ReplyAudioMeta? {
         if (!path.startsWith(PATH_CODEC_REPLY_AUDIO_PREFIX)) return null
@@ -190,7 +231,7 @@ object WearCodecBridge {
         }
     }
 
-    fun startPushToTalk(context: Context) {
+    fun startPushToTalk(context: Context, fromAutoRearm: Boolean = false) {
         val appContext = context.applicationContext
         val agent = WearCodecStore.state.value.activeAgent
         if (agent == null) {
@@ -201,12 +242,16 @@ object WearCodecBridge {
         val currentState = WearCodecStore.state.value.turnState
         if (currentState == CodecTurnState.LISTENING) return
 
-        stopPlaybackAndCancelInternal(appContext, notifyPhone = true)
+        rearmJob?.cancel()
+        rearmJob = null
+        stopPlaybackAndCancelInternal(appContext, notifyPhone = !fromAutoRearm)
+
+        val vadAutoStop = WearCodecStore.state.value.inputMode == CodecInputMode.HANDS_FREE_VAD
+        continuousCallActive = vadAutoStop
 
         scope.launch {
             val pausedPassive = acquirePassiveGate()
             val turnId = "turn_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(8)}"
-            val vadAutoStop = WearCodecStore.state.value.inputMode == CodecInputMode.HANDS_FREE_VAD
             val recorder = CodecAudioRecorder(appContext)
             activeRecorder = recorder
             WearCodecStore.beginListening(turnId, agent.id, passivePaused = pausedPassive)
@@ -222,20 +267,36 @@ object WearCodecBridge {
                             activeRecorder = null
                         }
                         if (timedOutNoSpeech) {
+                            continuousCallActive = false
                             releasePassiveGate()
-                            WearCodecStore.onTurnError(turnId, "No speech heard")
+                            if (fromAutoRearm) {
+                                WearCodecStore.resetToIdle(clearCaption = false)
+                            } else {
+                                WearCodecStore.onTurnError(turnId, "No speech heard")
+                            }
                         } else {
                             submitUtterance(appContext, turnId, agent.id, utterance)
                         }
                     }
                 },
             )
-            if (!started) {
+            if (started) {
+                pulseHaptic(appContext, strong = !fromAutoRearm)
+            } else {
                 activeRecorder = null
+                continuousCallActive = false
                 releasePassiveGate()
                 WearCodecStore.onTurnError(turnId, "Watch mic busy or unavailable")
             }
         }
+    }
+
+    fun interruptAndListen(context: Context) {
+        val appContext = context.applicationContext
+        rearmJob?.cancel()
+        rearmJob = null
+        activePlayer?.stop()
+        startPushToTalk(appContext, fromAutoRearm = false)
     }
 
     fun finishPushToTalk(context: Context) {
@@ -257,12 +318,18 @@ object WearCodecBridge {
 
     fun cancelActiveTurn(context: Context) {
         val appContext = context.applicationContext
+        continuousCallActive = false
+        rearmJob?.cancel()
+        rearmJob = null
         stopPlaybackAndCancelInternal(appContext, notifyPhone = true)
         WearCodecStore.resetToIdle(clearCaption = false)
     }
 
     fun detachActiveTurn(context: Context) {
         val appContext = context.applicationContext
+        continuousCallActive = false
+        rearmJob?.cancel()
+        rearmJob = null
         val current = WearCodecStore.state.value
         val prevTurnId = current.activeTurnId
         val agentId = current.activeAgent?.id ?: current.selectedAgentId.orEmpty()
@@ -515,6 +582,7 @@ object WearCodecBridge {
             return
         }
         stopPlaybackAndCancelInternal(appContext, notifyPhone = false)
+        continuousCallActive = WearCodecStore.state.value.inputMode == CodecInputMode.HANDS_FREE_VAD
         val turnId = "ring_${ring.id}"
         val passivePaused = acquirePassiveGate()
         val caption = ring.replyText.ifEmpty { ring.message }
@@ -607,10 +675,37 @@ object WearCodecBridge {
             audioFile = audioFile,
             onAmplitude = { level -> WearCodecStore.updateAmplitude(level) },
             onCompleted = {
-                releasePassiveGate()
+                val snap = WearCodecStore.state.value
+                val shouldRearm = codecScreenOpen &&
+                    continuousCallActive &&
+                    snap.inputMode == CodecInputMode.HANDS_FREE_VAD &&
+                    !snap.lastTurnDelegated &&
+                    snap.activeRing == null &&
+                    snap.activeApproval == null
                 WearCodecStore.onPlaybackFinished(turnId)
+                if (shouldRearm) {
+                    rearmJob?.cancel()
+                    rearmJob = scope.launch {
+                        delay(AUTO_REARM_DELAY_MS)
+                        val cur = WearCodecStore.state.value
+                        if (codecScreenOpen &&
+                            continuousCallActive &&
+                            cur.turnState == CodecTurnState.IDLE &&
+                            cur.activeRing == null &&
+                            cur.activeApproval == null
+                        ) {
+                            startPushToTalk(context.applicationContext, fromAutoRearm = true)
+                        } else {
+                            releasePassiveGate()
+                        }
+                    }
+                } else {
+                    continuousCallActive = false
+                    releasePassiveGate()
+                }
             },
             onError = { err ->
+                continuousCallActive = false
                 releasePassiveGate()
                 WearCodecStore.onTurnError(turnId, err)
             },

@@ -42,24 +42,22 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.ColorFilter
-import androidx.compose.ui.graphics.ColorMatrix
-import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.rotary.onRotaryScrollEvent
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -75,19 +73,19 @@ import dev.remind.wear.sync.WristApprovalDecision
 import kotlinx.coroutines.delay
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
-private val CodecBg = Color(0xFF040D09)
-private val CodecPanel = Color(0xFF081A13)
-private val CodecPhosphor = Color(0xFF28F5A0)
-private val CodecPhosphorSoft = Color(0xFF158A5A)
-private val CodecPhosphorDim = Color(0xFF0C3B28)
+private val CodecBg = Color(0xFF000000)
+private val CodecSurface = Color(0xFF0E1513)
+private val CodecHairline = Color(0xFF21312C)
+private val CodecEmerald = Color(0xFF28F5A0)
 private val CodecCyan = Color(0xFF38E8FF)
 private val CodecAmber = Color(0xFFFFB74D)
-private val CodecRed = Color(0xFFFF5A5F)
-private val CodecText = Color(0xFFD8FFE9)
-private val CodecTextDim = Color(0xFF7CB89B)
+private val CodecCoral = Color(0xFFFF5A5F)
+private val CodecText = Color(0xFFF1F7F4)
+private val CodecTextDim = Color(0xFF8CA39A)
 
 @Composable
 fun CodecScreen(
@@ -97,6 +95,7 @@ fun CodecScreen(
     onToggleInputMode: () -> Unit = {},
     onStartPushToTalk: () -> Unit,
     onFinishPushToTalk: () -> Unit,
+    onInterruptAndListen: () -> Unit = onStartPushToTalk,
     onCancelTurn: () -> Unit,
     onDetachTurn: () -> Unit = {},
     onScreenClosed: () -> Unit = onCancelTurn,
@@ -107,10 +106,10 @@ fun CodecScreen(
     onBack: () -> Unit,
 ) {
     val context = LocalContext.current
+    val isRound = LocalConfiguration.current.isScreenRound
     val focusRequester = remember { FocusRequester() }
     var rotaryAccum by remember { mutableFloatStateOf(0f) }
     var dragAccum by remember { mutableFloatStateOf(0f) }
-    var staticBurstAlpha by remember { mutableFloatStateOf(0f) }
     var elapsedSec by remember { mutableLongStateOf(0L) }
 
     LaunchedEffect(Unit) {
@@ -121,16 +120,6 @@ fun CodecScreen(
     DisposableEffect(Unit) {
         onDispose {
             onScreenClosed()
-        }
-    }
-
-    LaunchedEffect(state.staticBurstNonce) {
-        if (state.staticBurstNonce > 0) {
-            for (step in 7 downTo 0) {
-                staticBurstAlpha = (step / 7f) * 0.55f
-                delay(36L)
-            }
-            staticBurstAlpha = 0f
         }
     }
 
@@ -156,19 +145,27 @@ fun CodecScreen(
         initialValue = 0f,
         targetValue = 1f,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1_400, easing = LinearEasing),
+            animation = tween(durationMillis = 1_500, easing = LinearEasing),
             repeatMode = RepeatMode.Restart,
         ),
         label = "pulse_phase",
     )
 
     val accentColor = when (state.turnState) {
-        CodecTurnState.IDLE -> CodecPhosphor
+        CodecTurnState.IDLE -> CodecEmerald
         CodecTurnState.CONNECTING -> CodecCyan
         CodecTurnState.LISTENING -> CodecCyan
         CodecTurnState.THINKING -> CodecAmber
-        CodecTurnState.SPEAKING -> CodecPhosphor
-        CodecTurnState.ERROR -> CodecRed
+        CodecTurnState.SPEAKING -> CodecEmerald
+        CodecTurnState.ERROR -> CodecCoral
+    }
+
+    val haloColor = when (state.turnState) {
+        CodecTurnState.IDLE -> Color(0xFF0A241A)
+        CodecTurnState.CONNECTING, CodecTurnState.LISTENING -> Color(0xFF07232B)
+        CodecTurnState.THINKING -> Color(0xFF261A07)
+        CodecTurnState.SPEAKING -> Color(0xFF08291B)
+        CodecTurnState.ERROR -> Color(0xFF260A0D)
     }
 
     val activeApproval = state.activeApproval
@@ -179,7 +176,7 @@ fun CodecScreen(
             .fillMaxSize()
             .background(
                 Brush.radialGradient(
-                    colors = listOf(Color(0xFF0B241A), CodecBg, Color.Black),
+                    colors = listOf(haloColor, CodecBg, CodecBg),
                 ),
             )
             .focusRequester(focusRequester)
@@ -199,9 +196,7 @@ fun CodecScreen(
             .pointerInput(activeApproval?.id, activeRing?.id, state.isTurnActive, state.agents.size) {
                 detectHorizontalDragGestures(
                     onDragStart = { dragAccum = 0f },
-                    onHorizontalDrag = { _, dragAmount ->
-                        dragAccum += dragAmount
-                    },
+                    onHorizontalDrag = { _, dragAmount -> dragAccum += dragAmount },
                     onDragEnd = {
                         if (activeApproval == null && activeRing == null && !state.isTurnActive && state.agents.size > 1 && abs(dragAccum) >= 36f) {
                             onStepAgent(if (dragAccum < 0f) 1 else -1)
@@ -216,6 +211,7 @@ fun CodecScreen(
                 approval = activeApproval,
                 pendingCount = state.pendingApprovals.size,
                 statusMessage = state.approvalStatusMessage,
+                isRound = isRound,
                 onAllowOnce = { onApprovalDecision(activeApproval.id, WristApprovalDecision.ALLOW_ONCE) },
                 onDeny = { onApprovalDecision(activeApproval.id, WristApprovalDecision.DENY) },
                 onBack = onBack,
@@ -228,6 +224,7 @@ fun CodecScreen(
                 ring = activeRing,
                 bitmap = portraitBitmap,
                 pulsePhase = pulsePhase,
+                isRound = isRound,
                 onReply = {
                     if (activeRing.isCallbackReady) {
                         onAnswerCallbackRing(activeRing)
@@ -241,118 +238,185 @@ fun CodecScreen(
             return@Box
         }
 
+        val topPad = if (isRound) 14.dp else 8.dp
+        val bottomPad = if (isRound) 16.dp else 10.dp
+        val sidePad = if (isRound) 16.dp else 10.dp
+
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(horizontal = 14.dp, vertical = 10.dp),
+                .padding(top = topPad, bottom = bottomPad, start = sidePad, end = sidePad),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.SpaceBetween,
         ) {
-            CodecHeaderHud(
-                frequency = state.activeFrequency,
-                agentIndex = state.selectedIndex,
-                agentCount = state.agents.size,
-                inputMode = state.inputMode,
-                isTurnActive = state.isTurnActive,
-                phoneConnected = phoneConnected,
-                turnState = state.turnState,
-                pulsePhase = pulsePhase,
-                accentColor = accentColor,
-                onToggleInputMode = onToggleInputMode,
-                onBack = onBack,
-            )
+            // Compact top bar strictly inside the top safe chord on round faces.
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center,
+            ) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(24.dp)
+                        .clip(CircleShape)
+                        .background(CodecSurface)
+                        .border(1.dp, CodecHairline, CircleShape)
+                        .clickable(onClick = onBack),
+                ) {
+                    Text(
+                        text = "×",
+                        color = CodecTextDim,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .height(24.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(CodecSurface)
+                        .border(
+                            width = 1.dp,
+                            color = if (state.inputMode == CodecInputMode.HANDS_FREE_VAD) {
+                                CodecCyan.copy(alpha = 0.65f)
+                            } else {
+                                CodecEmerald.copy(alpha = 0.65f)
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                        )
+                        .clickable(enabled = !state.isTurnActive, onClick = onToggleInputMode)
+                        .padding(horizontal = 10.dp),
+                ) {
+                    Text(
+                        text = state.inputMode.badgeLabel,
+                        color = if (state.inputMode == CodecInputMode.HANDS_FREE_VAD) CodecCyan else CodecEmerald,
+                        fontSize = 9.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 0.8.sp,
+                    )
+                }
+            }
 
+            // Center hero: aspect-true circular agent portrait with optional switcher arrows.
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.Center,
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 if (state.agents.size > 1 && !state.isTurnActive) {
-                    Text(
-                        text = "<",
-                        color = CodecPhosphorSoft,
-                        fontSize = 15.sp,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold,
+                    Box(
+                        contentAlignment = Alignment.Center,
                         modifier = Modifier
+                            .size(28.dp)
                             .clip(CircleShape)
-                            .clickable { onStepAgent(-1) }
-                            .padding(horizontal = 6.dp, vertical = 14.dp),
-                    )
+                            .clickable { onStepAgent(-1) },
+                    ) {
+                        Text(
+                            text = "‹",
+                            color = CodecTextDim,
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.Light,
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(4.dp))
                 }
 
-                CodecPortraitViewport(
+                CodecCircularPortrait(
                     bitmap = portraitBitmap,
+                    initials = activeAgent?.label?.take(2)?.uppercase() ?: "--",
                     turnState = state.turnState,
                     amplitude = state.amplitude,
-                    amplitudeHistory = state.amplitudeHistory,
                     pulsePhase = pulsePhase,
-                    staticBurstAlpha = staticBurstAlpha,
-                    staticBurstSeed = state.staticBurstNonce,
                     accentColor = accentColor,
-                    passivePaused = state.passivePausedForCodec,
-                    modifier = Modifier.size(width = 112.dp, height = 92.dp),
+                    diameter = 78.dp,
                 )
 
                 if (state.agents.size > 1 && !state.isTurnActive) {
-                    Text(
-                        text = ">",
-                        color = CodecPhosphorSoft,
-                        fontSize = 15.sp,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold,
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Box(
+                        contentAlignment = Alignment.Center,
                         modifier = Modifier
+                            .size(28.dp)
                             .clip(CircleShape)
-                            .clickable { onStepAgent(1) }
-                            .padding(horizontal = 6.dp, vertical = 14.dp),
-                    )
+                            .clickable { onStepAgent(1) },
+                    ) {
+                        Text(
+                            text = "›",
+                            color = CodecTextDim,
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.Light,
+                        )
+                    }
                 }
             }
 
+            // Wide middle band: agent name, page dots, and clear 1-2 line status/caption.
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 6.dp),
+                    .padding(horizontal = if (isRound) 10.dp else 4.dp),
             ) {
-                Text(
-                    text = activeAgent?.label?.uppercase() ?: "NO AGENT",
-                    color = CodecText,
-                    fontSize = 11.sp,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 0.8.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center,
+                ) {
+                    Text(
+                        text = activeAgent?.label ?: "No Agent",
+                        color = CodecText,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (state.agents.size > 1) {
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                            for (i in state.agents.indices) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(if (i == state.selectedIndex) 5.dp else 4.dp)
+                                        .clip(CircleShape)
+                                        .background(
+                                            if (i == state.selectedIndex) accentColor else CodecHairline,
+                                        ),
+                                )
+                            }
+                        }
+                    }
+                }
                 Spacer(modifier = Modifier.height(2.dp))
-                val captionLine = buildCodecCaptionLine(state, elapsedSec, phoneConnected)
                 Text(
-                    text = captionLine,
+                    text = buildCodecCaptionLine(state, elapsedSec, phoneConnected),
                     color = when (state.turnState) {
-                        CodecTurnState.ERROR -> CodecRed
-                        CodecTurnState.SPEAKING -> CodecText
+                        CodecTurnState.ERROR -> CodecCoral
+                        CodecTurnState.SPEAKING -> CodecEmerald
                         CodecTurnState.THINKING -> CodecAmber
                         CodecTurnState.LISTENING, CodecTurnState.CONNECTING -> CodecCyan
                         CodecTurnState.IDLE -> if (state.captionText.isNotEmpty()) CodecText else CodecTextDim
                     },
                     fontSize = 10.sp,
                     lineHeight = 12.sp,
-                    fontFamily = FontFamily.Monospace,
                     textAlign = TextAlign.Center,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
 
-            CodecPttControl(
+            // Bottom action dock strictly within the round bottom safe chord.
+            CodecActionDock(
                 turnState = state.turnState,
                 inputMode = state.inputMode,
                 speechDetected = state.speechDetected,
                 hasAgent = activeAgent != null,
                 accentColor = accentColor,
+                isRound = isRound,
                 onStartPushToTalk = onStartPushToTalk,
                 onFinishPushToTalk = onFinishPushToTalk,
+                onInterruptAndListen = onInterruptAndListen,
                 onCancelTurn = onCancelTurn,
                 onDetachTurn = onDetachTurn,
                 onRefreshAgents = onRefreshAgents,
@@ -362,514 +426,383 @@ fun CodecScreen(
 }
 
 @Composable
-private fun CodecHeaderHud(
-    frequency: String,
-    agentIndex: Int,
-    agentCount: Int,
-    inputMode: CodecInputMode,
-    isTurnActive: Boolean,
-    phoneConnected: Boolean,
-    turnState: CodecTurnState,
-    pulsePhase: Float,
-    accentColor: Color,
-    onToggleInputMode: () -> Unit,
-    onBack: () -> Unit,
-) {
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.Center,
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(top = 4.dp),
-    ) {
-        Text(
-            text = "x",
-            color = CodecTextDim,
-            fontSize = 11.sp,
-            fontFamily = FontFamily.Monospace,
-            modifier = Modifier
-                .clip(CircleShape)
-                .clickable(onClick = onBack)
-                .padding(horizontal = 6.dp, vertical = 2.dp),
-        )
-        Spacer(modifier = Modifier.width(4.dp))
-        Text(
-            text = frequency,
-            color = accentColor,
-            fontSize = 11.sp,
-            fontFamily = FontFamily.Monospace,
-            fontWeight = FontWeight.Bold,
-            letterSpacing = 0.8.sp,
-        )
-        Spacer(modifier = Modifier.width(5.dp))
-        CodecSignalBars(
-            connected = phoneConnected,
-            turnState = turnState,
-            pulsePhase = pulsePhase,
-            accentColor = accentColor,
-            modifier = Modifier.size(width = 20.dp, height = 10.dp),
-        )
-        Spacer(modifier = Modifier.width(5.dp))
-        Text(
-            text = inputMode.badgeLabel,
-            color = if (inputMode == CodecInputMode.HANDS_FREE_VAD) CodecCyan else CodecPhosphor,
-            fontSize = 8.sp,
-            fontFamily = FontFamily.Monospace,
-            fontWeight = FontWeight.Bold,
-            modifier = Modifier
-                .clip(RoundedCornerShape(6.dp))
-                .background(CodecPanel)
-                .border(
-                    width = 1.dp,
-                    color = if (inputMode == CodecInputMode.HANDS_FREE_VAD) {
-                        CodecCyan.copy(alpha = 0.6f)
-                    } else {
-                        CodecPhosphorSoft
-                    },
-                    shape = RoundedCornerShape(6.dp),
-                )
-                .clickable(enabled = !isTurnActive, onClick = onToggleInputMode)
-                .padding(horizontal = 5.dp, vertical = 1.dp),
-        )
-        if (agentCount > 1 && agentIndex >= 0) {
-            Spacer(modifier = Modifier.width(4.dp))
-            Text(
-                text = "${agentIndex + 1}/$agentCount",
-                color = CodecTextDim,
-                fontSize = 8.sp,
-                fontFamily = FontFamily.Monospace,
-            )
-        }
-    }
-}
-
-@Composable
-private fun CodecSignalBars(
-    connected: Boolean,
-    turnState: CodecTurnState,
-    pulsePhase: Float,
-    accentColor: Color,
-    modifier: Modifier = Modifier,
-) {
-    Canvas(modifier = modifier) {
-        val barCount = 5
-        val gap = size.width * 0.08f
-        val barW = (size.width - gap * (barCount - 1)) / barCount
-        val activeBars = when {
-            !connected -> 1
-            turnState == CodecTurnState.CONNECTING || turnState == CodecTurnState.THINKING ->
-                ((pulsePhase * barCount).toInt() % barCount) + 1
-            turnState == CodecTurnState.ERROR -> 1
-            else -> 5
-        }
-        for (i in 0 until barCount) {
-            val hFrac = 0.30f + (i / (barCount - 1f)) * 0.70f
-            val h = size.height * hFrac
-            val x = i * (barW + gap)
-            val y = size.height - h
-            val color = when {
-                !connected -> if (i == 0) CodecRed.copy(alpha = 0.7f) else CodecPhosphorDim
-                i < activeBars -> accentColor
-                else -> CodecPhosphorDim
-            }
-            drawRoundRect(
-                color = color,
-                topLeft = Offset(x, y),
-                size = Size(barW, h),
-                cornerRadius = CornerRadius(1.5f, 1.5f),
-            )
-        }
-    }
-}
-
-@Composable
-private fun CodecPortraitViewport(
+internal fun CodecCircularPortrait(
     bitmap: Bitmap?,
+    initials: String,
     turnState: CodecTurnState,
     amplitude: Float,
-    amplitudeHistory: List<Float>,
     pulsePhase: Float,
-    staticBurstAlpha: Float,
-    staticBurstSeed: Int,
     accentColor: Color,
-    passivePaused: Boolean,
-    modifier: Modifier = Modifier,
+    diameter: Dp,
 ) {
-    val phosphorFilter = remember {
-        ColorFilter.colorMatrix(
-            ColorMatrix(
-                floatArrayOf(
-                    0.55f, 0.15f, 0.05f, 0f, 0f,
-                    0.18f, 0.92f, 0.18f, 0f, 10f,
-                    0.08f, 0.24f, 0.62f, 0f, 4f,
-                    0f, 0f, 0f, 1f, 0f,
-                ),
-            ),
-        )
-    }
+    val ringPad = 7.dp
+    val totalSize = diameter + ringPad * 2
 
     Box(
-        modifier = modifier
-            .clip(RoundedCornerShape(10.dp))
-            .background(CodecPanel)
-            .border(1.5.dp, accentColor.copy(alpha = 0.85f), RoundedCornerShape(10.dp)),
+        contentAlignment = Alignment.Center,
+        modifier = Modifier.size(totalSize),
     ) {
+        // Outer live state / audio-reactive ring
         Canvas(modifier = Modifier.fillMaxSize()) {
-            val w = size.width
-            val h = size.height
+            val stroke = 2.dp.toPx()
+            val radius = (minOf(size.width, size.height) - stroke) / 2f
+            val center = Offset(size.width / 2f, size.height / 2f)
 
-            if (bitmap != null && !bitmap.isRecycled) {
-                val img = bitmap.asImageBitmap()
-                val side = minOf(img.width, img.height)
-                val srcX = (img.width - side) / 2
-                val srcY = (img.height - side) / 2
-                val dstW = w.roundToInt().coerceAtLeast(1)
-                val dstH = h.roundToInt().coerceAtLeast(1)
-                drawImage(
-                    image = img,
-                    srcOffset = IntOffset(srcX, srcY),
-                    srcSize = IntSize(side, side),
-                    dstOffset = IntOffset.Zero,
-                    dstSize = IntSize(dstW, dstH),
-                    alpha = 0.92f,
-                    colorFilter = phosphorFilter,
-                )
-            } else {
-                drawRetroSilhouetteAndWave(
-                    width = w,
-                    height = h,
-                    turnState = turnState,
-                    amplitude = amplitude,
-                    pulsePhase = pulsePhase,
-                    accentColor = accentColor,
-                )
-            }
-
-            // Subtle phosphor edge tint
-            drawRect(
-                brush = Brush.verticalGradient(
-                    colors = listOf(
-                        Color.Black.copy(alpha = 0.25f),
-                        Color.Transparent,
-                        Color.Black.copy(alpha = 0.68f),
-                    ),
-                ),
+            // Base subtle track
+            drawCircle(
+                color = accentColor.copy(alpha = 0.22f),
+                radius = radius,
+                center = center,
+                style = Stroke(width = stroke),
             )
 
-            // Subtle horizontal CRT scanlines
-            val scanStep = 3.dp.toPx().coerceAtLeast(2f)
-            val scanAlpha = when (turnState) {
-                CodecTurnState.CONNECTING, CodecTurnState.THINKING -> 0.20f
-                else -> 0.13f
-            }
-            var y = 0f
-            while (y < h) {
-                drawLine(
-                    color = Color.Black.copy(alpha = scanAlpha),
-                    start = Offset(0f, y),
-                    end = Offset(w, y),
-                    strokeWidth = 1f,
-                )
-                y += scanStep
-            }
-
-            // Brief CRT static burst on connect or agent switch
-            if (staticBurstAlpha > 0.01f) {
-                val bands = 14
-                for (i in 0 until bands) {
-                    val hash = ((i * 73 + staticBurstSeed * 31 + (staticBurstAlpha * 100).toInt()) and 0xFF)
-                    val bandY = (hash / 255f) * h
-                    val bandH = (2f + (hash % 5))
-                    val xStart = ((hash * 13) % 100) / 100f * (w * 0.35f)
-                    drawRect(
-                        color = CodecPhosphor.copy(alpha = staticBurstAlpha * (0.4f + (hash % 60) / 100f)),
-                        topLeft = Offset(xStart, bandY),
-                        size = Size(w - xStart, bandH),
+            when (turnState) {
+                CodecTurnState.LISTENING -> {
+                    val pulse = 0.45f + 0.55f * ((sin(pulsePhase * 2f * PI.toFloat()) + 1f) * 0.5f)
+                    val haloRadius = radius + (amplitude * 3.dp.toPx())
+                    drawCircle(
+                        color = accentColor.copy(alpha = (0.35f + amplitude * 0.55f).coerceIn(0f, 1f)),
+                        radius = haloRadius.coerceAtMost(size.width / 2f),
+                        center = center,
+                        style = Stroke(width = (stroke * (1f + amplitude * 0.8f))),
+                    )
+                    drawCircle(
+                        color = accentColor.copy(alpha = pulse),
+                        radius = radius,
+                        center = center,
+                        style = Stroke(width = stroke),
                     )
                 }
-            }
-
-            // Bottom live audio amplitude bars
-            val barAreaHeight = h * 0.25f
-            val barBaseY = h - 4.dp.toPx()
-            val barCount = amplitudeHistory.size.coerceAtLeast(1)
-            val padX = 6.dp.toPx()
-            val usableW = (w - padX * 2f).coerceAtLeast(1f)
-            val stepX = usableW / barCount
-            val barW = (stepX * 0.64f).coerceAtLeast(2f)
-
-            for (i in 0 until barCount) {
-                val rawLevel = when (turnState) {
-                    CodecTurnState.LISTENING, CodecTurnState.SPEAKING -> amplitudeHistory[i]
-                    CodecTurnState.CONNECTING, CodecTurnState.THINKING -> {
-                        val wave = sin(((i.toFloat() / barCount) + pulsePhase) * 2f * PI.toFloat())
-                        0.15f + 0.32f * ((wave + 1f) * 0.5f)
+                CodecTurnState.CONNECTING, CodecTurnState.THINKING -> {
+                    val startAngle = pulsePhase * 360f
+                    drawArc(
+                        color = accentColor,
+                        startAngle = startAngle,
+                        sweepAngle = 110f,
+                        useCenter = false,
+                        topLeft = Offset(center.x - radius, center.y - radius),
+                        size = Size(radius * 2f, radius * 2f),
+                        style = Stroke(width = stroke * 1.25f, cap = StrokeCap.Round),
+                    )
+                }
+                CodecTurnState.SPEAKING -> {
+                    val bars = 24
+                    for (i in 0 until bars) {
+                        val angle = (i.toFloat() / bars) * 2f * PI.toFloat()
+                        val wave = ((sin((i * 0.7f) + pulsePhase * 4f * PI.toFloat()) + 1f) * 0.5f)
+                        val len = (1.5.dp.toPx() + (amplitude * 3.dp.toPx() * wave))
+                        val r0 = radius - 1.dp.toPx()
+                        val r1 = (r0 + len).coerceAtMost(size.width / 2f)
+                        drawLine(
+                            color = accentColor.copy(alpha = 0.85f),
+                            start = Offset(center.x + cos(angle) * r0, center.y + sin(angle) * r0),
+                            end = Offset(center.x + cos(angle) * r1, center.y + sin(angle) * r1),
+                            strokeWidth = 1.6.dp.toPx(),
+                            cap = StrokeCap.Round,
+                        )
                     }
-                    CodecTurnState.ERROR -> if (i % 3 == 0) 0.25f else 0.06f
-                    CodecTurnState.IDLE -> 0.08f
-                }.coerceIn(0.06f, 1f)
+                }
+                CodecTurnState.ERROR -> {
+                    drawCircle(
+                        color = accentColor.copy(alpha = 0.8f),
+                        radius = radius,
+                        center = center,
+                        style = Stroke(width = stroke),
+                    )
+                }
+                CodecTurnState.IDLE -> Unit
+            }
+        }
 
-                val bh = barAreaHeight * rawLevel
-                val bx = padX + i * stepX
-                drawRoundRect(
-                    color = accentColor.copy(alpha = 0.88f),
-                    topLeft = Offset(bx, barBaseY - bh),
-                    size = Size(barW, bh),
-                    cornerRadius = CornerRadius(1.5f, 1.5f),
+        // Aspect-true center-cropped 1:1 circular avatar (never stretched).
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .size(diameter)
+                .clip(CircleShape)
+                .background(CodecSurface),
+        ) {
+            if (bitmap != null && !bitmap.isRecycled) {
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val img = bitmap.asImageBitmap()
+                    val side = minOf(img.width, img.height)
+                    val srcX = (img.width - side) / 2
+                    val srcY = (img.height - side) / 2
+                    val dstSide = minOf(size.width, size.height).roundToInt().coerceAtLeast(1)
+                    drawImage(
+                        image = img,
+                        srcOffset = IntOffset(srcX, srcY),
+                        srcSize = IntSize(side, side),
+                        dstOffset = IntOffset.Zero,
+                        dstSize = IntSize(dstSide, dstSide),
+                    )
+                }
+            } else {
+                Text(
+                    text = initials,
+                    color = accentColor,
+                    fontSize = 20.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
                 )
             }
-
-            // Corner reticles
-            val reticle = 8.dp.toPx()
-            val stroke = 1.5.dp.toPx()
-            drawLine(accentColor, Offset(3f, 3f), Offset(3f + reticle, 3f), stroke)
-            drawLine(accentColor, Offset(3f, 3f), Offset(3f, 3f + reticle), stroke)
-            drawLine(accentColor, Offset(w - 3f, 3f), Offset(w - 3f - reticle, 3f), stroke)
-            drawLine(accentColor, Offset(w - 3f, 3f), Offset(w - 3f, 3f + reticle), stroke)
         }
 
-        val badge = when (turnState) {
-            CodecTurnState.IDLE -> "STBY"
-            CodecTurnState.CONNECTING -> "LINK"
-            CodecTurnState.LISTENING -> "TX"
-            CodecTurnState.THINKING -> "PROC"
-            CodecTurnState.SPEAKING -> "RX"
-            CodecTurnState.ERROR -> "ERR"
+        // Unmistakable state chip pinned cleanly at bottom edge of the portrait ring
+        val stateLabel = when (turnState) {
+            CodecTurnState.LISTENING -> "LISTENING"
+            CodecTurnState.CONNECTING -> "LINKING"
+            CodecTurnState.THINKING -> "THINKING"
+            CodecTurnState.SPEAKING -> "SPEAKING"
+            CodecTurnState.ERROR -> "ERROR"
+            CodecTurnState.IDLE -> null
         }
-        Text(
-            text = badge,
-            color = accentColor,
-            fontSize = 8.sp,
-            fontFamily = FontFamily.Monospace,
-            fontWeight = FontWeight.Bold,
-            modifier = Modifier
-                .align(Alignment.TopEnd)
-                .padding(top = 4.dp, end = 6.dp)
-                .background(Color.Black.copy(alpha = 0.65f), RoundedCornerShape(3.dp))
-                .padding(horizontal = 4.dp, vertical = 1.dp),
-        )
-
-        if (passivePaused) {
-            Text(
-                text = "MUTE AMB",
-                color = CodecAmber,
-                fontSize = 7.sp,
-                fontFamily = FontFamily.Monospace,
+        if (stateLabel != null) {
+            Box(
                 modifier = Modifier
-                    .align(Alignment.TopStart)
-                    .padding(top = 4.dp, start = 6.dp)
-                    .background(Color.Black.copy(alpha = 0.65f), RoundedCornerShape(3.dp))
-                    .padding(horizontal = 3.dp, vertical = 1.dp),
-            )
+                    .align(Alignment.BottomCenter)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(Color.Black.copy(alpha = 0.88f))
+                    .border(1.dp, accentColor.copy(alpha = 0.85f), RoundedCornerShape(8.dp))
+                    .padding(horizontal = 6.dp, vertical = 1.dp),
+            ) {
+                Text(
+                    text = stateLabel,
+                    color = accentColor,
+                    fontSize = 7.5.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 0.7.sp,
+                )
+            }
         }
     }
-}
-
-private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawRetroSilhouetteAndWave(
-    width: Float,
-    height: Float,
-    turnState: CodecTurnState,
-    amplitude: Float,
-    pulsePhase: Float,
-    accentColor: Color,
-) {
-    // Subtle phosphor tactical grid
-    val gridColor = CodecPhosphorDim.copy(alpha = 0.55f)
-    val cols = 6
-    val rows = 4
-    for (c in 1 until cols) {
-        val x = (width / cols) * c
-        drawLine(gridColor, Offset(x, 0f), Offset(x, height), strokeWidth = 1f)
-    }
-    for (r in 1 until rows) {
-        val y = (height / rows) * r
-        drawLine(gridColor, Offset(0f, y), Offset(width, y), strokeWidth = 1f)
-    }
-
-    // Retro operator head + shoulders silhouette
-    val cx = width * 0.5f
-    val headRadius = minOf(width, height) * 0.18f
-    val headCy = height * 0.34f
-    val silColor = accentColor.copy(alpha = 0.28f)
-    val outlineColor = accentColor.copy(alpha = 0.72f)
-
-    drawCircle(color = silColor, radius = headRadius, center = Offset(cx, headCy))
-    drawCircle(
-        color = outlineColor,
-        radius = headRadius,
-        center = Offset(cx, headCy),
-        style = Stroke(width = 1.5.dp.toPx()),
-    )
-
-    val shoulders = Path().apply {
-        val topY = headCy + headRadius * 1.15f
-        val bottomY = height * 0.80f
-        moveTo(cx - width * 0.26f, bottomY)
-        quadraticTo(cx - width * 0.24f, topY, cx, topY)
-        quadraticTo(cx + width * 0.24f, topY, cx + width * 0.26f, bottomY)
-        close()
-    }
-    drawPath(path = shoulders, color = silColor)
-    drawPath(path = shoulders, color = outlineColor, style = Stroke(width = 1.5.dp.toPx()))
-
-    // Center reactive Codec oscilloscope line
-    val waveY = height * 0.54f
-    val waveAmp = when (turnState) {
-        CodecTurnState.LISTENING, CodecTurnState.SPEAKING -> (height * 0.16f) * (0.25f + amplitude * 0.9f)
-        CodecTurnState.CONNECTING, CodecTurnState.THINKING -> height * 0.08f
-        else -> height * 0.03f
-    }
-    val wavePath = Path()
-    val steps = 28
-    for (i in 0..steps) {
-        val frac = i.toFloat() / steps
-        val x = frac * width
-        val env = sin(frac * PI.toFloat())
-        val osc = sin((frac * 6f + pulsePhase * 2f) * PI.toFloat())
-        val y = waveY + osc * waveAmp * env
-        if (i == 0) wavePath.moveTo(x, y) else wavePath.lineTo(x, y)
-    }
-    drawPath(
-        path = wavePath,
-        color = accentColor.copy(alpha = 0.85f),
-        style = Stroke(width = 1.5.dp.toPx(), cap = StrokeCap.Round),
-    )
 }
 
 @Composable
-private fun CodecPttControl(
+private fun CodecActionDock(
     turnState: CodecTurnState,
     inputMode: CodecInputMode,
     speechDetected: Boolean,
     hasAgent: Boolean,
     accentColor: Color,
+    isRound: Boolean,
     onStartPushToTalk: () -> Unit,
     onFinishPushToTalk: () -> Unit,
+    onInterruptAndListen: () -> Unit,
     onCancelTurn: () -> Unit,
     onDetachTurn: () -> Unit,
     onRefreshAgents: () -> Unit,
 ) {
-    if (hasAgent && turnState == CodecTurnState.THINKING) {
-        Row(
-            modifier = Modifier.fillMaxWidth(0.84f),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+    val dockWidthFraction = if (isRound) 0.64f else 0.84f
+
+    if (!hasAgent) {
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .fillMaxWidth(dockWidthFraction)
+                .height(34.dp)
+                .clip(RoundedCornerShape(17.dp))
+                .background(CodecSurface)
+                .border(1.dp, CodecHairline, RoundedCornerShape(17.dp))
+                .clickable(onClick = onRefreshAgents),
         ) {
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier
-                    .weight(1.25f)
-                    .height(34.dp)
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(CodecCyan.copy(alpha = 0.16f))
-                    .border(1.5.dp, CodecCyan, RoundedCornerShape(18.dp))
-                    .clickable(onClick = onDetachTurn),
-            ) {
-                Text(
-                    text = "BG · RING ME",
-                    color = CodecCyan,
-                    fontSize = 9.sp,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 0.6.sp,
-                )
-            }
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier
-                    .weight(0.75f)
-                    .height(34.dp)
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(CodecPanel)
-                    .border(1.dp, CodecTextDim, RoundedCornerShape(18.dp))
-                    .clickable(onClick = onCancelTurn),
-            ) {
-                Text(
-                    text = "STOP",
-                    color = CodecTextDim,
-                    fontSize = 9.sp,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold,
-                )
-            }
+            Text(
+                text = "SYNC",
+                color = CodecText,
+                fontSize = 10.sp,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 1.sp,
+            )
         }
         return
     }
 
-    val label = when {
-        !hasAgent -> "SYNC AGENTS"
-        turnState == CodecTurnState.LISTENING -> when (inputMode) {
-            CodecInputMode.HANDS_FREE_VAD -> if (speechDetected) "SEND NOW" else "CANCEL"
-            CodecInputMode.WALKIE_TALKIE -> "RELEASE TO SEND"
+    when (turnState) {
+        CodecTurnState.THINKING, CodecTurnState.CONNECTING -> {
+            Row(
+                modifier = Modifier.fillMaxWidth(dockWidthFraction),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(34.dp)
+                        .clip(RoundedCornerShape(17.dp))
+                        .background(CodecCyan.copy(alpha = 0.16f))
+                        .border(1.2.dp, CodecCyan, RoundedCornerShape(17.dp))
+                        .clickable(onClick = onDetachTurn),
+                ) {
+                    Text(
+                        text = "RING ME",
+                        color = CodecCyan,
+                        fontSize = 9.5.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 0.6.sp,
+                    )
+                }
+                EndCircleButton(onClick = onCancelTurn)
+            }
         }
-        turnState == CodecTurnState.CONNECTING -> "CANCEL"
-        turnState == CodecTurnState.THINKING -> "CANCEL"
-        turnState == CodecTurnState.SPEAKING -> "STOP"
-        inputMode == CodecInputMode.WALKIE_TALKIE -> "HOLD TO TALK"
-        else -> "TALK"
-    }
 
+        CodecTurnState.SPEAKING -> {
+            Row(
+                modifier = Modifier.fillMaxWidth(dockWidthFraction),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(34.dp)
+                        .clip(RoundedCornerShape(17.dp))
+                        .background(CodecEmerald.copy(alpha = 0.16f))
+                        .border(1.2.dp, CodecEmerald, RoundedCornerShape(17.dp))
+                        .clickable(onClick = onInterruptAndListen),
+                ) {
+                    Text(
+                        text = "SPEAK",
+                        color = CodecEmerald,
+                        fontSize = 9.5.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 0.6.sp,
+                    )
+                }
+                EndCircleButton(onClick = onCancelTurn)
+            }
+        }
+
+        CodecTurnState.LISTENING -> {
+            if (inputMode == CodecInputMode.WALKIE_TALKIE) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .fillMaxWidth(dockWidthFraction)
+                        .height(34.dp)
+                        .clip(RoundedCornerShape(17.dp))
+                        .background(CodecCyan.copy(alpha = 0.25f))
+                        .border(1.5.dp, CodecCyan, RoundedCornerShape(17.dp))
+                        .clickable(onClick = onFinishPushToTalk),
+                ) {
+                    Text(
+                        text = "RELEASE",
+                        color = CodecCyan,
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 1.sp,
+                    )
+                }
+            } else if (speechDetected) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(dockWidthFraction),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(34.dp)
+                            .clip(RoundedCornerShape(17.dp))
+                            .background(CodecCyan.copy(alpha = 0.22f))
+                            .border(1.2.dp, CodecCyan, RoundedCornerShape(17.dp))
+                            .clickable(onClick = onFinishPushToTalk),
+                    ) {
+                        Text(
+                            text = "SEND",
+                            color = CodecCyan,
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 0.8.sp,
+                        )
+                    }
+                    EndCircleButton(onClick = onCancelTurn)
+                }
+            } else {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .fillMaxWidth(dockWidthFraction)
+                        .height(34.dp)
+                        .clip(RoundedCornerShape(17.dp))
+                        .background(CodecCoral.copy(alpha = 0.16f))
+                        .border(1.2.dp, CodecCoral.copy(alpha = 0.85f), RoundedCornerShape(17.dp))
+                        .clickable(onClick = onCancelTurn),
+                ) {
+                    Text(
+                        text = "END CALL",
+                        color = CodecCoral,
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 0.9.sp,
+                    )
+                }
+            }
+        }
+
+        CodecTurnState.IDLE, CodecTurnState.ERROR -> {
+            val label = if (inputMode == CodecInputMode.WALKIE_TALKIE) "HOLD" else "CALL"
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .fillMaxWidth(dockWidthFraction)
+                    .height(36.dp)
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(CodecEmerald.copy(alpha = 0.18f))
+                    .border(1.5.dp, CodecEmerald, RoundedCornerShape(18.dp))
+                    .pointerInput(inputMode) {
+                        detectTapGestures(
+                            onPress = {
+                                if (inputMode == CodecInputMode.WALKIE_TALKIE) {
+                                    onStartPushToTalk()
+                                    tryAwaitRelease()
+                                    onFinishPushToTalk()
+                                } else {
+                                    tryAwaitRelease()
+                                    onStartPushToTalk()
+                                }
+                            },
+                        )
+                    },
+            ) {
+                Text(
+                    text = label,
+                    color = CodecEmerald,
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 1.4.sp,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun EndCircleButton(onClick: () -> Unit) {
     Box(
         contentAlignment = Alignment.Center,
         modifier = Modifier
-            .fillMaxWidth(0.76f)
-            .height(34.dp)
-            .clip(RoundedCornerShape(18.dp))
-            .background(
-                if (turnState == CodecTurnState.LISTENING) {
-                    CodecCyan.copy(alpha = 0.25f)
-                } else {
-                    CodecPanel
-                },
-            )
-            .border(1.5.dp, accentColor, RoundedCornerShape(18.dp))
-            .pointerInput(turnState, inputMode, speechDetected, hasAgent) {
-                detectTapGestures(
-                    onPress = {
-                        if (!hasAgent) {
-                            tryAwaitRelease()
-                            onRefreshAgents()
-                            return@detectTapGestures
-                        }
-                        when (turnState) {
-                            CodecTurnState.IDLE, CodecTurnState.ERROR -> {
-                                if (inputMode == CodecInputMode.WALKIE_TALKIE) {
-                                    // Strict hold-to-talk: release always ends capture (never latches open).
-                                    onStartPushToTalk()
-                                    tryAwaitRelease()
-                                    onFinishPushToTalk()
-                                } else {
-                                    // Hands-free VAD: single tap starts listening; auto-sends on silence.
-                                    tryAwaitRelease()
-                                    onStartPushToTalk()
-                                }
-                            }
-                            CodecTurnState.LISTENING -> {
-                                tryAwaitRelease()
-                                if (inputMode == CodecInputMode.HANDS_FREE_VAD && !speechDetected) {
-                                    onCancelTurn()
-                                } else {
-                                    onFinishPushToTalk()
-                                }
-                            }
-                            CodecTurnState.CONNECTING,
-                            CodecTurnState.THINKING,
-                            CodecTurnState.SPEAKING,
-                            -> {
-                                tryAwaitRelease()
-                                onCancelTurn()
-                            }
-                        }
-                    },
-                )
-            },
+            .size(34.dp)
+            .clip(CircleShape)
+            .background(CodecCoral.copy(alpha = 0.18f))
+            .border(1.2.dp, CodecCoral.copy(alpha = 0.85f), CircleShape)
+            .clickable(onClick = onClick),
     ) {
         Text(
-            text = label,
-            color = accentColor,
-            fontSize = 11.sp,
-            fontFamily = FontFamily.Monospace,
+            text = "×",
+            color = CodecCoral,
+            fontSize = 15.sp,
             fontWeight = FontWeight.Bold,
-            letterSpacing = 1.2.sp,
         )
     }
 }
@@ -883,22 +816,22 @@ private fun buildCodecCaptionLine(
         CodecInputMode.HANDS_FREE_VAD -> if (state.speechDetected) {
             "Hearing you · 0:%02d".format(elapsedSec)
         } else {
-            "Listening · speak now"
+            "Speak now..."
         }
-        CodecInputMode.WALKIE_TALKIE -> "TX 0:%02d · Release to send".format(elapsedSec)
+        CodecInputMode.WALKIE_TALKIE -> "0:%02d · Release to send".format(elapsedSec)
     }
-    CodecTurnState.CONNECTING -> state.statusText.ifEmpty { "Opening Codec link..." }
+    CodecTurnState.CONNECTING -> state.statusText.ifEmpty { "Connecting..." }
     CodecTurnState.THINKING -> state.statusText.ifEmpty {
-        state.transcript.ifEmpty { "Waiting for reply..." }
+        state.transcript.ifEmpty { "Working on it..." }
     }
-    CodecTurnState.SPEAKING -> state.captionText.ifEmpty { "Receiving voice..." }
-    CodecTurnState.ERROR -> state.errorMessage ?: "Codec link error"
+    CodecTurnState.SPEAKING -> state.captionText.ifEmpty { "Speaking..." }
+    CodecTurnState.ERROR -> state.errorMessage ?: "Connection error"
     CodecTurnState.IDLE -> when {
         !state.approvalStatusMessage.isNullOrBlank() -> state.approvalStatusMessage
         state.agents.isEmpty() -> if (phoneConnected) "Add an agent on phone" else "Phone disconnected"
         state.captionText.isNotEmpty() -> state.captionText
         state.inputMode == CodecInputMode.WALKIE_TALKIE -> "Hold to talk"
-        else -> "Tap TALK · auto-sends"
+        else -> "Tap CALL to start"
     }
 }
 
@@ -907,16 +840,19 @@ private fun CodecApprovalCard(
     approval: CodecApprovalItem,
     pendingCount: Int,
     statusMessage: String?,
+    isRound: Boolean,
     onAllowOnce: () -> Unit,
     onDeny: () -> Unit,
     onBack: () -> Unit,
 ) {
     val scrollState = rememberScrollState()
+    val hPad = if (isRound) 22.dp else 12.dp
+    val vPad = if (isRound) 18.dp else 12.dp
     Column(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(scrollState)
-            .padding(horizontal = 16.dp, vertical = 14.dp),
+            .padding(horizontal = hPad, vertical = vPad),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
@@ -926,10 +862,9 @@ private fun CodecApprovalCard(
             modifier = Modifier.fillMaxWidth(),
         ) {
             Text(
-                text = "x",
+                text = "×",
                 color = CodecTextDim,
-                fontSize = 11.sp,
-                fontFamily = FontFamily.Monospace,
+                fontSize = 13.sp,
                 modifier = Modifier
                     .clip(CircleShape)
                     .clickable(onClick = onBack)
@@ -939,19 +874,18 @@ private fun CodecApprovalCard(
             Text(
                 text = if (pendingCount > 1) "APPROVAL 1/$pendingCount" else "APPROVAL",
                 color = CodecAmber,
-                fontSize = 10.sp,
+                fontSize = 9.5.sp,
                 fontFamily = FontFamily.Monospace,
                 fontWeight = FontWeight.Bold,
-                letterSpacing = 1.sp,
+                letterSpacing = 0.8.sp,
             )
         }
 
         Text(
-            text = approval.agentName.uppercase(),
-            color = CodecPhosphor,
-            fontSize = 10.sp,
-            fontFamily = FontFamily.Monospace,
-            fontWeight = FontWeight.Bold,
+            text = approval.agentName,
+            color = CodecEmerald,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.SemiBold,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
@@ -959,9 +893,9 @@ private fun CodecApprovalCard(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(10.dp))
-                .background(CodecPanel)
-                .border(1.dp, CodecAmber.copy(alpha = 0.75f), RoundedCornerShape(10.dp))
+                .clip(RoundedCornerShape(12.dp))
+                .background(CodecSurface)
+                .border(1.dp, CodecAmber.copy(alpha = 0.7f), RoundedCornerShape(12.dp))
                 .padding(horizontal = 10.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(3.dp),
         ) {
@@ -969,30 +903,13 @@ private fun CodecApprovalCard(
                 text = approval.title,
                 color = CodecText,
                 fontSize = 11.sp,
-                fontFamily = FontFamily.Monospace,
-                fontWeight = FontWeight.Bold,
+                fontWeight = FontWeight.SemiBold,
             )
-            val metaLine = buildString {
-                if (approval.actionType.isNotEmpty()) append(approval.actionType)
-                if (approval.scope.isNotEmpty()) {
-                    if (isNotEmpty()) append(" · ")
-                    append(approval.scope)
-                }
-            }
-            if (metaLine.isNotEmpty()) {
-                Text(
-                    text = metaLine,
-                    color = CodecAmber,
-                    fontSize = 9.sp,
-                    fontFamily = FontFamily.Monospace,
-                )
-            }
             Text(
                 text = approval.summary,
                 color = CodecTextDim,
                 fontSize = 10.sp,
                 lineHeight = 12.sp,
-                fontFamily = FontFamily.Monospace,
             )
             if (approval.argumentsSummary.isNotEmpty()) {
                 Text(
@@ -1008,16 +925,15 @@ private fun CodecApprovalCard(
         if (!statusMessage.isNullOrBlank()) {
             Text(
                 text = statusMessage,
-                color = CodecRed,
+                color = CodecCoral,
                 fontSize = 9.sp,
-                fontFamily = FontFamily.Monospace,
                 textAlign = TextAlign.Center,
             )
         }
 
         // Wrist approvals intentionally offer only Allow once or Deny (never "Always").
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.fillMaxWidth(if (isRound) 0.86f else 1f),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             Box(
@@ -1026,14 +942,14 @@ private fun CodecApprovalCard(
                     .weight(1f)
                     .height(34.dp)
                     .clip(RoundedCornerShape(17.dp))
-                    .background(CodecRed.copy(alpha = if (approval.submitting) 0.08f else 0.18f))
-                    .border(1.5.dp, CodecRed.copy(alpha = if (approval.submitting) 0.4f else 0.9f), RoundedCornerShape(17.dp))
+                    .background(CodecCoral.copy(alpha = if (approval.submitting) 0.08f else 0.18f))
+                    .border(1.2.dp, CodecCoral.copy(alpha = if (approval.submitting) 0.4f else 0.9f), RoundedCornerShape(17.dp))
                     .clickable(enabled = !approval.submitting, onClick = onDeny),
             ) {
                 Text(
                     text = "DENY",
-                    color = CodecRed,
-                    fontSize = 10.sp,
+                    color = CodecCoral,
+                    fontSize = 9.5.sp,
                     fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.Bold,
                 )
@@ -1042,17 +958,17 @@ private fun CodecApprovalCard(
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
-                    .weight(1.35f)
+                    .weight(1.3f)
                     .height(34.dp)
                     .clip(RoundedCornerShape(17.dp))
-                    .background(CodecPhosphor.copy(alpha = if (approval.submitting) 0.08f else 0.22f))
-                    .border(1.5.dp, CodecPhosphor.copy(alpha = if (approval.submitting) 0.4f else 0.95f), RoundedCornerShape(17.dp))
+                    .background(CodecEmerald.copy(alpha = if (approval.submitting) 0.08f else 0.22f))
+                    .border(1.2.dp, CodecEmerald.copy(alpha = if (approval.submitting) 0.4f else 0.95f), RoundedCornerShape(17.dp))
                     .clickable(enabled = !approval.submitting, onClick = onAllowOnce),
             ) {
                 Text(
-                    text = if (approval.submitting) "SENDING..." else "ALLOW ONCE",
-                    color = CodecPhosphor,
-                    fontSize = 10.sp,
+                    text = if (approval.submitting) "..." else "ALLOW",
+                    color = CodecEmerald,
+                    fontSize = 9.5.sp,
                     fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.Bold,
                 )
@@ -1066,61 +982,58 @@ private fun CodecIncomingRingCard(
     ring: CodecRingAlert,
     bitmap: Bitmap?,
     pulsePhase: Float,
+    isRound: Boolean,
     onReply: () -> Unit,
     onDismiss: () -> Unit,
 ) {
-    val ringAccent = if (ring.priority == "urgent" || ring.reason == "approval_pending") CodecAmber else CodecPhosphor
+    val ringAccent = if (ring.priority == "urgent" || ring.reason == "approval_pending") CodecAmber else CodecEmerald
+    val topPad = if (isRound) 16.dp else 10.dp
+    val bottomPad = if (isRound) 18.dp else 10.dp
+    val sidePad = if (isRound) 20.dp else 12.dp
+
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(horizontal = 14.dp, vertical = 12.dp),
+            .padding(top = topPad, bottom = bottomPad, start = sidePad, end = sidePad),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.SpaceBetween,
     ) {
         Text(
-            text = "${if (ring.isCallbackReady) "CALLBACK" else "CALL"} · ${ring.agentName.uppercase()}",
+            text = if (ring.isCallbackReady) "CALLBACK" else "INCOMING",
             color = ringAccent,
-            fontSize = 11.sp,
+            fontSize = 9.5.sp,
             fontFamily = FontFamily.Monospace,
             fontWeight = FontWeight.Bold,
             letterSpacing = 1.sp,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
         )
 
-        CodecPortraitViewport(
+        CodecCircularPortrait(
             bitmap = bitmap,
-            turnState = CodecTurnState.CONNECTING,
-            amplitude = 0.6f,
-            amplitudeHistory = List(CodecUiState.AMPLITUDE_HISTORY_SIZE) { 0.45f },
+            initials = ring.agentName.take(2).uppercase(),
+            turnState = CodecTurnState.LISTENING,
+            amplitude = 0.45f,
             pulsePhase = pulsePhase,
-            staticBurstAlpha = 0f,
-            staticBurstSeed = 1,
             accentColor = ringAccent,
-            passivePaused = false,
-            modifier = Modifier.size(width = 86.dp, height = 68.dp),
+            diameter = 62.dp,
         )
 
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp),
+            modifier = Modifier.fillMaxWidth(),
         ) {
             Text(
-                text = ring.title,
+                text = ring.agentName,
                 color = CodecText,
-                fontSize = 11.sp,
-                fontFamily = FontFamily.Monospace,
-                fontWeight = FontWeight.Bold,
-                textAlign = TextAlign.Center,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
             Text(
                 text = ring.message,
                 color = CodecTextDim,
-                fontSize = 9.sp,
-                lineHeight = 11.sp,
-                fontFamily = FontFamily.Monospace,
+                fontSize = 9.5.sp,
+                lineHeight = 11.5.sp,
                 textAlign = TextAlign.Center,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
@@ -1128,23 +1041,23 @@ private fun CodecIncomingRingCard(
         }
 
         Row(
-            modifier = Modifier.fillMaxWidth(0.9f),
+            modifier = Modifier.fillMaxWidth(if (isRound) 0.76f else 0.9f),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
                     .weight(1f)
-                    .height(32.dp)
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(CodecPanel)
-                    .border(1.dp, CodecTextDim, RoundedCornerShape(16.dp))
+                    .height(34.dp)
+                    .clip(RoundedCornerShape(17.dp))
+                    .background(CodecSurface)
+                    .border(1.dp, CodecHairline, RoundedCornerShape(17.dp))
                     .clickable(onClick = onDismiss),
             ) {
                 Text(
                     text = if (ring.isCallbackReady) "LATER" else "OK",
                     color = CodecTextDim,
-                    fontSize = 10.sp,
+                    fontSize = 9.5.sp,
                     fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.Bold,
                 )
@@ -1152,17 +1065,17 @@ private fun CodecIncomingRingCard(
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
-                    .weight(1.2f)
-                    .height(32.dp)
-                    .clip(RoundedCornerShape(16.dp))
+                    .weight(1.25f)
+                    .height(34.dp)
+                    .clip(RoundedCornerShape(17.dp))
                     .background(ringAccent.copy(alpha = 0.22f))
-                    .border(1.5.dp, ringAccent, RoundedCornerShape(16.dp))
+                    .border(1.5.dp, ringAccent, RoundedCornerShape(17.dp))
                     .clickable(onClick = onReply),
             ) {
                 Text(
                     text = if (ring.isCallbackReady) "ANSWER" else "REPLY",
                     color = ringAccent,
-                    fontSize = 10.sp,
+                    fontSize = 9.5.sp,
                     fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.Bold,
                 )
