@@ -5,6 +5,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -25,6 +26,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
@@ -111,6 +113,36 @@ class MainActivity : ComponentActivity() {
                 val state by WearStore.state.collectAsStateWithLifecycle()
                 val codecState by WearCodecStore.state.collectAsStateWithLifecycle()
                 val codecOpen by showCodecScreen
+                var codecGraceAwake by remember { mutableStateOf(false) }
+
+                LaunchedEffect(codecOpen, codecState.isTurnActive, codecState.activeRing?.id, codecState.activeApproval?.id) {
+                    if (!codecOpen) {
+                        codecGraceAwake = false
+                        return@LaunchedEffect
+                    }
+                    codecGraceAwake = true
+                    if (!codecState.isTurnActive && codecState.activeRing == null && codecState.activeApproval == null) {
+                        delay(25_000L)
+                        codecGraceAwake = false
+                    }
+                }
+
+                val keepScreenAwake = codecOpen && (
+                    codecState.isTurnActive ||
+                        codecState.activeRing != null ||
+                        codecState.activeApproval != null ||
+                        codecGraceAwake
+                    )
+                DisposableEffect(keepScreenAwake) {
+                    if (keepScreenAwake) {
+                        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    } else {
+                        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    }
+                    onDispose {
+                        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    }
+                }
 
                 LaunchedEffect(Unit) {
                     WearSyncManager.launchBroadcastState(applicationContext)

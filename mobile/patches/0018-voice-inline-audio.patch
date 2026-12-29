@@ -1,0 +1,232 @@
+diff --git a/app/android/app/src/main/kotlin/com/friend/ios/wear/WearCodecBridge.kt b/app/android/app/src/main/kotlin/com/friend/ios/wear/WearCodecBridge.kt
+index 4ac25ac..0b9242d 100644
+--- a/app/android/app/src/main/kotlin/com/friend/ios/wear/WearCodecBridge.kt
++++ b/app/android/app/src/main/kotlin/com/friend/ios/wear/WearCodecBridge.kt
+@@ -8,6 +8,7 @@ import android.content.Context
+ import android.content.pm.PackageManager
+ import android.net.Uri
+ import android.os.Build
++import android.util.Base64
+ import android.util.Log
+ import androidx.core.app.NotificationCompat
+ import androidx.core.app.NotificationManagerCompat
+@@ -798,7 +799,7 @@ object WearCodecBridge {
+             .addFormDataPart("file", "${meta.turnId}.${meta.ext}", audioFile.asRequestBody(mediaType))
+             .build()
+         val url = "${auth.baseUrl}v1/external-agents/${meta.agentId}/voice-turn" +
+-            "?stream=true&include_audio=false&response_format=mp3"
++            "?stream=true&include_audio=true&response_format=mp3"
+         val req = Request.Builder()
+             .url(url)
+             .header("Authorization", "Bearer ${auth.accessToken}")
+@@ -911,9 +912,13 @@ object WearCodecBridge {
+                 }
+                 "audio" -> {
+                     val audioUrl = json.optString("audio_url", "").trim()
++                    val audioB64 = json.optString("audio_base64", "").trim()
+                     val audioCt = json.optString("audio_content_type", "").lowercase()
+                     replyAudioExt = if (audioCt.contains("wav")) "wav" else "mp3"
+-                    if (audioUrl.isNotEmpty()) {
++                    if (audioB64.isNotEmpty()) {
++                        replyAudioFile = decodeInlineReplyAudio(context, meta.turnId, audioB64, replyAudioExt)
++                    }
++                    if (replyAudioFile == null && audioUrl.isNotEmpty()) {
+                         replyAudioFile = downloadReplyAudio(context, meta.turnId, audioUrl, replyAudioExt)
+                     }
+                 }
+@@ -933,10 +938,14 @@ object WearCodecBridge {
+                         startCallbackPolling(context, meta.agentId)
+                     }
+                     if (replyAudioFile == null) {
++                        val fallbackB64 = json.optString("audio_base64", "").trim()
+                         val fallbackUrl = json.optString("audio_url", "").trim()
+                         val audioCt = json.optString("audio_content_type", "").lowercase()
+                         replyAudioExt = if (audioCt.contains("wav")) "wav" else "mp3"
+-                        if (fallbackUrl.isNotEmpty()) {
++                        if (fallbackB64.isNotEmpty()) {
++                            replyAudioFile = decodeInlineReplyAudio(context, meta.turnId, fallbackB64, replyAudioExt)
++                        }
++                        if (replyAudioFile == null && fallbackUrl.isNotEmpty()) {
+                             replyAudioFile = downloadReplyAudio(context, meta.turnId, fallbackUrl, replyAudioExt)
+                         }
+                     }
+@@ -1047,13 +1056,11 @@ object WearCodecBridge {
+             startCallbackPolling(context, meta.agentId)
+         }
+         val audioUrl = json.optString("audio_url", "").trim()
++        val audioB64 = json.optString("audio_base64", "").trim()
+         val audioCt = json.optString("audio_content_type", "").lowercase()
+         val replyExt = if (audioCt.contains("wav")) "wav" else "mp3"
+-        val replyFile = if (audioUrl.isNotEmpty()) {
+-            downloadReplyAudio(context, meta.turnId, audioUrl, replyExt)
+-        } else {
+-            null
+-        }
++        val replyFile = (if (audioB64.isNotEmpty()) decodeInlineReplyAudio(context, meta.turnId, audioB64, replyExt) else null)
++            ?: if (audioUrl.isNotEmpty()) downloadReplyAudio(context, meta.turnId, audioUrl, replyExt) else null
+         val hasAudio = replyFile != null && replyFile.length() > 0L
+ 
+         sendTurnEvent(
+@@ -1077,6 +1084,30 @@ object WearCodecBridge {
+         return replyFile
+     }
+ 
++    private fun decodeInlineReplyAudio(
++        context: Context,
++        turnId: String,
++        audioBase64: String,
++        ext: String,
++    ): File? {
++        val bytes = try {
++            Base64.decode(audioBase64, Base64.DEFAULT)
++        } catch (t: Throwable) {
++            Log.w(TAG, "Failed decoding inline reply audio base64: ${t.message}")
++            return null
++        }
++        if (bytes.isEmpty()) return null
++        val out = File(WearBridgeStore.stagingDir(context), "reply_${turnId}_${System.nanoTime()}.$ext")
++        return try {
++            FileOutputStream(out).use { it.write(bytes) }
++            out
++        } catch (t: Throwable) {
++            out.delete()
++            Log.w(TAG, "Failed writing inline reply audio temp file: ${t.message}")
++            null
++        }
++    }
++
+     private fun downloadReplyAudio(
+         context: Context,
+         turnId: String,
+diff --git a/app/lib/backend/http/api/external_agents.dart b/app/lib/backend/http/api/external_agents.dart
+index 0ea2a4e..ed6c310 100644
+--- a/app/lib/backend/http/api/external_agents.dart
++++ b/app/lib/backend/http/api/external_agents.dart
+@@ -133,7 +133,7 @@ class ExternalAgentsApi {
+     final encodedId = Uri.encodeComponent(agentId);
+     final params = <String, String>{
+       'stream': 'true',
+-      'include_audio': 'false',
++      'include_audio': 'true',
+       'response_format': 'mp3',
+       if (chatSessionId != null && chatSessionId.trim().isNotEmpty) 'chat_session_id': chatSessionId.trim(),
+     };
+@@ -299,6 +299,7 @@ class ExternalAgentsApi {
+         return ExternalAgentVoiceTurnEvent(
+           type: 'audio',
+           audioUrl: data['audio_url'] as String?,
++          audioBytes: _decodeAudioBase64(data['audio_base64']),
+           audioContentType: data['audio_content_type'] as String?,
+         );
+       case 'delegated':
+@@ -320,6 +321,7 @@ class ExternalAgentsApi {
+       transcript: data['transcript'] as String?,
+       replyText: data['reply_text'] as String?,
+       audioUrl: data['audio_url'] as String?,
++      audioBytes: _decodeAudioBase64(data['audio_base64']),
+       audioContentType: data['audio_content_type'] as String?,
+       chatSessionId: data['chat_session_id'] as String?,
+       delegated: data['delegated'] as bool? ?? (eventType == 'delegated'),
+@@ -328,6 +330,16 @@ class ExternalAgentsApi {
+     );
+   }
+ 
++  static Uint8List? _decodeAudioBase64(Object? raw) {
++    if (raw is! String || raw.trim().isEmpty) return null;
++    try {
++      final bytes = base64Decode(raw.trim());
++      return bytes.isEmpty ? null : bytes;
++    } catch (_) {
++      return null;
++    }
++  }
++
+   static String _extractErrorFromRaw(String body, int statusCode, String fallback) {
+     try {
+       final decoded = jsonDecode(body);
+diff --git a/app/lib/backend/schema/external_agent.dart b/app/lib/backend/schema/external_agent.dart
+index b125422..3af4bd8 100644
+--- a/app/lib/backend/schema/external_agent.dart
++++ b/app/lib/backend/schema/external_agent.dart
+@@ -413,6 +413,7 @@ class ExternalAgentVoiceTurnEvent {
+     this.deltaText,
+     this.replyText,
+     this.audioUrl,
++    this.audioBytes,
+     this.audioContentType,
+     this.chatSessionId,
+     this.delegated = false,
+@@ -427,6 +428,7 @@ class ExternalAgentVoiceTurnEvent {
+   final String? deltaText;
+   final String? replyText;
+   final String? audioUrl;
++  final Uint8List? audioBytes;
+   final String? audioContentType;
+   final String? chatSessionId;
+   final bool delegated;
+diff --git a/app/lib/pages/chat/external_agent_voice_sheet.dart b/app/lib/pages/chat/external_agent_voice_sheet.dart
+index 811fafe..1bac681 100644
+--- a/app/lib/pages/chat/external_agent_voice_sheet.dart
++++ b/app/lib/pages/chat/external_agent_voice_sheet.dart
+@@ -368,6 +368,7 @@ class _ExternalAgentVoiceSheetState extends State<ExternalAgentVoiceSheet> {
+ 
+     final runner = widget.voiceTurnRunner ?? ExternalAgentsApi.sendVoiceTurnStream;
+     String? pendingAudioUrl;
++    Uint8List? pendingAudioBytes;
+     String pendingAudioCt = 'audio/mpeg';
+     final deltaBuffer = StringBuffer();
+ 
+@@ -405,6 +406,7 @@ class _ExternalAgentVoiceSheetState extends State<ExternalAgentVoiceSheet> {
+             break;
+           case 'audio':
+             pendingAudioUrl = event.audioUrl;
++            pendingAudioBytes = event.audioBytes ?? pendingAudioBytes;
+             pendingAudioCt = event.audioContentType ?? 'audio/mpeg';
+             break;
+           case 'delegated':
+@@ -418,6 +420,7 @@ class _ExternalAgentVoiceSheetState extends State<ExternalAgentVoiceSheet> {
+           case 'done':
+             final reply = (event.replyText ?? deltaBuffer.toString()).trim();
+             final audioUrl = event.audioUrl ?? pendingAudioUrl;
++            final audioBytes = event.audioBytes ?? pendingAudioBytes;
+             final audioCt = event.audioContentType ?? pendingAudioCt;
+             if (event.delegated) {
+               _waitingForCallback = true;
+@@ -429,7 +432,9 @@ class _ExternalAgentVoiceSheetState extends State<ExternalAgentVoiceSheet> {
+               _statusText = event.delegated ? 'Working in background · will notify you' : '';
+             });
+             widget.messageProvider?.refreshMessages();
+-            if (audioUrl != null && audioUrl.isNotEmpty) {
++            if (audioBytes != null && audioBytes.isNotEmpty) {
++              unawaited(_playAudioBytes(audioBytes, audioCt));
++            } else if (audioUrl != null && audioUrl.isNotEmpty) {
+               unawaited(_fetchAndPlayAudio(audioUrl, audioCt));
+             } else {
+               setState(() {
+@@ -538,6 +543,26 @@ class _ExternalAgentVoiceSheetState extends State<ExternalAgentVoiceSheet> {
+       final fetcher = widget.audioFetcher ?? ExternalAgentsApi.fetchVoiceAudioBytes;
+       final bytes = await fetcher(audioUrl);
+       if (!mounted) return;
++      await _playAudioBytes(bytes, contentType);
++    } catch (_) {
++      if (mounted && _state == _VoiceSessionState.speaking) {
++        setState(() {
++          _state = _VoiceSessionState.idle;
++          if (_statusText == 'Speaking...') _statusText = '';
++        });
++      }
++    }
++  }
++
++  Future<void> _playAudioBytes(Uint8List bytes, String contentType) async {
++    if (!mounted) return;
++    if (_state != _VoiceSessionState.speaking) {
++      setState(() {
++        _state = _VoiceSessionState.speaking;
++        _statusText = 'Speaking...';
++      });
++    }
++    try {
+       if (widget.audioPlayerCallback != null) {
+         await widget.audioPlayerCallback!(bytes, contentType);
+       } else {
