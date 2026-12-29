@@ -45,11 +45,20 @@ object WearCodecStore {
             .putString(KEY_SELECTED_AGENT_ID, resolvedId)
             .putLong(KEY_AGENTS_UPDATED_AT, updatedAtMs)
             .apply()
-        WearPortraitCache.prune(context, agents.map { it.id }.toSet())
+        val validIds = agents.map { it.id }.toSet()
+        WearPortraitCache.prune(context, validIds)
         _state.update {
+            val prunedCaptions = it.captionsByAgent.filterKeys { id -> id in validIds }
+            val nextCaption = if (resolvedId != null && resolvedId == it.selectedAgentId) {
+                it.captionText
+            } else {
+                resolvedId?.let { id -> prunedCaptions[id] }.orEmpty()
+            }
             it.copy(
                 agents = agents,
                 selectedAgentId = resolvedId,
+                captionText = nextCaption,
+                captionsByAgent = prunedCaptions,
                 lastSyncedAtMs = updatedAtMs,
             )
         }
@@ -64,13 +73,7 @@ object WearCodecStore {
             .edit()
             .putString(KEY_SELECTED_AGENT_ID, agentId)
             .apply()
-        _state.update {
-            it.copy(
-                selectedAgentId = agentId,
-                staticBurstNonce = it.staticBurstNonce + 1,
-                errorMessage = null,
-            )
-        }
+        _state.update { CodecTurnReducer.selectAgent(it, agentId) }
     }
 
     fun stepAgent(context: Context, delta: Int) {
@@ -186,6 +189,11 @@ object WearCodecStore {
 
     fun resetToIdle(clearCaption: Boolean = false) {
         _state.update {
+            val updatedCaptions = if (clearCaption && it.selectedAgentId != null) {
+                it.captionsByAgent - it.selectedAgentId
+            } else {
+                it.captionsByAgent
+            }
             it.copy(
                 turnState = CodecTurnState.IDLE,
                 activeTurnId = null,
@@ -195,6 +203,7 @@ object WearCodecStore {
                 statusText = "",
                 errorMessage = null,
                 captionText = if (clearCaption) "" else it.captionText,
+                captionsByAgent = updatedCaptions,
                 passivePausedForCodec = false,
             )
         }

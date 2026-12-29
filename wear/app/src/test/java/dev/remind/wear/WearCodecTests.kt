@@ -316,4 +316,40 @@ class WearCodecTests {
         assertNull(state.activeRing)
         assertEquals("Allowed once", state.approvalStatusMessage)
     }
+
+    @Test
+    fun switchingAgentIsolatesCaptionAndClearsStaleReply() {
+        val gaia = CodecAgent(id = "gaia", name = "Gaia", isDefault = true)
+        val freya = CodecAgent(id = "freya", name = "Freya", isDefault = false)
+        var state = CodecUiState(
+            agents = listOf(gaia, freya),
+            selectedAgentId = gaia.id,
+            turnState = CodecTurnState.THINKING,
+            activeTurnId = "t1",
+        )
+        state = CodecTurnReducer.applyTurnEvent(
+            state,
+            CodecTurnEvent(
+                turnId = "t1",
+                agentId = gaia.id,
+                event = "done",
+                transcript = "Hey Gaia",
+                replyText = "Gaia reply only",
+                hasAudio = false,
+            ),
+        )
+        assertEquals("Gaia reply only", state.captionText)
+
+        // Switching to Freya must not keep Gaia's reply or transcript on screen.
+        state = CodecTurnReducer.selectAgent(state, freya.id)
+        assertEquals(freya.id, state.selectedAgentId)
+        assertEquals("", state.captionText)
+        assertEquals("", state.transcript)
+        assertEquals("", state.statusText)
+
+        // Switching back to Gaia restores Gaia's own last caption.
+        state = CodecTurnReducer.selectAgent(state, gaia.id)
+        assertEquals(gaia.id, state.selectedAgentId)
+        assertEquals("Gaia reply only", state.captionText)
+    }
 }

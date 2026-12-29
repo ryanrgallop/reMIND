@@ -98,6 +98,7 @@ data class CodecUiState(
     val transcript: String = "",
     val statusText: String = "",
     val captionText: String = "",
+    val captionsByAgent: Map<String, String> = emptyMap(),
     val ttsSource: String? = null,
     val errorMessage: String? = null,
     val passivePausedForCodec: Boolean = false,
@@ -290,18 +291,34 @@ object CodecTurnReducer {
                 statusText = event.statusText.ifEmpty { state.statusText },
                 errorMessage = null,
             )
-            "delta" -> state.copy(
-                turnState = if (state.turnState == CodecTurnState.SPEAKING) {
-                    CodecTurnState.SPEAKING
+            "delta" -> {
+                val caption = event.replyText.ifEmpty { state.captionText }
+                val targetAgentId = event.agentId.ifEmpty { state.selectedAgentId.orEmpty() }
+                val updatedCaptions = if (targetAgentId.isNotEmpty() && caption.isNotEmpty()) {
+                    state.captionsByAgent + (targetAgentId to caption)
                 } else {
-                    CodecTurnState.THINKING
-                },
-                captionText = event.replyText.ifEmpty { state.captionText },
-                errorMessage = null,
-            )
+                    state.captionsByAgent
+                }
+                state.copy(
+                    turnState = if (state.turnState == CodecTurnState.SPEAKING) {
+                        CodecTurnState.SPEAKING
+                    } else {
+                        CodecTurnState.THINKING
+                    },
+                    captionText = caption,
+                    captionsByAgent = updatedCaptions,
+                    errorMessage = null,
+                )
+            }
             "done" -> {
                 val caption = event.replyText.ifEmpty { state.captionText }
                 val transcript = event.transcript.ifEmpty { state.transcript }
+                val targetAgentId = event.agentId.ifEmpty { state.selectedAgentId.orEmpty() }
+                val updatedCaptions = if (targetAgentId.isNotEmpty() && caption.isNotEmpty()) {
+                    state.captionsByAgent + (targetAgentId to caption)
+                } else {
+                    state.captionsByAgent
+                }
                 if (event.hasAudio) {
                     state.copy(
                         turnState = if (state.turnState == CodecTurnState.SPEAKING) {
@@ -312,6 +329,7 @@ object CodecTurnReducer {
                         awaitingAudioTurnId = event.turnId,
                         transcript = transcript,
                         captionText = caption,
+                        captionsByAgent = updatedCaptions,
                         statusText = if (state.turnState == CodecTurnState.SPEAKING) "" else "Receiving voice...",
                         ttsSource = event.ttsSource ?: state.ttsSource,
                         errorMessage = null,
@@ -325,6 +343,7 @@ object CodecTurnReducer {
                         amplitudeHistory = List(CodecUiState.AMPLITUDE_HISTORY_SIZE) { 0f },
                         transcript = transcript,
                         captionText = caption,
+                        captionsByAgent = updatedCaptions,
                         statusText = event.ttsError?.let { "Text only" } ?: "",
                         ttsSource = event.ttsSource ?: state.ttsSource,
                         errorMessage = null,
@@ -342,6 +361,26 @@ object CodecTurnReducer {
             )
             else -> state
         }
+    }
+
+    fun selectAgent(state: CodecUiState, agentId: String): CodecUiState {
+        if (state.agents.none { it.id == agentId }) return state
+        if (state.selectedAgentId == agentId) return state
+        val prevId = state.selectedAgentId
+        val savedCaptions = if (prevId != null && state.captionText.isNotEmpty()) {
+            state.captionsByAgent + (prevId to state.captionText)
+        } else {
+            state.captionsByAgent
+        }
+        return state.copy(
+            selectedAgentId = agentId,
+            captionText = savedCaptions[agentId].orEmpty(),
+            captionsByAgent = savedCaptions,
+            transcript = "",
+            statusText = "",
+            errorMessage = null,
+            staticBurstNonce = state.staticBurstNonce + 1,
+        )
     }
 }
 

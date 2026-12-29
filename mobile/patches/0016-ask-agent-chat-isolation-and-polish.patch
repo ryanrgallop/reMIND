@@ -1,0 +1,419 @@
+diff --git a/app/lib/backend/http/api/messages.dart b/app/lib/backend/http/api/messages.dart
+index f8ec894..d9a6f5b 100644
+--- a/app/lib/backend/http/api/messages.dart
++++ b/app/lib/backend/http/api/messages.dart
+@@ -82,11 +82,15 @@ Future<List<ServerMessage>> getMessagesServer({
+   bool dropdownSelected = false,
+   int limit = 100,
+   int offset = 0,
++  String? externalAgentId,
+ }) async {
+   if (appId == 'no_selected') appId = null;
++  final externalAgentQuery = (externalAgentId != null && externalAgentId.trim().isNotEmpty)
++      ? '&external_agent_id=${Uri.encodeQueryComponent(externalAgentId.trim())}'
++      : '';
+   var response = await makeApiCall(
+     url:
+-        '${Env.apiBaseUrl}v2/messages?app_id=${appId ?? ''}&dropdown_selected=$dropdownSelected&limit=$limit&offset=$offset',
++        '${Env.apiBaseUrl}v2/messages?app_id=${appId ?? ''}&dropdown_selected=$dropdownSelected&limit=$limit&offset=$offset$externalAgentQuery',
+     headers: {},
+     method: 'GET',
+     body: '',
+diff --git a/app/lib/pages/chat/page.dart b/app/lib/pages/chat/page.dart
+index 5320cc9..f97a224 100644
+--- a/app/lib/pages/chat/page.dart
++++ b/app/lib/pages/chat/page.dart
+@@ -144,10 +144,8 @@ class ChatPageState extends State<ChatPage> with AutomaticKeepAliveClientMixin,
+       // Listen for quota exceeded from any send path (text or voice)
+       provider.addListener(_onMessageProviderChanged);
+       _observeMessagesForAutoScroll(provider);
+-      // Every entry resumes the current conversation, including while a reply or voice send is active.
+-      if (provider.messages.isEmpty && !provider.isFreshChat) {
+-        provider.refreshMessages();
+-      }
++      // Every entry resumes the active agent's conversation, reloading if the selected agent changed.
++      provider.syncExternalAgentHistoryIfNeeded();
+       // Fetch enabled chat apps
+       provider.fetchChatApps();
+       maybeReadExternalAgents(context)?.scheduleEnsureLoaded();
+@@ -772,10 +770,15 @@ class ChatPageState extends State<ChatPage> with AutomaticKeepAliveClientMixin,
+   }
+ 
+   /// Omi, or the chat app picked for this thread; opens the chat apps drawer.
++  /// Hidden in self-hosted mode when no marketplace chat app is selected so the
++  /// header agent switcher is the single source of truth (no redundant "Omi" chip).
+   Widget _buildAppChip(BuildContext context, MessageProvider provider) {
+     return Consumer<AppProvider>(
+       builder: (context, appProvider, _) {
+         final selectedApp = provider.chatApps.firstWhereOrNull((app) => app.id == appProvider.selectedChatAppId);
++        if (Env.selfhosted && selectedApp == null) {
++          return const SizedBox.shrink();
++        }
+         return ChatAppChip(
+           name: selectedApp != null ? selectedApp.getName() : context.l10n.omiAppName,
+           avatar: selectedApp != null ? ChatAppAvatar(app: selectedApp) : const ChatOmiAvatar(),
+diff --git a/app/lib/pages/chat/widgets/chat_apps_drawer.dart b/app/lib/pages/chat/widgets/chat_apps_drawer.dart
+index da318aa..5dd7251 100644
+--- a/app/lib/pages/chat/widgets/chat_apps_drawer.dart
++++ b/app/lib/pages/chat/widgets/chat_apps_drawer.dart
+@@ -6,9 +6,11 @@ import 'package:font_awesome_flutter/font_awesome_flutter.dart';
+ import 'package:provider/provider.dart';
+ 
+ import 'package:omi/backend/schema/app.dart';
++import 'package:omi/env/env.dart';
+ import 'package:omi/gen/assets.gen.dart';
+ import 'package:omi/providers/app_provider.dart';
+ import 'package:omi/providers/message_provider.dart';
++import 'package:omi/ui/selfhost/remind_brand.dart';
+ import 'package:omi/ui/ui.dart';
+ import 'package:omi/utils/l10n_extensions.dart';
+ 
+@@ -72,8 +74,8 @@ class ChatAppsDrawer extends StatelessWidget {
+                     padding: const EdgeInsets.only(top: OmiSpacing.xs),
+                     children: [
+                       _AppRow(
+-                        avatar: const ChatOmiAvatar(),
+-                        name: l10n.omiAppName,
++                        avatar: Env.selfhosted ? const RemindBrandMark(size: 24) : const ChatOmiAvatar(),
++                        name: Env.selfhosted ? 'Built-in Chat' : l10n.omiAppName,
+                         isSelected: isOmiSelected,
+                         onTap: () => choose('no_selected'),
+                       ),
+diff --git a/app/lib/pages/settings/external_agents_page.dart b/app/lib/pages/settings/external_agents_page.dart
+index e457194..a2d9003 100644
+--- a/app/lib/pages/settings/external_agents_page.dart
++++ b/app/lib/pages/settings/external_agents_page.dart
+@@ -5,6 +5,7 @@ import 'package:provider/provider.dart';
+ 
+ import 'package:omi/backend/schema/external_agent.dart';
+ import 'package:omi/providers/external_agents_provider.dart';
++import 'package:omi/providers/message_provider.dart';
+ import 'package:omi/ui/selfhost/external_agent_widgets.dart';
+ import 'package:omi/ui/selfhost/remind_brand.dart';
+ import 'package:omi/ui/ui.dart';
+@@ -20,6 +21,14 @@ class ExternalAgentsSettingsPage extends StatefulWidget {
+ class _ExternalAgentsSettingsPageState extends State<ExternalAgentsSettingsPage> {
+   final Set<String> _busyDefaultIds = {};
+ 
++  MessageProvider? _maybeReadMessageProvider(BuildContext context) {
++    try {
++      return context.read<MessageProvider>();
++    } on ProviderNotFoundException {
++      return null;
++    }
++  }
++
+   @override
+   void initState() {
+     super.initState();
+@@ -72,9 +81,11 @@ class _ExternalAgentsSettingsPageState extends State<ExternalAgentsSettingsPage>
+     try {
+       await provider.setDefaultAgent(agent.isDefault ? null : agent.id);
+       if (!mounted) return;
++      provider.followDefaultAgent();
++      _maybeReadMessageProvider(context)?.onExternalAgentSelected();
+       OmiFeedback.confirm(
+         context,
+-        agent.isDefault ? 'Default reset to built-in reMIND chat' : '${agent.displayName} set as default',
++        agent.isDefault ? 'Default set to Built-in Chat' : '${agent.displayName} set as default',
+       );
+     } catch (e) {
+       if (!mounted) return;
+@@ -92,7 +103,9 @@ class _ExternalAgentsSettingsPageState extends State<ExternalAgentsSettingsPage>
+     try {
+       await provider.setDefaultAgent(null);
+       if (!mounted) return;
+-      OmiFeedback.confirm(context, 'Default reset to built-in reMIND chat');
++      provider.followDefaultAgent();
++      _maybeReadMessageProvider(context)?.onExternalAgentSelected();
++      OmiFeedback.confirm(context, 'Default set to Built-in Chat');
+     } catch (e) {
+       if (!mounted) return;
+       OmiFeedback.error(context, e.toString());
+@@ -307,7 +320,7 @@ class _BuiltinDefaultCard extends StatelessWidget {
+               children: [
+                 Row(
+                   children: [
+-                    Text('reMIND Built-in', style: OmiType.callout.copyWith(fontWeight: FontWeight.w600)),
++                    Text('Built-in Chat', style: OmiType.callout.copyWith(fontWeight: FontWeight.w600)),
+                     if (isBuiltinDefault) ...[
+                       const SizedBox(width: OmiSpacing.xs),
+                       _SmallPill(label: 'DEFAULT', color: OmiColors.cyber),
+@@ -317,8 +330,8 @@ class _BuiltinDefaultCard extends StatelessWidget {
+                 const SizedBox(height: 2),
+                 Text(
+                   isBuiltinDefault
+-                      ? 'Active default for Ask button and new chats.'
+-                      : 'Default is currently ${defaultExternal!.displayName}.',
++                      ? 'Local reMIND memory chat · Active default for Ask button.'
++                      : 'Local reMIND memory chat · Default is ${defaultExternal!.displayName}.',
+                   style: OmiType.footnote.copyWith(color: OmiColors.textSecondary),
+                 ),
+               ],
+@@ -328,7 +341,7 @@ class _BuiltinDefaultCard extends StatelessWidget {
+             const SizedBox(width: OmiSpacing.xs),
+             OmiButton.secondary(
+               key: const ValueKey('external_agents_use_builtin_default'),
+-              label: 'Use Default',
++              label: 'Set Default',
+               size: OmiButtonSize.compact,
+               isLoading: busy,
+               onPressed: busy
+diff --git a/app/lib/providers/chat_history_state.dart b/app/lib/providers/chat_history_state.dart
+index ca93f81..721b6fd 100644
+--- a/app/lib/providers/chat_history_state.dart
++++ b/app/lib/providers/chat_history_state.dart
+@@ -17,9 +17,15 @@ import 'package:omi/utils/logger.dart';
+ mixin ChatHistoryState on ChangeNotifier {
+   ChatSessionsApi get chatSessionsApi;
+   AppProvider? get appProvider;
++  String? get activeExternalAgentId => null;
+   bool get chatMutationInProgress;
+   void resetChatDraft();
+ 
++  bool get _isExternalAgentTarget {
++    final extId = activeExternalAgentId;
++    return extId != null && extId.isNotEmpty && extId != 'builtin';
++  }
++
+   List<ServerMessage> messages = [];
+   bool isLoadingMessages = false;
+   bool hasCachedMessages = false;
+@@ -244,6 +250,8 @@ mixin ChatHistoryState on ChangeNotifier {
+     if (isFreshChat) return;
+     final epoch = ++_historyEpoch;
+     final appId = appProvider?.selectedChatAppId;
++    final externalAgentId = (appId == null || appId.isEmpty) ? activeExternalAgentId : null;
++    final isExternalTarget = externalAgentId != null && externalAgentId.isNotEmpty && externalAgentId != 'builtin';
+     if (dropdownSelected) markPendingAppSwitch();
+     isLoadingMessages = true;
+     isSwitchingChatApp = dropdownSelected;
+@@ -266,22 +274,35 @@ mixin ChatHistoryState on ChangeNotifier {
+         historyProblem = loaded.rejectedRows > 0 ? const ApiProblem(ApiProblemKind.decode) : null;
+       }
+     } else {
+-      final loaded =
+-          await (legacyMessagesLoader ?? getMessagesServer)(appId: appId, dropdownSelected: dropdownSelected);
+-      if (_historyDisposed || epoch != _historyEpoch || appId != appProvider?.selectedChatAppId) return;
++      final loaded = legacyMessagesLoader != null
++          ? await legacyMessagesLoader!(appId: appId, dropdownSelected: dropdownSelected)
++          : await getMessagesServer(
++              appId: appId,
++              dropdownSelected: dropdownSelected,
++              externalAgentId: externalAgentId,
++            );
++      final currentExternalId = (appProvider?.selectedChatAppId ?? '').isEmpty ? activeExternalAgentId : null;
++      if (_historyDisposed ||
++          epoch != _historyEpoch ||
++          appId != appProvider?.selectedChatAppId ||
++          externalAgentId != currentExternalId) {
++        return;
++      }
+       isLoadingMessages = false;
+       _pendingAppSwitch = false;
+       isSwitchingChatApp = false;
+       messages = loaded.where((m) => !m.isAutomaticChatEntry).toList();
+       historyProblem = null;
+-      // The legacy cache has no session/app key. Never use it in an explicitly selected thread.
+-      if ((appId ?? '').isEmpty && !dropdownSelected) {
++      // The legacy cache has no session/app/agent key. Never use it for an explicit thread or external agent.
++      if ((appId ?? '').isEmpty && !dropdownSelected && !isExternalTarget) {
+         if (messages.isEmpty) {
+           messages = SharedPreferencesUtil().cachedMessages.where((m) => !m.isAutomaticChatEntry).toList();
+         } else {
+           SharedPreferencesUtil().cachedMessages = messages;
+         }
+         hasCachedMessages = messages.isNotEmpty;
++      } else {
++        hasCachedMessages = false;
+       }
+     }
+     messages.sort((a, b) => a.createdAt.compareTo(b.createdAt));
+@@ -294,7 +315,12 @@ mixin ChatHistoryState on ChangeNotifier {
+   }
+ 
+   void setMessagesFromCache() {
+-    if (chatSessionId != null || isFreshChat || (appProvider?.selectedChatAppId ?? '').isNotEmpty) return;
++    if (chatSessionId != null ||
++        isFreshChat ||
++        (appProvider?.selectedChatAppId ?? '').isNotEmpty ||
++        _isExternalAgentTarget) {
++      return;
++    }
+     messages = SharedPreferencesUtil().cachedMessages.where((m) => !m.isAutomaticChatEntry).toList()
+       ..sort((a, b) => a.createdAt.compareTo(b.createdAt));
+     hasCachedMessages = messages.isNotEmpty;
+diff --git a/app/lib/providers/message_provider.dart b/app/lib/providers/message_provider.dart
+index 4468faa..2bc8309 100644
+--- a/app/lib/providers/message_provider.dart
++++ b/app/lib/providers/message_provider.dart
+@@ -36,6 +36,7 @@ import 'package:omi/utils/analytics/registry/events.g.dart';
+ import 'package:omi/utils/analytics/registry/typed_events.dart';
+ import 'package:omi/backend/schema/app.dart';
+ import 'package:omi/backend/schema/bt_device/bt_device.dart';
++import 'package:omi/backend/schema/external_agent.dart';
+ import 'package:omi/backend/schema/gen/apps_wire.g.dart' as wire;
+ import 'package:omi/backend/schema/message.dart';
+ import 'package:omi/providers/app_provider.dart';
+@@ -134,25 +135,59 @@ class MessageProvider extends ChangeNotifier with ChatHistoryState {
+   AppProvider? appProvider;
+   ExternalAgentsProvider? externalAgentsProvider;
+   bool _isNextMessageFromVoice = false;
++  String? _lastSyncedExternalAgentKey;
++
++  @override
++  String? get activeExternalAgentId {
++    final appId = appProvider?.selectedChatAppId;
++    if (appId != null && appId.isNotEmpty) return null;
++    return externalAgentsProvider?.effectiveExternalAgentIdForTurn;
++  }
++
++  String _currentExternalAgentSyncKey() => activeExternalAgentId ?? kBuiltinExternalAgentSelector;
++
++  bool get needsExternalAgentRefresh => _lastSyncedExternalAgentKey != _currentExternalAgentSyncKey();
+ 
+   void updateExternalAgentsProvider(ExternalAgentsProvider? provider) {
++    final prevKey = _lastSyncedExternalAgentKey;
+     externalAgentsProvider = provider;
++    final nextKey = _currentExternalAgentSyncKey();
++    if (prevKey != null && prevKey != nextKey && canSwitchChat) {
++      onExternalAgentSelected();
++    }
+   }
+ 
+   void onExternalAgentSelected() {
+     if (!canSwitchChat) return;
+     beginChatTurn();
++    _lastSyncedExternalAgentKey = _currentExternalAgentSyncKey();
+     chatSessionId = null;
+     isFreshChat = false;
+     historyProblem = null;
++    messages = [];
++    hasCachedMessages = false;
++    hasOlderMessages = false;
+     resetChatDraft();
+-    if (externalAgentsProvider?.isBuiltinSelected ?? true) {
++    notifyListeners();
++    unawaited(refreshMessages());
++  }
++
++  void syncExternalAgentHistoryIfNeeded() {
++    final currentKey = _currentExternalAgentSyncKey();
++    if (_lastSyncedExternalAgentKey != currentKey) {
++      _lastSyncedExternalAgentKey = currentKey;
++      if (canSwitchChat && !isFreshChat) {
++        messages = [];
++        chatSessionId = null;
++        hasCachedMessages = false;
++        hasOlderMessages = false;
++        notifyListeners();
++        unawaited(refreshMessages());
++      }
++      return;
++    }
++    if (messages.isEmpty && !isFreshChat && !isLoadingMessages) {
+       unawaited(refreshMessages());
+-    } else {
+-      messages = [];
+-      hasCachedMessages = false;
+-      hasOlderMessages = false;
+-      notifyListeners();
+     }
+   }
+ 
+diff --git a/app/lib/ui/selfhost/external_agent_widgets.dart b/app/lib/ui/selfhost/external_agent_widgets.dart
+index b00614d..b3359b0 100644
+--- a/app/lib/ui/selfhost/external_agent_widgets.dart
++++ b/app/lib/ui/selfhost/external_agent_widgets.dart
+@@ -212,8 +212,10 @@ Future<void> showChatAgentSwitcherSheet(BuildContext context) async {
+                       OmiSettingsRow(
+                         key: const ValueKey('agent_switcher_builtin'),
+                         leading: const ExternalAgentAvatar(agent: null, size: 28),
+-                        title: 'reMIND',
+-                        subtitle: hasDefaultExternal ? 'Built-in chat' : 'Built-in chat · Default',
++                        title: 'Built-in Chat',
++                        subtitle: hasDefaultExternal
++                            ? 'reMIND local memory chat'
++                            : 'reMIND local memory chat · Default',
+                         trailing: active == null
+                             ? Icon(Icons.check_rounded, color: OmiColors.cyber, size: 20)
+                             : null,
+diff --git a/app/test/widgets/external_agents_ui_test.dart b/app/test/widgets/external_agents_ui_test.dart
+index 1626034..5073b34 100644
+--- a/app/test/widgets/external_agents_ui_test.dart
++++ b/app/test/widgets/external_agents_ui_test.dart
+@@ -270,4 +270,74 @@ void main() {
+     expect(find.byKey(const ValueKey('external_agent_card_ag-1')), findsNothing);
+     expect(find.text('No external agents configured'), findsOneWidget);
+   });
++
++  testWidgets('Switching agents reloads history and never bleeds cached built-in messages', (tester) async {
++    SharedPreferencesUtil().cachedMessages = [
++      ServerMessage(
++        'cached-1',
++        DateTime(2026, 12, 28, 12, 0),
++        'Cached built-in message',
++        MessageSender.ai,
++        MessageType.text,
++        null,
++        false,
++        const [],
++        const [],
++        const [],
++      ),
++    ];
++
++    final agentsProvider = ExternalAgentsProvider(
++      initialAgents: [
++        _agent(id: 'ag-1', name: 'Atlas', isDefault: true),
++        _agent(id: 'ag-2', name: 'Hermes', adapter: ExternalAgentAdapter.openai),
++      ],
++    );
++    final appProvider = AppProvider();
++    final messageProvider = MessageProvider()
++      ..updateAppProvider(appProvider)
++      ..updateExternalAgentsProvider(agentsProvider);
++
++    final loadedTargets = <String?>[];
++    messageProvider.legacyMessagesLoader = ({String? appId, bool dropdownSelected = false}) async {
++      final target = messageProvider.activeExternalAgentId;
++      loadedTargets.add(target);
++      if (target == 'ag-1') {
++        return [
++          ServerMessage(
++            'm-atlas',
++            DateTime(2026, 12, 28, 12, 5),
++            'Atlas reply',
++            MessageSender.ai,
++            MessageType.text,
++            null,
++            false,
++            const [],
++            const [],
++            const [],
++          ),
++        ];
++      }
++      return const <ServerMessage>[];
++    };
++
++    // Initial load for default external agent Atlas
++    await messageProvider.refreshMessages();
++    expect(loadedTargets, ['ag-1']);
++    expect(messageProvider.messages.map((m) => m.text).toList(), ['Atlas reply']);
++
++    // Switch to Hermes (empty history) -> must stay empty and never restore cached built-in messages
++    agentsProvider.selectAgent('ag-2');
++    messageProvider.onExternalAgentSelected();
++    await tester.pump();
++    expect(loadedTargets, ['ag-1', 'ag-2']);
++    expect(messageProvider.messages, isEmpty);
++
++    // Switch to Built-in Chat -> reloads builtin and may fall back to cached built-in messages
++    agentsProvider.selectAgent(kBuiltinExternalAgentSelector);
++    messageProvider.onExternalAgentSelected();
++    await tester.pump();
++    expect(loadedTargets, ['ag-1', 'ag-2', kBuiltinExternalAgentSelector]);
++    expect(messageProvider.messages.map((m) => m.text).toList(), ['Cached built-in message']);
++  });
+ }
