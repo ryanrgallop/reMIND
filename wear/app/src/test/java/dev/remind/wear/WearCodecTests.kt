@@ -390,6 +390,68 @@ class WearCodecTests {
     }
 
     @Test
+    fun vadEndpointDetectorIgnoresStartupPopAndCapsNoiseFloor() {
+        val vad = CodecVadEndpointDetector(
+            minSpeechMs = 180L,
+            trailingSilenceMs = 1_200L,
+            noSpeechTimeoutMs = 10_000L,
+            minTotalDurationMs = 600L,
+            warmupIgnoreMs = 150L,
+        )
+        // Loud startup ADC pop / haptic transient during first 100ms must not trigger speech or poison noise floor.
+        assertEquals(CodecVadDecision.CONTINUE, vad.onFrame(0.95f, 40L))
+        assertEquals(CodecVadDecision.CONTINUE, vad.onFrame(0.85f, 100L))
+        assertFalse(vad.hasDetectedSpeech)
+        assertTrue(vad.currentNoiseFloor <= 0.03f)
+
+        // Quiet ambient noise, then normal speech at 0.24 amplitude should trigger cleanly.
+        var t = 150L
+        repeat(6) {
+            t += 50L
+            assertEquals(CodecVadDecision.CONTINUE, vad.onFrame(0.03f, t))
+        }
+        repeat(6) {
+            t += 50L
+            assertEquals(CodecVadDecision.CONTINUE, vad.onFrame(0.24f, t))
+        }
+        assertTrue(vad.hasDetectedSpeech)
+    }
+
+    @Test
+    fun vadEndpointDetectorUsesSileroProbabilityForQuietSpeechAndIgnoresLoudNoise() {
+        val vad = CodecVadEndpointDetector(
+            minSpeechMs = 160L,
+            trailingSilenceMs = 1_200L,
+            noSpeechTimeoutMs = 12_000L,
+            minTotalDurationMs = 600L,
+            warmupIgnoreMs = 150L,
+        )
+        // Loud non-speech impulse after warmup (high RMS, low Silero prob) must not trigger speech.
+        var t = 160L
+        repeat(8) {
+            t += 40L
+            assertEquals(CodecVadDecision.CONTINUE, vad.onFrame(0.85f, t, speechProb = 0.04f))
+        }
+        assertFalse(vad.hasDetectedSpeech)
+
+        // Quiet wrist-distance speech (low RMS 0.035, high Silero prob 0.72) must trigger cleanly.
+        repeat(6) {
+            t += 40L
+            assertEquals(CodecVadDecision.CONTINUE, vad.onFrame(0.035f, t, speechProb = 0.72f))
+        }
+        assertTrue(vad.hasDetectedSpeech)
+
+        // 1.2s of silence after speech must auto-send.
+        var decision = CodecVadDecision.CONTINUE
+        repeat(35) {
+            t += 40L
+            decision = vad.onFrame(0.01f, t, speechProb = 0.02f)
+            if (decision == CodecVadDecision.AUTO_SEND) return@repeat
+        }
+        assertEquals(CodecVadDecision.AUTO_SEND, decision)
+    }
+
+    @Test
     fun vadEndpointDetectorTimesOutOnPureSilenceAndAdaptsNoiseFloor() {
         val vad = CodecVadEndpointDetector(noSpeechTimeoutMs = 6_000L)
         var decision = CodecVadDecision.CONTINUE

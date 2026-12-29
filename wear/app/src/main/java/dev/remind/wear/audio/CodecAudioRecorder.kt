@@ -31,15 +31,16 @@ enum class CodecVadDecision {
 }
 
 /**
- * Lightweight on-watch RMS endpoint detector for hands-free VAD mode.
- * Adapts to ambient room noise before speech onset, requires sustained speech
- * (>=180 ms) before arming silence stop, and auto-sends after ~1.2 s of trailing silence.
+ * On-watch endpoint detector for hands-free Codec VAD mode.
+ * Prefers Silero VAD v5 neural speech probability when available (immune to room noise,
+ * haptic transients, and low-gain wrist mic drift), with a capped-floor RMS fallback.
  */
 class CodecVadEndpointDetector(
-    private val minSpeechMs: Long = 180L,
+    private val minSpeechMs: Long = 160L,
     private val trailingSilenceMs: Long = 1_200L,
-    private val noSpeechTimeoutMs: Long = 8_000L,
+    private val noSpeechTimeoutMs: Long = 12_000L,
     private val minTotalDurationMs: Long = 600L,
+    private val warmupIgnoreMs: Long = 150L,
 ) {
     private var noiseFloor = 0.025f
     private var speechActiveMs = 0L
@@ -50,12 +51,54 @@ class CodecVadEndpointDetector(
     val hasDetectedSpeech: Boolean
         get() = speechDetected
 
-    fun onFrame(amplitude: Float, elapsedMs: Long): CodecVadDecision {
+    val currentNoiseFloor: Float
+        get() = noiseFloor
+
+    fun onFrame(
+        amplitude: Float,
+        elapsedMs: Long,
+        speechProb: Float? = null,
+    ): CodecVadDecision {
         val dtMs = (elapsedMs - lastElapsedMs).coerceIn(0L, 500L)
         lastElapsedMs = elapsedMs
 
-        val speechOnsetThreshold = maxOf(0.08f, noiseFloor * 2.4f + 0.03f)
-        val speechContinueThreshold = maxOf(0.055f, noiseFloor * 1.7f + 0.02f)
+        if (elapsedMs < warmupIgnoreMs) {
+            return CodecVadDecision.CONTINUE
+        }
+
+        if (speechProb != null) {
+            if (!speechDetected) {
+                if (speechProb >= SILERO_ONSET_THRESHOLD) {
+                    speechActiveMs += dtMs
+                    if (speechActiveMs >= minSpeechMs) {
+                        speechDetected = true
+                        lastSpeechAtMs = elapsedMs
+                    }
+                } else {
+                    speechActiveMs = (speechActiveMs - dtMs / 2L).coerceAtLeast(0L)
+                }
+                return if (!speechDetected && elapsedMs >= noSpeechTimeoutMs) {
+                    CodecVadDecision.NO_SPEECH_TIMEOUT
+                } else {
+                    CodecVadDecision.CONTINUE
+                }
+            }
+
+            if (speechProb >= SILERO_CONTINUE_THRESHOLD) {
+                lastSpeechAtMs = elapsedMs
+                return CodecVadDecision.CONTINUE
+            }
+
+            val silenceDurationMs = elapsedMs - lastSpeechAtMs
+            return if (elapsedMs >= minTotalDurationMs && silenceDurationMs >= trailingSilenceMs) {
+                CodecVadDecision.AUTO_SEND
+            } else {
+                CodecVadDecision.CONTINUE
+            }
+        }
+
+        val speechOnsetThreshold = maxOf(0.08f, noiseFloor * 2.2f + 0.03f).coerceAtMost(0.22f)
+        val speechContinueThreshold = maxOf(0.055f, noiseFloor * 1.6f + 0.02f).coerceAtMost(0.16f)
 
         if (!speechDetected) {
             if (amplitude >= speechOnsetThreshold) {
@@ -65,10 +108,9 @@ class CodecVadEndpointDetector(
                     lastSpeechAtMs = elapsedMs
                 }
             } else {
-                speechActiveMs = (speechActiveMs - dtMs).coerceAtLeast(0L)
-                // Adapt ambient noise floor smoothly while waiting for speech onset.
-                noiseFloor = (noiseFloor * 0.88f + amplitude.coerceIn(0f, 0.25f) * 0.12f)
-                    .coerceIn(0.01f, 0.22f)
+                speechActiveMs = (speechActiveMs - dtMs / 2L).coerceAtLeast(0L)
+                noiseFloor = (noiseFloor * 0.90f + amplitude.coerceIn(0f, 0.12f) * 0.10f)
+                    .coerceIn(0.01f, 0.08f)
             }
             return if (!speechDetected && elapsedMs >= noSpeechTimeoutMs) {
                 CodecVadDecision.NO_SPEECH_TIMEOUT
@@ -88,6 +130,11 @@ class CodecVadEndpointDetector(
         } else {
             CodecVadDecision.CONTINUE
         }
+    }
+
+    companion object {
+        const val SILERO_ONSET_THRESHOLD = 0.40f
+        const val SILERO_CONTINUE_THRESHOLD = 0.25f
     }
 }
 
@@ -198,6 +245,7 @@ class CodecAudioRecorder(private val context: Context) {
             recorder.release()
             return false
         }
+        val sileroGate = if (vadAutoStop) acquireSharedSpeechGate(context) else null
         try {
             recorder.startRecording()
         } catch (t: Throwable) {
@@ -220,6 +268,7 @@ class CodecAudioRecorder(private val context: Context) {
                     dir = dir,
                     turnId = turnId,
                     vadAutoStop = vadAutoStop,
+                    sileroGate = sileroGate,
                     onAmplitude = onAmplitude,
                     onSpeechDetected = onSpeechDetected,
                     onAutoStop = { noSpeech ->
@@ -265,6 +314,7 @@ class CodecAudioRecorder(private val context: Context) {
         dir: File,
         turnId: String,
         vadAutoStop: Boolean,
+        sileroGate: SpeechGate?,
         onAmplitude: (Float) -> Unit,
         onSpeechDetected: () -> Unit,
         onAutoStop: (Boolean) -> Unit,
@@ -275,6 +325,8 @@ class CodecAudioRecorder(private val context: Context) {
         var notifiedSpeech = false
         var noSpeechTimedOut = false
         var totalBytes = 0L
+        var maxAmp = 0f
+        var maxProb = 0f
         try {
             BufferedOutputStream(FileOutputStream(rawPcmFile), 16 * 1024).use { pcmOut ->
                 val buf = ByteArray(READ_BYTES)
@@ -287,10 +339,19 @@ class CodecAudioRecorder(private val context: Context) {
                     pcmOut.write(buf, 0, read)
                     totalBytes += read
                     val amp = CodecPcmUtils.computeRmsAmplitude(buf, read)
+                    if (amp > maxAmp) maxAmp = amp
                     onAmplitude(amp)
                     val elapsedMs = System.currentTimeMillis() - startedAtMs
                     if (vad != null) {
-                        val decision = vad.onFrame(amp, elapsedMs)
+                        val speechProb = sileroGate?.let { gate ->
+                            synchronized(speechGateLock) {
+                                gate.speechProbability(buf, read)
+                            }
+                        }
+                        if (speechProb != null && speechProb > maxProb) {
+                            maxProb = speechProb
+                        }
+                        val decision = vad.onFrame(amp, elapsedMs, speechProb)
                         if (vad.hasDetectedSpeech && !notifiedSpeech) {
                             notifiedSpeech = true
                             onSpeechDetected()
@@ -334,12 +395,16 @@ class CodecAudioRecorder(private val context: Context) {
             recording.set(false)
         }
 
+        val durationMs = (totalBytes * 1000L) / (SAMPLE_RATE * 2L)
+        Log.i(
+            TAG,
+            "captureLoop finished turn=$turnId durationMs=$durationMs speech=$notifiedSpeech noSpeechTimeout=$noSpeechTimedOut silero=${sileroGate?.usingSilero == true} maxAmp=${"%.3f".format(maxAmp)} maxProb=${"%.2f".format(maxProb)} noiseFloor=${"%.3f".format(vad?.currentNoiseFloor ?: 0f)}",
+        )
         if (noSpeechTimedOut) {
             rawPcmFile.delete()
             return null
         }
 
-        val durationMs = (totalBytes * 1000L) / (SAMPLE_RATE * 2L)
         if (durationMs < MIN_DURATION_MS || !rawPcmFile.isFile || rawPcmFile.length() == 0L) {
             rawPcmFile.delete()
             return null
@@ -482,5 +547,24 @@ class CodecAudioRecorder(private val context: Context) {
         private const val READ_BYTES = 1_280 // 40 ms @ 16 kHz PCM16 mono
         const val MIN_DURATION_MS = 280L
         const val MAX_DURATION_MS = 30_000L
+
+        private val speechGateLock = Any()
+        @Volatile
+        private var sharedSpeechGate: SpeechGate? = null
+
+        private fun acquireSharedSpeechGate(context: Context): SpeechGate? = synchronized(speechGateLock) {
+            val existing = sharedSpeechGate
+            val gate = if (existing != null) {
+                existing
+            } else {
+                SpeechGate(context.applicationContext.assets).also { sharedSpeechGate = it }
+            }
+            if (gate.usingSilero) {
+                gate.reset()
+                gate
+            } else {
+                null
+            }
+        }
     }
 }

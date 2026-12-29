@@ -52,14 +52,14 @@ class SpeechGate(assets: AssetManager) : Closeable {
         filled = 0
     }
 
-    fun hasVoice(pcm16Le: ByteArray, lengthBytes: Int = pcm16Le.size): Boolean {
+    fun speechProbability(pcm16Le: ByteArray, lengthBytes: Int = pcm16Le.size): Float? {
         val ortSession = session
         val ortEnv = env
         if (ortSession == null || ortEnv == null) {
-            return hasVoiceRms(pcm16Le, lengthBytes)
+            return null
         }
 
-        var voiced = false
+        var maxProb = 0f
         val sampleCount = lengthBytes / 2
         for (i in 0 until sampleCount) {
             val lo = pcm16Le[2 * i].toInt() and 0xFF
@@ -67,14 +67,21 @@ class SpeechGate(assets: AssetManager) : Closeable {
             val sample = ((hi shl 8) or lo).toShort() / 32768f
             windowBuf[filled++] = sample
             if (filled == WINDOW_SAMPLES) {
-                if (scoreWindow(ortEnv, ortSession) >= SPEECH_THRESHOLD) {
-                    voiced = true
+                val prob = scoreWindow(ortEnv, ortSession)
+                if (prob > maxProb) {
+                    maxProb = prob
                 }
                 System.arraycopy(windowBuf, WINDOW_SAMPLES - CONTEXT_SAMPLES, contextBuf, 0, CONTEXT_SAMPLES)
                 filled = 0
             }
         }
-        return voiced
+        return maxProb
+    }
+
+    fun hasVoice(pcm16Le: ByteArray, lengthBytes: Int = pcm16Le.size): Boolean {
+        val prob = speechProbability(pcm16Le, lengthBytes)
+            ?: return hasVoiceRms(pcm16Le, lengthBytes)
+        return prob >= SPEECH_THRESHOLD
     }
 
     private fun scoreWindow(ortEnv: OrtEnvironment, ortSession: OrtSession): Float {

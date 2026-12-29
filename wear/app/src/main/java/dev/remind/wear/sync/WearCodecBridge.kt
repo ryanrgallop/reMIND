@@ -244,7 +244,16 @@ object WearCodecBridge {
 
         rearmJob?.cancel()
         rearmJob = null
-        stopPlaybackAndCancelInternal(appContext, notifyPhone = !fromAutoRearm)
+        if (!fromAutoRearm) {
+            stopPlaybackAndCancelInternal(appContext, notifyPhone = true)
+        } else {
+            // Keep the passive recorder gate held across continuous turns so WearRecorderService
+            // never races AudioRecord for the watch microphone.
+            turnTimeoutJob?.cancel()
+            turnTimeoutJob = null
+            activeRecorder?.cancel()
+            activeRecorder = null
+        }
 
         val vadAutoStop = WearCodecStore.state.value.inputMode == CodecInputMode.HANDS_FREE_VAD
         continuousCallActive = vadAutoStop
@@ -252,6 +261,13 @@ object WearCodecBridge {
         scope.launch {
             val pausedPassive = acquirePassiveGate()
             val turnId = "turn_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(8)}"
+            // Pulse haptic BEFORE opening AudioRecord so chassis vibration never leaks into VAD.
+            pulseHaptic(appContext, strong = !fromAutoRearm)
+            delay(120L)
+            if (fromAutoRearm && (!codecScreenOpen || !continuousCallActive)) {
+                releasePassiveGate()
+                return@launch
+            }
             val recorder = CodecAudioRecorder(appContext)
             activeRecorder = recorder
             WearCodecStore.beginListening(turnId, agent.id, passivePaused = pausedPassive)
@@ -267,6 +283,7 @@ object WearCodecBridge {
                             activeRecorder = null
                         }
                         if (timedOutNoSpeech) {
+                            Log.i(TAG, "Turn $turnId no-speech timeout (fromAutoRearm=$fromAutoRearm)")
                             continuousCallActive = false
                             releasePassiveGate()
                             if (fromAutoRearm) {
@@ -280,9 +297,8 @@ object WearCodecBridge {
                     }
                 },
             )
-            if (started) {
-                pulseHaptic(appContext, strong = !fromAutoRearm)
-            } else {
+            if (!started) {
+                Log.w(TAG, "CodecAudioRecorder failed to start for turn=$turnId")
                 activeRecorder = null
                 continuousCallActive = false
                 releasePassiveGate()
@@ -399,11 +415,14 @@ object WearCodecBridge {
             return
         }
         if (utterance == null || !utterance.file.isFile || utterance.file.length() <= 0L) {
+            Log.w(TAG, "submitUtterance empty/short for turn=$turnId; returning to idle")
+            continuousCallActive = false
             releasePassiveGate()
             WearCodecStore.resetToIdle(clearCaption = false)
             return
         }
 
+        Log.i(TAG, "Submitting turn=$turnId ext=${utterance.ext} bytes=${utterance.file.length()} durationMs=${utterance.durationMs}")
         WearCodecStore.onAudioUploading(turnId)
         val phone = WearSyncManager.refreshPhoneConnection(context)
         if (phone == null) {
