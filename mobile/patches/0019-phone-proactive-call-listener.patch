@@ -1,5 +1,5 @@
 diff --git a/app/android/app/src/main/AndroidManifest.xml b/app/android/app/src/main/AndroidManifest.xml
-index b4f48961..9e65c538 100644
+index b4f48961ec..9e65c53859 100644
 --- a/app/android/app/src/main/AndroidManifest.xml
 +++ b/app/android/app/src/main/AndroidManifest.xml
 @@ -5,6 +5,7 @@
@@ -45,10 +45,10 @@ index b4f48961..9e65c538 100644
              android:name="com.friend.ios.omi_api_base_url"
              android:value="${omiApiBaseUrl}" />
 diff --git a/app/android/app/src/main/kotlin/com/example/my_project/MainActivity.kt b/app/android/app/src/main/kotlin/com/example/my_project/MainActivity.kt
-index 6c3b4303..ae638b36 100644
+index 6c3b430317..bc7b98debc 100644
 --- a/app/android/app/src/main/kotlin/com/example/my_project/MainActivity.kt
 +++ b/app/android/app/src/main/kotlin/com/example/my_project/MainActivity.kt
-@@ -35,6 +35,37 @@ class MainActivity: FlutterActivity() {
+@@ -35,6 +35,33 @@ class MainActivity: FlutterActivity() {
      private var bleHostApiImpl: BleHostApiImpl? = null
      private var deviceCalendarPlugin: DeviceCalendarPlugin? = null
  
@@ -74,10 +74,6 @@ index 6c3b4303..ae638b36 100644
 +        if (ringId.isNotEmpty()) {
 +            com.friend.ios.wear.WearCodecBridge.cancelIncomingPhoneRingNotification(this, ringId)
 +        }
-+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-+            setShowWhenLocked(true)
-+            setTurnScreenOn(true)
-+        }
 +        intent?.removeExtra(com.friend.ios.wear.WearCodecBridge.EXTRA_INCOMING_RING_JSON)
 +        intent?.removeExtra(com.friend.ios.wear.WearCodecBridge.EXTRA_INCOMING_RING_ID)
 +        com.friend.ios.wear.WearCompanionPlugin.deliverIncomingRing(ringJson)
@@ -88,10 +84,10 @@ index 6c3b4303..ae638b36 100644
          OmiPostHogSetup.register(this, flutterEngine.dartExecutor.binaryMessenger)
 diff --git a/app/android/app/src/main/kotlin/com/friend/ios/wear/IncomingAgentCallActivity.kt b/app/android/app/src/main/kotlin/com/friend/ios/wear/IncomingAgentCallActivity.kt
 new file mode 100644
-index 00000000..06ca3053
+index 0000000000..cd882d66c5
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/com/friend/ios/wear/IncomingAgentCallActivity.kt
-@@ -0,0 +1,526 @@
+@@ -0,0 +1,391 @@
 +package com.friend.ios.wear
 +
 +import android.app.Activity
@@ -103,7 +99,6 @@ index 00000000..06ca3053
 +import android.graphics.drawable.GradientDrawable
 +import android.media.AudioAttributes
 +import android.media.AudioManager
-+import android.media.MediaPlayer
 +import android.media.Ringtone
 +import android.media.RingtoneManager
 +import android.os.Build
@@ -121,47 +116,36 @@ index 00000000..06ca3053
 +import android.widget.LinearLayout
 +import android.widget.TextView
 +import org.json.JSONObject
-+import java.io.File
 +import java.lang.ref.WeakReference
-+import java.util.concurrent.Executors
 +
 +/**
-+ * Dedicated full-screen incoming call screen for proactive external-agent calls.
++ * Full-screen incoming call screen for proactive external-agent calls.
 + * Rings and vibrates until answered, dismissed, answered on Wear OS, or timed out.
-+ * When answered on a locked device, plays the agent's synthesized voice immediately
-+ * over the lock screen without bouncing the user back to the lock screen, and offers
-+ * a one-tap Reply button to unlock into hands-free voice chat.
++ * Tapping Answer unlocks (if locked) and jumps directly into live two-way voice in MainActivity.
 + */
 +class IncomingAgentCallActivity : Activity() {
 +
 +    private val mainHandler = Handler(Looper.getMainLooper())
-+    private val ioExecutor = Executors.newSingleThreadExecutor()
 +
 +    private var ringId: String = ""
 +    private var ringJson: String = ""
 +    private var agentName: String = "Agent"
 +    private var callTitle: String = ""
 +    private var callMessage: String = ""
-+    private var audioUrl: String = ""
-+    private var audioContentType: String = "audio/mpeg"
 +
 +    private var ringtone: Ringtone? = null
 +    private var vibrator: Vibrator? = null
-+    private var mediaPlayer: MediaPlayer? = null
-+    private var audioTempFile: File? = null
 +
 +    @Volatile
-+    private var answered: Boolean = false
++    private var answering: Boolean = false
 +    @Volatile
 +    private var finishedCall: Boolean = false
 +
 +    private var statusBadge: TextView? = null
-+    private var messageView: TextView? = null
 +    private var primaryButton: Button? = null
-+    private var secondaryButton: Button? = null
 +
 +    private val timeoutRunnable = Runnable {
-+        if (!answered && !finishedCall) {
++        if (!answering && !finishedCall) {
 +            finishedCall = true
 +            stopRinging()
 +            WearCodecBridge.cancelIncomingPhoneRingNotification(this, ringId, dismissActivity = false)
@@ -201,7 +185,7 @@ index 00000000..06ca3053
 +        super.onNewIntent(intent)
 +        if (intent == null) return
 +        val nextId = intent.getStringExtra(WearCodecBridge.EXTRA_INCOMING_RING_ID)?.trim().orEmpty()
-+        if (nextId.isNotEmpty() && nextId != ringId && !answered) {
++        if (nextId.isNotEmpty() && nextId != ringId && !answering) {
 +            setIntent(intent)
 +            if (loadRingFromIntent(intent)) {
 +                activeRingId = ringId
@@ -215,8 +199,6 @@ index 00000000..06ca3053
 +    override fun onDestroy() {
 +        mainHandler.removeCallbacks(timeoutRunnable)
 +        stopRinging()
-+        stopAudioPlayback()
-+        ioExecutor.shutdownNow()
 +        if (activeRingId == ringId) {
 +            activeInstance = null
 +            activeRingId = null
@@ -235,8 +217,6 @@ index 00000000..06ca3053
 +        callTitle = parsed.optString("title", "").trim()
 +        val replyText = parsed.optString("reply_text", "").trim()
 +        callMessage = replyText.ifEmpty { parsed.optString("message", "").trim() }
-+        audioUrl = parsed.optString("audio_url", "").trim()
-+        audioContentType = parsed.optString("audio_content_type", "audio/mpeg").trim().ifEmpty { "audio/mpeg" }
 +        return true
 +    }
 +
@@ -285,16 +265,17 @@ index 00000000..06ca3053
 +            root.addView(titleView)
 +        }
 +
-+        val msgView = TextView(this).apply {
-+            text = if (callMessage != callTitle) callMessage else ""
-+            setTextColor(Color.parseColor("#CBD5E1"))
-+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
-+            gravity = Gravity.CENTER
-+            maxLines = 8
-+            setPadding(dp(8), dp(8), dp(8), 0)
++        if (callMessage.isNotBlank() && callMessage != callTitle) {
++            val msgView = TextView(this).apply {
++                text = callMessage
++                setTextColor(Color.parseColor("#CBD5E1"))
++                setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
++                gravity = Gravity.CENTER
++                maxLines = 6
++                setPadding(dp(8), dp(8), dp(8), 0)
++            }
++            root.addView(msgView)
 +        }
-+        messageView = msgView
-+        root.addView(msgView)
 +
 +        val spacer = LinearLayout(this).apply {
 +            layoutParams = LinearLayout.LayoutParams(
@@ -315,12 +296,11 @@ index 00000000..06ca3053
 +        }
 +
 +        val leftBtn = makePillButton("Later", "#DC2626").apply {
-+            setOnClickListener { onLaterOrHangupTapped() }
++            setOnClickListener { onLaterTapped() }
 +        }
 +        val rightBtn = makePillButton("Answer", "#16A34A").apply {
-+            setOnClickListener { onAnswerOrReplyTapped() }
++            setOnClickListener { onAnswerTapped() }
 +        }
-+        secondaryButton = leftBtn
 +        primaryButton = rightBtn
 +
 +        val lpLeft = LinearLayout.LayoutParams(0, dp(58), 1f).apply { marginEnd = dp(12) }
@@ -346,15 +326,6 @@ index 00000000..06ca3053
 +            isAllCaps = false
 +            background = bg
 +        }
-+    }
-+
-+    private fun setButtonColor(btn: Button?, hexColor: String) {
-+        val bg = GradientDrawable().apply {
-+            shape = GradientDrawable.RECTANGLE
-+            cornerRadius = dp(29).toFloat()
-+            setColor(Color.parseColor(hexColor))
-+        }
-+        btn?.background = bg
 +    }
 +
 +    private fun startRinging() {
@@ -421,179 +392,70 @@ index 00000000..06ca3053
 +        vibrator = null
 +    }
 +
-+    private fun stopAudioPlayback() {
-+        try {
-+            mediaPlayer?.stop()
-+        } catch (_: Throwable) {
-+        }
-+        try {
-+            mediaPlayer?.release()
-+        } catch (_: Throwable) {
-+        }
-+        mediaPlayer = null
-+        try {
-+            audioTempFile?.delete()
-+        } catch (_: Throwable) {
-+        }
-+        audioTempFile = null
-+    }
++    private fun onAnswerTapped() {
++        if (finishedCall || answering) return
++        answering = true
++        mainHandler.removeCallbacks(timeoutRunnable)
++        stopRinging()
++        WearCodecBridge.cancelIncomingPhoneRingNotification(this, ringId, dismissActivity = false)
++        Log.i(TAG, "Answer tapped for ring=$ringId")
 +
-+    private fun onAnswerOrReplyTapped() {
-+        if (finishedCall) return
-+        if (!answered) {
-+            answered = true
-+            mainHandler.removeCallbacks(timeoutRunnable)
-+            stopRinging()
-+            WearCodecBridge.cancelIncomingPhoneRingNotification(this, ringId, dismissActivity = false)
-+
-+            val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
-+            val locked = km?.isKeyguardLocked == true
-+
-+            if (!locked) {
-+                // Device is already unlocked: open Flutter voice sheet directly so it plays and auto-arms mic.
-+                openMainVoiceSheet(playAudioInFlutter = true)
-+                return
-+            }
-+
-+            // Device is locked: stay on this lock-screen call UI, ack the ring, and play audio aloud immediately!
-+            statusBadge?.text = "CONNECTED · SPEAKING"
-+            statusBadge?.setTextColor(Color.parseColor("#22C55E"))
-+            primaryButton?.text = "Reply"
-+            setButtonColor(primaryButton, "#2563EB")
-+            secondaryButton?.text = "Hang up"
-+            if (callMessage.isNotBlank()) {
-+                messageView?.text = callMessage
-+            }
-+
-+            ioExecutor.execute {
-+                WearCodecBridge.ackRingFromPhoneSync(applicationContext, ringId, dismissed = false)
-+                if (audioUrl.isNotEmpty()) {
-+                    val downloaded = WearCodecBridge.downloadRingAudioForPhone(
-+                        applicationContext,
-+                        ringId,
-+                        audioUrl,
-+                        audioContentType,
-+                    )
-+                    if (downloaded != null && downloaded.length() > 0L && !finishedCall) {
-+                        audioTempFile = downloaded
-+                        mainHandler.post { playDownloadedAudio(downloaded) }
-+                    } else {
-+                        mainHandler.post {
-+                            if (!finishedCall) {
-+                                statusBadge?.text = "CONNECTED · TAP REPLY TO TALK"
-+                            }
-+                        }
-+                    }
-+                } else {
-+                    mainHandler.post {
-+                        if (!finishedCall) {
-+                            statusBadge?.text = "CONNECTED · TAP REPLY TO TALK"
-+                        }
-+                    }
-+                }
-+            }
-+            return
-+        }
-+
-+        // Already answered on lock screen -> user tapped Reply to talk back in Flutter Voice Sheet.
-+        stopAudioPlayback()
 +        val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
 +        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && km != null && km.isKeyguardLocked) {
++            statusBadge?.text = "UNLOCK TO CONNECT"
++            statusBadge?.setTextColor(Color.parseColor("#22C55E"))
++            primaryButton?.text = "Connecting..."
 +            km.requestDismissKeyguard(
 +                this,
 +                object : KeyguardManager.KeyguardDismissCallback() {
 +                    override fun onDismissSucceeded() {
-+                        openMainVoiceSheet(playAudioInFlutter = false)
++                        openMainVoiceSheet()
 +                    }
 +
 +                    override fun onDismissCancelled() {
-+                        // Stay on call screen if user cancelled unlock.
++                        answering = false
++                        statusBadge?.text = "TAP ANSWER TO CONNECT"
++                        primaryButton?.text = "Answer"
 +                    }
 +
 +                    override fun onDismissError() {
-+                        openMainVoiceSheet(playAudioInFlutter = false)
++                        openMainVoiceSheet()
 +                    }
 +                },
 +            )
-+        } else {
-+            openMainVoiceSheet(playAudioInFlutter = false)
++            return
 +        }
++
++        openMainVoiceSheet()
 +    }
 +
-+    private fun playDownloadedAudio(file: File) {
-+        if (finishedCall) return
-+        stopAudioPlayback()
-+        try {
-+            val mp = MediaPlayer().apply {
-+                setAudioAttributes(
-+                    AudioAttributes.Builder()
-+                        .setUsage(AudioAttributes.USAGE_MEDIA)
-+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-+                        .build(),
-+                )
-+                setDataSource(file.absolutePath)
-+                setOnCompletionListener {
-+                    mainHandler.post {
-+                        if (!finishedCall) {
-+                            statusBadge?.text = "CONNECTED · TAP REPLY TO TALK"
-+                        }
-+                    }
-+                }
-+                setOnErrorListener { _, what, extra ->
-+                    Log.w(TAG, "Incoming call audio playback error ($what/$extra)")
-+                    mainHandler.post {
-+                        if (!finishedCall) {
-+                            statusBadge?.text = "CONNECTED · TAP REPLY TO TALK"
-+                        }
-+                    }
-+                    true
-+                }
-+                prepare()
-+                start()
-+            }
-+            mediaPlayer = mp
-+        } catch (t: Throwable) {
-+            Log.w(TAG, "Failed playing incoming call audio: ${t.message}")
-+            statusBadge?.text = "CONNECTED · TAP REPLY TO TALK"
-+        }
-+    }
-+
-+    private fun openMainVoiceSheet(playAudioInFlutter: Boolean) {
++    private fun openMainVoiceSheet() {
 +        if (finishedCall) return
 +        finishedCall = true
 +        stopRinging()
-+        stopAudioPlayback()
-+        val payloadJson = if (playAudioInFlutter) {
-+            ringJson
-+        } else {
-+            // Strip audio_url so Flutter opens voice mode ready to listen instead of re-playing audio.
-+            runCatching {
-+                JSONObject(ringJson).apply { remove("audio_url") }.toString()
-+            }.getOrDefault(ringJson)
-+        }
++        // Pre-stage the ring in WearCompanionPlugin so even if MainActivity's Intent
++        // races with Activity/FlutterEngine recreation, Flutter always receives it.
++        WearCompanionPlugin.deliverIncomingRing(ringJson)
 +        val launch = Intent(this, com.friend.ios.MainActivity::class.java).apply {
 +            addFlags(
 +                Intent.FLAG_ACTIVITY_NEW_TASK or
 +                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
 +                    Intent.FLAG_ACTIVITY_CLEAR_TOP,
 +            )
-+            putExtra(WearCodecBridge.EXTRA_INCOMING_RING_JSON, payloadJson)
++            putExtra(WearCodecBridge.EXTRA_INCOMING_RING_JSON, ringJson)
 +            putExtra(WearCodecBridge.EXTRA_INCOMING_RING_ID, ringId)
 +        }
 +        startActivity(launch)
 +        finish()
 +    }
 +
-+    private fun onLaterOrHangupTapped() {
++    private fun onLaterTapped() {
 +        if (finishedCall) return
 +        finishedCall = true
 +        mainHandler.removeCallbacks(timeoutRunnable)
 +        stopRinging()
-+        stopAudioPlayback()
 +        WearCodecBridge.cancelIncomingPhoneRingNotification(this, ringId, dismissActivity = false)
-+        if (!answered) {
-+            WearCodecBridge.dismissRingFromPhone(applicationContext, ringId)
-+        }
++        WearCodecBridge.dismissRingFromPhone(applicationContext, ringId)
 +        finish()
 +    }
 +
@@ -612,7 +474,6 @@ index 00000000..06ca3053
 +            activity.runOnUiThread {
 +                activity.finishedCall = true
 +                activity.stopRinging()
-+                activity.stopAudioPlayback()
 +                activity.finish()
 +            }
 +        }
@@ -620,7 +481,7 @@ index 00000000..06ca3053
 +}
 diff --git a/app/android/app/src/main/kotlin/com/friend/ios/wear/PhoneCallActionReceiver.kt b/app/android/app/src/main/kotlin/com/friend/ios/wear/PhoneCallActionReceiver.kt
 new file mode 100644
-index 00000000..a4c9820a
+index 0000000000..a4c9820ab3
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/com/friend/ios/wear/PhoneCallActionReceiver.kt
 @@ -0,0 +1,26 @@
@@ -652,7 +513,7 @@ index 00000000..a4c9820a
 +}
 diff --git a/app/android/app/src/main/kotlin/com/friend/ios/wear/ProactiveRingListenerService.kt b/app/android/app/src/main/kotlin/com/friend/ios/wear/ProactiveRingListenerService.kt
 new file mode 100644
-index 00000000..22fe8766
+index 0000000000..22fe87660d
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/com/friend/ios/wear/ProactiveRingListenerService.kt
 @@ -0,0 +1,312 @@
@@ -969,7 +830,7 @@ index 00000000..22fe8766
 +    }
 +}
 diff --git a/app/android/app/src/main/kotlin/com/friend/ios/wear/WearBridgeStore.kt b/app/android/app/src/main/kotlin/com/friend/ios/wear/WearBridgeStore.kt
-index e3b20a17..d93f40fb 100644
+index e3b20a173d..d93f40fbc4 100644
 --- a/app/android/app/src/main/kotlin/com/friend/ios/wear/WearBridgeStore.kt
 +++ b/app/android/app/src/main/kotlin/com/friend/ios/wear/WearBridgeStore.kt
 @@ -264,6 +264,14 @@ object WearBridgeStore {
@@ -988,7 +849,7 @@ index e3b20a17..d93f40fb 100644
          context: Context,
          baseUrl: String,
 diff --git a/app/android/app/src/main/kotlin/com/friend/ios/wear/WearCodecBridge.kt b/app/android/app/src/main/kotlin/com/friend/ios/wear/WearCodecBridge.kt
-index 6dbc40e0..64ccab72 100644
+index 6dbc40e0b1..43b29dea91 100644
 --- a/app/android/app/src/main/kotlin/com/friend/ios/wear/WearCodecBridge.kt
 +++ b/app/android/app/src/main/kotlin/com/friend/ios/wear/WearCodecBridge.kt
 @@ -1,11 +1,15 @@
@@ -1107,7 +968,7 @@ index 6dbc40e0..64ccab72 100644
              val cached = getRingMeta(ringId)
              val agentId = parsed.optString("agentId", "").trim().ifEmpty { cached?.agentId.orEmpty() }
              val audioUrl = parsed.optString("audioUrl", "").trim().ifEmpty { cached?.audioUrl.orEmpty() }
-@@ -635,6 +663,184 @@ object WearCodecBridge {
+@@ -635,6 +663,163 @@ object WearCodecBridge {
          }
      }
  
@@ -1120,27 +981,6 @@ index 6dbc40e0..64ccab72 100644
 +            NotificationManagerCompat.from(context.applicationContext).cancel(ringId.hashCode())
 +        } catch (_: Throwable) {
 +        }
-+    }
-+
-+    fun ackRingFromPhoneSync(context: Context, ringId: String, dismissed: Boolean = false) {
-+        if (!VALID_ID_REGEX.matches(ringId)) return
-+        val status = if (dismissed) "dismissed" else "acked"
-+        executePostJson(
-+            context.applicationContext,
-+            "v1/agent-rings/$ringId/ack",
-+            JSONObject().put("status", status).toString(),
-+        )
-+    }
-+
-+    fun downloadRingAudioForPhone(
-+        context: Context,
-+        ringId: String,
-+        audioUrl: String,
-+        audioContentType: String,
-+    ): File? {
-+        if (!VALID_ID_REGEX.matches(ringId) || audioUrl.isBlank()) return null
-+        val ext = if (audioContentType.lowercase().contains("wav")) "wav" else "mp3"
-+        return downloadReplyAudio(context.applicationContext, "phone_ring_$ringId", audioUrl, ext)
 +    }
 +
 +    fun dismissRingFromPhone(context: Context, ringId: String, onDone: (() -> Unit)? = null) {
@@ -1293,7 +1133,7 @@ index 6dbc40e0..64ccab72 100644
          context: Context,
          ringId: String,
 diff --git a/app/android/app/src/main/kotlin/com/friend/ios/wear/WearCompanionPlugin.kt b/app/android/app/src/main/kotlin/com/friend/ios/wear/WearCompanionPlugin.kt
-index b988b1c1..c12d80ed 100644
+index b988b1c11e..6f4bb544a7 100644
 --- a/app/android/app/src/main/kotlin/com/friend/ios/wear/WearCompanionPlugin.kt
 +++ b/app/android/app/src/main/kotlin/com/friend/ios/wear/WearCompanionPlugin.kt
 @@ -79,14 +79,20 @@ class WearCompanionPlugin private constructor(
@@ -1317,7 +1157,7 @@ index b988b1c1..c12d80ed 100644
                  result.success(true)
              }
              else -> result.notImplemented()
-@@ -165,6 +171,27 @@ class WearCompanionPlugin private constructor(
+@@ -165,6 +171,28 @@ class WearCompanionPlugin private constructor(
          private const val METHOD_CHANNEL = "com.omi/wear_companion"
          private const val EVENT_CHANNEL = "com.omi/wear_companion/events"
  
@@ -1328,6 +1168,7 @@ index b988b1c1..c12d80ed 100644
 +            val trimmed = ringJson.trim()
 +            if (trimmed.isEmpty()) return
 +            pendingIncomingRingJson = trimmed
++            Log.i(TAG, "Staging incoming ring for Flutter delivery")
 +            WearBridgeStore.emitEvent(
 +                mapOf(
 +                    "type" to "incoming_ring",
@@ -1346,10 +1187,10 @@ index b988b1c1..c12d80ed 100644
              val plugin = WearCompanionPlugin(context.applicationContext)
              val messenger = flutterEngine.dartExecutor.binaryMessenger
 diff --git a/app/lib/core/app_shell.dart b/app/lib/core/app_shell.dart
-index 1d46bc49..dab7a9f5 100644
+index 1d46bc49fb..112687c7ca 100644
 --- a/app/lib/core/app_shell.dart
 +++ b/app/lib/core/app_shell.dart
-@@ -5,13 +5,16 @@ import 'package:flutter/material.dart';
+@@ -5,13 +5,17 @@ import 'package:flutter/material.dart';
  import 'package:app_links/app_links.dart';
  import 'package:provider/provider.dart';
  
@@ -1359,6 +1200,7 @@ index 1d46bc49..dab7a9f5 100644
  import 'package:omi/backend/http/api/account_deletion.dart';
  import 'package:omi/backend/http/api_result.dart';
 +import 'package:omi/backend/schema/external_agent.dart';
++import 'package:omi/env/env.dart';
  import 'package:omi/mobile/mobile_app.dart';
  import 'package:omi/pages/action_items/widgets/accept_shared_tasks_sheet.dart';
  import 'package:omi/pages/apps/app_detail/app_detail.dart';
@@ -1366,7 +1208,7 @@ index 1d46bc49..dab7a9f5 100644
  import 'package:omi/pages/settings/asana_settings_page.dart';
  import 'package:omi/pages/settings/clickup_settings_page.dart';
  import 'package:omi/pages/settings/usage_page.dart';
-@@ -21,6 +24,7 @@ import 'package:omi/pages/settings/wrapped_2025_page.dart';
+@@ -21,6 +25,7 @@ import 'package:omi/pages/settings/wrapped_2025_page.dart';
  import 'package:omi/providers/action_items_provider.dart';
  import 'package:omi/providers/app_provider.dart';
  import 'package:omi/providers/auth_provider.dart';
@@ -1374,7 +1216,7 @@ index 1d46bc49..dab7a9f5 100644
  import 'package:omi/providers/home_provider.dart';
  import 'package:omi/providers/integration_provider.dart';
  import 'package:omi/providers/message_provider.dart';
-@@ -28,6 +32,7 @@ import 'package:omi/providers/people_provider.dart';
+@@ -28,6 +33,7 @@ import 'package:omi/providers/people_provider.dart';
  import 'package:omi/providers/task_integration_provider.dart';
  import 'package:omi/providers/usage_provider.dart';
  import 'package:omi/providers/user_provider.dart';
@@ -1382,18 +1224,41 @@ index 1d46bc49..dab7a9f5 100644
  import 'package:omi/services/devices/models.dart';
  import 'package:omi/services/devices/transports/native_ble_transport.dart';
  import 'package:omi/services/external_haptic_trigger.dart';
-@@ -53,7 +58,49 @@ class AppShell extends StatefulWidget {
- class _AppShellState extends State<AppShell> {
+@@ -50,10 +56,71 @@ class AppShell extends StatefulWidget {
+   State<AppShell> createState() => _AppShellState();
+ }
+ 
+-class _AppShellState extends State<AppShell> {
++class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
    late AppLinks _appLinks;
    StreamSubscription<Uri>? _linkSubscription;
 +  StreamSubscription<ExternalAgentRing>? _incomingRingSub;
++  final Set<String> _handledRingIds = <String>{};
 +  String? _activeHandledRingId;
    Future<void>? _subscriptionReady;
 +
++  Future<void> _consumePendingIncomingRing() async {
++    if (!mounted) return;
++    final pendingRing = await context.read<WearDeviceProvider>().consumePendingIncomingRing();
++    if (pendingRing != null && mounted) {
++      unawaited(_openAnsweredIncomingRing(pendingRing));
++    }
++  }
++
 +  Future<void> _openAnsweredIncomingRing(ExternalAgentRing ring) async {
-+    if (!mounted || ring.id.isEmpty || _activeHandledRingId == ring.id) return;
++    if (!mounted || ring.id.isEmpty) return;
++    if (_activeHandledRingId == ring.id || _handledRingIds.contains(ring.id)) return;
++    if (!context.read<AuthenticationProvider>().isSignedIn()) return;
++    if (Env.selfhostedAuth && (Env.apiBaseUrl ?? '').trim().isEmpty) return;
 +    _activeHandledRingId = ring.id;
++    _handledRingIds.add(ring.id);
++    if (_handledRingIds.length > 50) {
++      _handledRingIds.remove(_handledRingIds.first);
++    }
++    // Clear the native staging slot once Flutter accepts the ring so remounts do not replay it.
++    unawaited(context.read<WearDeviceProvider>().consumePendingIncomingRing());
 +    try {
++      Logger.debug('[AppShell] Opening answered incoming ring ${ring.id} for agent ${ring.agentId}');
 +      final extAgents = context.read<ExternalAgentsProvider>();
 +      if (!extAgents.hasLoaded) {
 +        try {
@@ -1415,8 +1280,8 @@ index 1d46bc49..dab7a9f5 100644
 +            adapter: ExternalAgentAdapter.remindAgent,
 +            endpointUrl: '',
 +          );
-+      final navContext = globalNavigatorKey.currentContext;
-+      if (navContext == null || !navContext.mounted) return;
++      final navContext = globalNavigatorKey.currentContext ?? context;
++      if (!navContext.mounted) return;
 +      await showExternalAgentVoiceSheet(
 +        navContext,
 +        agent: agent,
@@ -1432,32 +1297,50 @@ index 1d46bc49..dab7a9f5 100644
    Future<void> initDeepLinks() async {
      _appLinks = AppLinks();
  
-@@ -414,6 +461,15 @@ class _AppShellState extends State<AppShell> {
+@@ -408,16 +475,31 @@ class _AppShellState extends State<AppShell> {
+   @override
+   void initState() {
+     super.initState();
++    WidgetsBinding.instance.addObserver(this);
+     WidgetsBinding.instance.addPostFrameCallback((_) async {
++      if (!mounted) return;
++      final wear = context.read<WearDeviceProvider>();
++      _incomingRingSub?.cancel();
++      _incomingRingSub = wear.incomingRingStream.listen((ring) {
++        unawaited(_openAnsweredIncomingRing(ring));
++      });
+       final ready = await _initializeProviders();
+       // Start deep link handling AFTER providers are ready,
        // so getInitialLink() doesn't race against cache loading (#4763)
        if (mounted && ready) {
          initDeepLinks();
-+        final wear = context.read<WearDeviceProvider>();
-+        _incomingRingSub?.cancel();
-+        _incomingRingSub = wear.incomingRingStream.listen((ring) {
-+          unawaited(_openAnsweredIncomingRing(ring));
-+        });
-+        final pendingRing = await wear.consumePendingIncomingRing();
-+        if (pendingRing != null && mounted) {
-+          unawaited(_openAnsweredIncomingRing(pendingRing));
-+        }
++        await _consumePendingIncomingRing();
        }
      });
    }
-@@ -464,6 +520,7 @@ class _AppShellState extends State<AppShell> {
+ 
++  @override
++  void didChangeAppLifecycleState(AppLifecycleState state) {
++    if (state == AppLifecycleState.resumed) {
++      unawaited(_consumePendingIncomingRing());
++    }
++  }
++
+   Future<bool> _initializeProviders() async {
+     if (!mounted) return false;
+     final isSignedIn = context.read<AuthenticationProvider>().isSignedIn();
+@@ -463,7 +545,9 @@ class _AppShellState extends State<AppShell> {
+ 
    @override
    void dispose() {
++    WidgetsBinding.instance.removeObserver(this);
      _linkSubscription?.cancel();
 +    _incomingRingSub?.cancel();
      super.dispose();
    }
  
 diff --git a/app/lib/pages/chat/external_agent_voice_sheet.dart b/app/lib/pages/chat/external_agent_voice_sheet.dart
-index da5836a5..8be88e9f 100644
+index da5836a520..b0a8bcf4de 100644
 --- a/app/lib/pages/chat/external_agent_voice_sheet.dart
 +++ b/app/lib/pages/chat/external_agent_voice_sheet.dart
 @@ -125,6 +125,7 @@ Future<void> showExternalAgentVoiceSheet(
@@ -1493,12 +1376,15 @@ index da5836a5..8be88e9f 100644
    final IMicRecorderService? micOverride;
    final VoiceTurnStreamRunner? voiceTurnRunner;
    final VoiceAudioFetcher? audioFetcher;
-@@ -211,6 +216,19 @@ class _ExternalAgentVoiceSheetState extends State<ExternalAgentVoiceSheet> {
+@@ -211,6 +216,22 @@ class _ExternalAgentVoiceSheetState extends State<ExternalAgentVoiceSheet> {
      } catch (_) {
        _inputMode = PhoneVoiceInputMode.handsFreeVad;
      }
 +    final incoming = widget.initialIncomingRing;
 +    if (incoming != null) {
++      // Answering an incoming call always starts in two-way hands-free voice mode
++      // so the mic opens immediately after the agent's opening audio finishes.
++      _inputMode = PhoneVoiceInputMode.handsFreeVad;
 +      _seenRingIds.add(incoming.id);
 +      _chatSessionId = incoming.chatSessionId;
 +      _replyText = incoming.replyText ?? incoming.message;
@@ -1513,17 +1399,27 @@ index da5836a5..8be88e9f 100644
      _checkPendingCallbacksOnce();
      if (widget.autoStartOnOpen && _inputMode == PhoneVoiceInputMode.handsFreeVad) {
        WidgetsBinding.instance.addPostFrameCallback((_) {
-@@ -575,6 +593,8 @@ class _ExternalAgentVoiceSheetState extends State<ExternalAgentVoiceSheet> {
+@@ -575,6 +596,10 @@ class _ExternalAgentVoiceSheetState extends State<ExternalAgentVoiceSheet> {
      });
      if (ring.audioUrl != null && ring.audioUrl!.isNotEmpty) {
        await _fetchAndPlayAudio(ring.audioUrl!, ring.audioContentType ?? 'audio/mpeg');
++    } else if (_callActive && _inputMode == PhoneVoiceInputMode.handsFreeVad) {
++      await _startListening(fromAutoRearm: true);
 +    } else {
 +      _scheduleAutoRearmIfNeeded();
      }
    }
  
+@@ -604,6 +629,7 @@ class _ExternalAgentVoiceSheetState extends State<ExternalAgentVoiceSheet> {
+           _state = _VoiceSessionState.idle;
+           if (_statusText == 'Speaking...') _statusText = '';
+         });
++        _scheduleAutoRearmIfNeeded();
+       }
+     }
+   }
 diff --git a/app/lib/providers/wear_device_provider.dart b/app/lib/providers/wear_device_provider.dart
-index a0eb0c54..090ded6d 100644
+index a0eb0c545a..090ded6d41 100644
 --- a/app/lib/providers/wear_device_provider.dart
 +++ b/app/lib/providers/wear_device_provider.dart
 @@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
@@ -1605,7 +1501,7 @@ index a0eb0c54..090ded6d 100644
    }
  }
 diff --git a/app/test/widgets/external_agent_voice_test.dart b/app/test/widgets/external_agent_voice_test.dart
-index d47e400d..c3bba195 100644
+index d47e400d87..0fdcc41d8d 100644
 --- a/app/test/widgets/external_agent_voice_test.dart
 +++ b/app/test/widgets/external_agent_voice_test.dart
 @@ -220,6 +220,50 @@ void main() {
@@ -1659,3 +1555,46 @@ index d47e400d..c3bba195 100644
    test('ExternalAgentsApi.resolveSafeVoiceAudioUrl blocks cross-origin and invalid paths', () {
      expect(
        ExternalAgentsApi.resolveSafeVoiceAudioUrl(
+@@ -295,4 +339,42 @@ void main() {
+     expect(mic.stopCount, 1);
+     expect(sentTurns, 1);
+   });
++
++  testWidgets('ExternalAgentVoiceSheet still arms mic for 2-way call when incoming ring audio fails', (tester) async {
++    final mic = _FakeMicRecorder();
++    String? ackedId;
++
++    await tester.pumpWidget(
++      MaterialApp(
++        home: Scaffold(
++          body: ExternalAgentVoiceSheet(
++            agent: gaia,
++            autoStartOnOpen: false,
++            micOverride: mic,
++            initialIncomingRing: const ExternalAgentRing(
++              id: 'ring_call_err',
++              agentId: 'agent_gaia',
++              agentName: 'Gaia',
++              reason: 'callback_ready',
++              title: 'Quick check-in',
++              message: 'Checking in on your calendar.',
++              audioUrl: '/v1/external-agents/agent_gaia/voice-audio/expired',
++              audioContentType: 'audio/mpeg',
++              replyText: 'Checking in on your calendar.',
++            ),
++            audioFetcher: (_) async => throw const ExternalAgentApiException('Audio expired', statusCode: 404),
++            ringAckCallback: (id, {bool dismiss = false}) async {
++              ackedId = id;
++            },
++          ),
++        ),
++      ),
++    );
++    await tester.pump();
++    await tester.pump(const Duration(milliseconds: 500));
++
++    expect(ackedId, 'ring_call_err');
++    expect(find.text('Checking in on your calendar.'), findsOneWidget);
++    expect(mic.started, isTrue);
++  });
+ }
