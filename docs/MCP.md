@@ -44,6 +44,7 @@ Create a separate API key for each agent in **Settings -> Developer -> MCP** (or
 | `goals.read` | `get_goals` | Read-only |
 | `chat.read` | `get_chat_messages` | Read-only |
 | `screen_activity.read` | `get_screen_activity` | Read-only |
+| `agents.notify` | `POST /v1/external-agents/{id}/ring`, `POST /v1/external-agents/{id}/approval-requests` | Opt-in proactive watch ring & external approval creation (excluded from `Read-only` and `Triage` presets) |
 
 Legacy umbrella scopes (`memories.write`, `action_items.write`) remain supported and expand to their granular `.create`, `.update`, and `.delete` equivalents for backward compatibility with existing OAuth clients and keys.
 
@@ -159,5 +160,5 @@ When a key invokes a mutating tool whose scope is listed in `approval_required_s
 2. It enqueues a pending proposal in the server-side approval queue (`GET /v1/approvals`) with the exact proposed action and `would_apply` preview, and triggers a proactive watch ring.
 3. The MCP tool returns `{"approval_required": true, "approval_id": "...", "status": "pending", "scope": "...", "expires_at": "...", "would_apply": {...}}`.
 4. The agent can poll `GET /v1/approvals/{approval_id}` using its MCP key to observe `pending`, `approved`, `denied`, or `expired`.
-5. Only the user (via user JWT in the Android phone app **Approvals** sheet, on the Wear OS watch **Allow once** / **Deny** card, or directly via `POST /v1/approvals/{approval_id}/decision`) can resolve pending approvals. `allow_once` executes the validated mutation atomically once (guarded by a Redis lock when available); replays return `409 Conflict`, expired items return `410 Gone`, and `"always"` is rejected (`422`).
+5. Only the user (via user JWT in the Android phone app **Approvals** sheet, on the Wear OS watch **Allow once** / **Deny** card, or directly via `POST /v1/approvals/{approval_id}/decision`) can resolve pending approvals. `allow_once` re-verifies the MCP key is still active with the required scope and executes the validated mutation atomically once; replays return `409 Conflict`, expired items return `410 Gone`, and `"always"` is rejected (`422`). Direct REST MCP mutation routes (`/v1/mcp/memories`, `/v1/mcp/action-items`, `/v1/mcp/people/*`) also reject scopes listed in `approval_required_scopes` with `403` so callers cannot bypass approval gating.
 6. Proactive watch rings (`POST /v1/external-agents/{agent_id}/ring`) and agent-initiated approval requests (`POST /v1/external-agents/{agent_id}/approval-requests`) require either a user JWT or an MCP API key explicitly granted the opt-in `agents.notify` scope (excluded from `Read-only` and `Triage` presets) and are rate-limited (`30/min` by default).

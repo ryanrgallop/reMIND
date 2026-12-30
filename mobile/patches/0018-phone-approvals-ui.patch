@@ -498,10 +498,10 @@ index 7a20838..6729387 100644
                    final wear = ctx.watch<WearDeviceProvider>();
 diff --git a/app/lib/providers/approvals_provider.dart b/app/lib/providers/approvals_provider.dart
 new file mode 100644
-index 0000000..b89c832
+index 0000000..499673f
 --- /dev/null
 +++ b/app/lib/providers/approvals_provider.dart
-@@ -0,0 +1,277 @@
+@@ -0,0 +1,308 @@
 +import 'dart:async';
 +
 +import 'package:flutter/widgets.dart';
@@ -592,6 +592,8 @@ index 0000000..b89c832
 +  bool isSubmitting(String approvalId) => _submittingIds.contains(approvalId);
 +
 +  int _sessionGeneration = 0;
++  DateTime? _lastPendingFailureAt;
++  static const Duration _autoRetryCooldown = Duration(seconds: 30);
 +  DateTime get now => _clock();
 +
 +  bool get _canAutoLoad {
@@ -601,10 +603,24 @@ index 0000000..b89c832
 +    return _isSignedIn();
 +  }
 +
++  void clearError() {
++    if (_error == null) return;
++    _error = null;
++    notifyListeners();
++  }
++
 +  void scheduleEnsureLoaded() {
 +    if (_hasLoadedPending || _isLoadingPending || !_canAutoLoad) return;
++    final lastFail = _lastPendingFailureAt;
++    if (lastFail != null && _clock().difference(lastFail) < _autoRetryCooldown) {
++      return;
++    }
 +    scheduleMicrotask(() {
 +      if (!_hasLoadedPending && !_isLoadingPending && _canAutoLoad) {
++        final recentFail = _lastPendingFailureAt;
++        if (recentFail != null && _clock().difference(recentFail) < _autoRetryCooldown) {
++          return;
++        }
 +        unawaited(fetchPending(silent: true));
 +      }
 +    });
@@ -614,6 +630,7 @@ index 0000000..b89c832
 +    if (_isLoadingPending) return;
 +    final generation = _sessionGeneration;
 +    _isLoadingPending = true;
++    var shouldNotify = !silent;
 +    if (!silent) {
 +      _error = null;
 +      notifyListeners();
@@ -624,17 +641,23 @@ index 0000000..b89c832
 +      if (generation != _sessionGeneration) return;
 +      _pending = fetched.where((item) => item.isPending).toList();
 +      _hasLoadedPending = true;
++      _lastPendingFailureAt = null;
 +      _error = null;
++      shouldNotify = true;
 +    } catch (e) {
 +      if (generation != _sessionGeneration) return;
 +      Logger.warning('Pending approvals failed to load: $e');
++      _lastPendingFailureAt = _clock();
 +      if (!silent) {
 +        _error = e.toString();
++        shouldNotify = true;
 +      }
 +    } finally {
 +      if (generation == _sessionGeneration) {
 +        _isLoadingPending = false;
-+        notifyListeners();
++        if (shouldNotify) {
++          notifyListeners();
++        }
 +      }
 +    }
 +  }
@@ -643,6 +666,7 @@ index 0000000..b89c832
 +    if (_isLoadingHistory) return;
 +    final generation = _sessionGeneration;
 +    _isLoadingHistory = true;
++    var shouldNotify = !silent;
 +    if (!silent) {
 +      _error = null;
 +      notifyListeners();
@@ -655,17 +679,23 @@ index 0000000..b89c832
 +      _history = fetched.where((item) => !item.isPending).toList();
 +      _hasLoadedPending = true;
 +      _hasLoadedHistory = true;
++      _lastPendingFailureAt = null;
 +      _error = null;
++      shouldNotify = true;
 +    } catch (e) {
 +      if (generation != _sessionGeneration) return;
 +      Logger.warning('Approvals history failed to load: $e');
++      _lastPendingFailureAt = _clock();
 +      if (!silent) {
 +        _error = e.toString();
++        shouldNotify = true;
 +      }
 +    } finally {
 +      if (generation == _sessionGeneration) {
 +        _isLoadingHistory = false;
-+        notifyListeners();
++        if (shouldNotify) {
++          notifyListeners();
++        }
 +      }
 +    }
 +  }
@@ -752,6 +782,7 @@ index 0000000..b89c832
 +
 +  void clearUserData() {
 +    _sessionGeneration += 1;
++    _lastPendingFailureAt = null;
 +    _pending = [];
 +    _history = [];
 +    _isLoadingPending = false;
@@ -781,10 +812,10 @@ index 0000000..b89c832
 +}
 diff --git a/app/lib/ui/selfhost/approvals_sheet.dart b/app/lib/ui/selfhost/approvals_sheet.dart
 new file mode 100644
-index 0000000..ba30cd7
+index 0000000..a13976c
 --- /dev/null
 +++ b/app/lib/ui/selfhost/approvals_sheet.dart
-@@ -0,0 +1,769 @@
+@@ -0,0 +1,770 @@
 +import 'dart:async';
 +import 'dart:convert';
 +
@@ -847,7 +878,8 @@ index 0000000..ba30cd7
 +    super.initState();
 +    WidgetsBinding.instance.addPostFrameCallback((_) {
 +      if (!mounted) return;
-+      unawaited(context.read<ApprovalsProvider>().fetchAll(silent: true));
++      final provider = context.read<ApprovalsProvider>();
++      unawaited(provider.fetchAll(silent: provider.hasLoadedHistory));
 +    });
 +    final interval = widget.pollInterval;
 +    if (interval != null && interval > Duration.zero) {
@@ -1030,7 +1062,7 @@ index 0000000..ba30cd7
 +                    child: _StatusBanner(
 +                      text: provider.error!,
 +                      tone: _BannerTone.error,
-+                      onDismiss: () => setState(() => _bannerText = null),
++                      onDismiss: provider.clearError,
 +                    ),
 +                  ),
 +                Flexible(
@@ -1576,10 +1608,10 @@ index 8701de1..f3f98cf 100644
    unawaited(HomeWidgetsService.instance.clear());
 diff --git a/app/test/unit/approvals_provider_test.dart b/app/test/unit/approvals_provider_test.dart
 new file mode 100644
-index 0000000..8f162c8
+index 0000000..adab942
 --- /dev/null
 +++ b/app/test/unit/approvals_provider_test.dart
-@@ -0,0 +1,161 @@
+@@ -0,0 +1,194 @@
 +import 'package:flutter_test/flutter_test.dart';
 +
 +import 'package:omi/backend/http/api/approvals.dart';
@@ -1740,13 +1772,46 @@ index 0000000..8f162c8
 +    expect(provider.historyApprovals, isEmpty);
 +    expect(provider.hasLoadedPending, isFalse);
 +  });
++
++  test('ApprovalsProvider scheduleEnsureLoaded backs off on offline failure without notify loop', () async {
++    var calls = 0;
++    var notifications = 0;
++    var currentTime = DateTime.utc(2026, 12, 29, 12, 0, 0);
++
++    final provider = ApprovalsProvider(
++      isSignedIn: () => true,
++      clock: () => currentTime,
++      listApprovals: ({ApprovalStatus? status, int limit = 50}) async {
++        calls += 1;
++        throw const ApprovalApiException('Could not reach server');
++      },
++    );
++    provider.addListener(() => notifications += 1);
++
++    provider.scheduleEnsureLoaded();
++    await Future<void>.delayed(Duration.zero);
++    expect(calls, 1);
++    expect(notifications, 0);
++
++    // Repeated calls during cooldown must NOT fire additional fetches.
++    provider.scheduleEnsureLoaded();
++    provider.scheduleEnsureLoaded();
++    await Future<void>.delayed(Duration.zero);
++    expect(calls, 1);
++
++    // After 30s cooldown elapses, auto-load may retry once.
++    currentTime = currentTime.add(const Duration(seconds: 31));
++    provider.scheduleEnsureLoaded();
++    await Future<void>.delayed(Duration.zero);
++    expect(calls, 2);
++  });
 +}
 diff --git a/app/test/widgets/approvals_ui_test.dart b/app/test/widgets/approvals_ui_test.dart
 new file mode 100644
-index 0000000..d4d01cb
+index 0000000..c47f78b
 --- /dev/null
 +++ b/app/test/widgets/approvals_ui_test.dart
-@@ -0,0 +1,224 @@
+@@ -0,0 +1,244 @@
 +import 'package:flutter/material.dart';
 +import 'package:flutter_test/flutter_test.dart';
 +import 'package:provider/provider.dart';
@@ -1969,5 +2034,25 @@ index 0000000..d4d01cb
 +    await tester.pumpAndSettle();
 +    expect(find.text('Confirm walkthrough'), findsOneWidget);
 +    expect(find.text('Approved · via watch'), findsOneWidget);
++  });
++
++  testWidgets('ApprovalsSheet surfaces offline error banner on initial load failure', (tester) async {
++    final provider = ApprovalsProvider(
++      isSignedIn: () => true,
++      listApprovals: ({ApprovalStatus? status, int limit = 50}) async {
++        throw const ApprovalApiException('Could not reach server');
++      },
++    );
++
++    await tester.pumpWidget(
++      _host(
++        approvalsProvider: provider,
++        child: const Scaffold(body: ApprovalsSheet(pollInterval: null)),
++      ),
++    );
++    await tester.pumpAndSettle();
++
++    expect(find.byKey(const ValueKey('approvals_status_banner')), findsOneWidget);
++    expect(find.text('Could not reach server'), findsOneWidget);
 +  });
 +}

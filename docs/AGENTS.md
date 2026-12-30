@@ -412,16 +412,20 @@ curl -fsS -X POST "http://127.0.0.1:8000/v1/external-agents/$AGENT_ID/voice-turn
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `ENCRYPTION_SECRET` | Required (>=32 bytes) | Master key used with HKDF-SHA256 to encrypt per-user `auth_header` secrets at rest |
-| `OMI_EXTERNAL_AGENTS_ALLOW_PRIVATE_NETS` | Auto (`true` when signup locked / single-user, `false` on open signup) | Permit external agents on RFC1918 LAN, tailnet, or `host.docker.internal` (cloud metadata, loopback, and internal Compose services stay blocked) |
+| `ENCRYPTION_SECRET` | Required (>=32 bytes) | Single master key used with HKDF-SHA256 to encrypt per-user `auth_header` secrets at rest (preserve across upgrades; rotating invalidates existing stored agent secrets) |
+| `OMI_EXTERNAL_AGENTS_ALLOW_PRIVATE_NETS` | Auto (`true` only when `OMI_AUTH_SINGLE_USER=true`, `false` otherwise) | Permit external agents on RFC1918 LAN, tailnet, or `host.docker.internal` (cloud metadata including Azure WireServer, loopback, non-canonical numeric IP hosts, and internal Compose services stay blocked) |
+| `OMI_EXTERNAL_AGENTS_ALLOW_LOOPBACK` | `false` | Opt-in loopback access (mainly for local integration tests) |
 | `EXTERNAL_AGENT_VOICE_FRONTDESK_ENABLED` | `false` | Opt-in fast LLM classifier (`live` vs immediate `delegate`) for `/voice-turn` |
-| `EXTERNAL_AGENT_VOICE_DETACH_SECONDS` | `6.0` | Pre-first-token wait window before detaching a slow voice turn to a background `callback_ready` ring |
+| `EXTERNAL_AGENT_VOICE_DETACH_SECONDS` | `6.0` | Pre-first-token wait window before detaching a slow voice turn to a background `callback_ready` ring (refreshed per streaming delta once text begins) |
 | `EXTERNAL_AGENT_DISCOVERY_TTL_SECONDS` | `60` | In-memory cache TTL for successful `GET /agent.json` manifests |
-| `EXTERNAL_AGENT_AVATAR_TTL_SECONDS` | `300` | In-memory cache TTL for proxied 240x240 PNG avatar thumbnails |
+| `EXTERNAL_AGENT_AVATAR_TTL_SECONDS` | `300` | In-memory cache TTL for proxied 240x240 PNG avatar thumbnails (HTTP redirects are not followed to prevent cross-origin SSRF/auth leakage) |
 | `EXTERNAL_AGENT_VOICE_AUDIO_TTL_SECONDS` | `300` | Disk-backed TTL for `/v1/external-agents/{agent_id}/voice-audio/{audio_id}` clips |
-| `EXTERNAL_AGENT_CALLBACK_AUDIO_TTL_SECONDS` | `1800` | Disk-backed TTL for pre-synthesized `callback_ready` audio clips (shared across workers, 128 MiB default budget) |
+| `EXTERNAL_AGENT_CALLBACK_AUDIO_TTL_SECONDS` | `1800` | Disk-backed TTL for pre-synthesized `callback_ready` audio clips (shared across workers, 128 MiB default budget via `EXTERNAL_AGENT_VOICE_AUDIO_MAX_BYTES`) |
+| `OMI_AGENT_NOTIFY_RATE_LIMIT_MAX` | `30` | Per-user sliding-window request cap for `/ring` and `/approval-requests` (window configured by `OMI_AGENT_NOTIFY_RATE_LIMIT_WINDOW_SECONDS`, default `60`) |
 | `OMI_TTS_SPEECH_URL` | Unset | Optional OpenAI-compatible `/v1/audio/speech` override for Steps 2 and 3 |
 | `TTS_EXTERNAL_URL` | Unset | External TTS base URL used when `TTS_MODE=external` (or `OMI_GEMINI_TTS_URL` is unset) |
 | `TTS_EXTERNAL_API_KEY` | Unset | Optional Bearer token sent to external `/v1/audio/speech` |
 | `TTS_EXTERNAL_MODEL` | `kokoro` | `model` field sent to external `/v1/audio/speech` |
 | `TTS_EXTERNAL_VOICE` | Unset | Global fallback voice for Step 3 when using an external `/v1/audio/speech` endpoint |
+
+> **Multi-tenant deployment note:** Outbound agent requests run DNS checks off the event loop and disable HTTP redirects (`follow_redirects=False`), but if you host an untrusted multi-user instance on a cloud VPC, pair application-level SSRF checks with an egress firewall / network policy to defend against DNS rebinding.

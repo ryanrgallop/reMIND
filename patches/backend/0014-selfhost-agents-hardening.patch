@@ -19,7 +19,7 @@ index 9ddf305..a74186a 100644
  }
  
 diff --git a/backend/database/approval_queue.py b/backend/database/approval_queue.py
-index 363a3de..29c9870 100644
+index 363a3de..99fcbba 100644
 --- a/backend/database/approval_queue.py
 +++ b/backend/database/approval_queue.py
 @@ -2,6 +2,7 @@ from __future__ import annotations
@@ -30,7 +30,7 @@ index 363a3de..29c9870 100644
  from typing import Any, Literal, Optional
  import uuid
  
-@@ -231,6 +232,39 @@ def list_approval_requests(
+@@ -231,6 +232,48 @@ def list_approval_requests(
      return records[: max(1, min(limit, 200))]
  
  
@@ -56,11 +56,20 @@ index 363a3de..29c9870 100644
 +    return None
 +
 +
++_RELEASE_LOCK_LUA = (
++    "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end"
++)
++
++
 +def _release_claim_redis_lock(handle: Optional[tuple[Any, str, str]]) -> None:
 +    if handle is None:
 +        return
 +    redis_client, lock_key, token = handle
 +    try:
++        eval_fn = getattr(redis_client, 'eval', None)
++        if callable(eval_fn):
++            eval_fn(_RELEASE_LOCK_LUA, 1, lock_key, token)
++            return
 +        if redis_client.get(lock_key) in (token, token.encode('utf-8')):
 +            redis_client.delete(lock_key)
 +    except Exception:
@@ -70,7 +79,7 @@ index 363a3de..29c9870 100644
  def claim_approval_decision(
      uid: str,
      approval_id: str,
-@@ -243,33 +277,37 @@ def claim_approval_decision(
+@@ -243,33 +286,37 @@ def claim_approval_decision(
  ) -> tuple[Optional[ApprovalRequestRecord], Optional[str]]:
      """Atomically claim a pending approval so allow_once can never execute twice."""
      current = now or datetime.now(timezone.utc)
@@ -135,7 +144,7 @@ index 363a3de..29c9870 100644
  
  
  def update_approval_outcome(
-@@ -410,3 +448,15 @@ def resolve_rings_for_approval(
+@@ -410,3 +457,15 @@ def resolve_rings_for_approval(
              col.document(doc_id).set({'status': status, 'acked_at': current}, merge=True)
              updated += 1
      return updated
@@ -171,6 +180,96 @@ index 009de41..916eb1c 100644
 +        except Exception:
 +            pass
 +    return deleted
+diff --git a/backend/dependencies.py b/backend/dependencies.py
+index 20b98c9..3d0ce54 100644
+--- a/backend/dependencies.py
++++ b/backend/dependencies.py
+@@ -173,9 +173,27 @@ async def get_mcp_api_key_auth(
+         scopes=user_data.get("scopes"),
+         app_id=user_data.get("app_id"),
+         key_id=user_data.get("key_id"),
++        approval_required_scopes=user_data.get("approval_required_scopes"),
+     )
+ 
+ 
++def _enforce_rest_mcp_approval_gate(
++    auth: "ApiKeyAuth",
++    required_scope: str,
++    *,
++    granular_scope: Optional[str] = None,
++) -> None:
++    approval_scopes = getattr(auth, "approval_required_scopes", None) or []
++    if not approval_scopes:
++        return
++    if has_mcp_scope(approval_scopes, required_scope, granular_scope=granular_scope):
++        effective = granular_scope or required_scope
++        raise HTTPException(
++            status_code=403,
++            detail=f"Scope '{effective}' requires user approval; invoke via hosted MCP tools/call (POST /v1/mcp)",
++        )
++
++
+ def require_mcp_scope(
+     required_scope: str,
+     *,
+@@ -192,6 +210,7 @@ def require_mcp_scope(
+     async def dependency(auth: "ApiKeyAuth" = Depends(get_mcp_api_key_auth)) -> str:
+         if not has_mcp_scope(auth.scopes, required_scope, granular_scope=granular_scope):
+             raise HTTPException(status_code=403, detail=f"Insufficient permissions. Required scope: {required_scope}")
++        _enforce_rest_mcp_approval_gate(auth, required_scope, granular_scope=granular_scope)
+         await _check_api_key_rate_limit_async(
+             prefix="mcp",
+             uid=auth.uid,
+@@ -251,6 +270,7 @@ async def get_mcp_memory_default_memory_write_context(
+     granular = _MEMORY_WRITE_GRANULAR_BY_METHOD.get(request.method.upper()) if request is not None else None
+     if not has_mcp_scope(auth.scopes, 'memories.write', granular_scope=granular):
+         raise HTTPException(status_code=403, detail="Insufficient permissions. Required scope: memories.write")
++    _enforce_rest_mcp_approval_gate(auth, 'memories.write', granular_scope=granular)
+     if not auth.app_id or not auth.key_id:
+         raise HTTPException(status_code=403, detail="Missing MCP API app/key identity for memory memory authorization")
+     await _check_api_key_rate_limit_async(
+@@ -278,11 +298,13 @@ class ApiKeyAuth:
+         scopes: Optional[List[str]],
+         app_id: Optional[str] = None,
+         key_id: Optional[str] = None,
++        approval_required_scopes: Optional[List[str]] = None,
+     ):
+         self.uid = uid
+         self.scopes = scopes
+         self.app_id = app_id
+         self.key_id = key_id
++        self.approval_required_scopes = list(approval_required_scopes or [])
+ 
+ 
+ async def get_api_key_auth(
+@@ -324,9 +346,27 @@ async def get_api_key_auth(
+         scopes=user_data.get("scopes"),
+         app_id=user_data.get("app_id"),
+         key_id=user_data.get("key_id"),
++        approval_required_scopes=user_data.get("approval_required_scopes"),
+     )
+ 
+ 
++def _enforce_rest_mcp_approval_gate(
++    auth: "ApiKeyAuth",
++    required_scope: str,
++    *,
++    granular_scope: Optional[str] = None,
++) -> None:
++    approval_scopes = getattr(auth, "approval_required_scopes", None) or []
++    if not approval_scopes:
++        return
++    if has_mcp_scope(approval_scopes, required_scope, granular_scope=granular_scope):
++        effective = granular_scope or required_scope
++        raise HTTPException(
++            status_code=403,
++            detail=f"Scope '{effective}' requires user approval; invoke via hosted MCP tools/call (POST /v1/mcp)",
++        )
++
++
+ # Scope-specific dependencies
+ def _log_dev_api_rate_limit_failure(
+     *,
 diff --git a/backend/models/approval_queue.py b/backend/models/approval_queue.py
 index 6332785..dd44dc3 100644
 --- a/backend/models/approval_queue.py
@@ -227,12 +326,13 @@ index c68511f..71bf40f 100644
      return url
 diff --git a/backend/models/external_agent_net_safety.py b/backend/models/external_agent_net_safety.py
 new file mode 100644
-index 0000000..2a47210
+index 0000000..8372739
 --- /dev/null
 +++ b/backend/models/external_agent_net_safety.py
-@@ -0,0 +1,168 @@
+@@ -0,0 +1,197 @@
 +from __future__ import annotations
 +
++import asyncio
 +import ipaddress
 +import os
 +import socket
@@ -280,7 +380,14 @@ index 0000000..2a47210
 +# RFC 6598 shared/CGNAT space (0x64400000/10) and cloud metadata (0x646464c8)
 +_CGNAT_NET = ipaddress.IPv4Network((0x64400000, 10))
 +_ALIBABA_META_IP = ipaddress.IPv4Address(0x646464C8)
++_AZURE_META_IP = ipaddress.IPv4Address('168.63.129.16')
 +_AWS_META_V6 = ipaddress.ip_address('fd00:ec2::254')
++_NAT64_WELL_KNOWN_NET = ipaddress.IPv6Network('64:ff9b::/96')
++_TRANSITION_V6_NETS = (
++    ipaddress.IPv6Network('64:ff9b:1::/48'),
++    ipaddress.IPv6Network('2002::/16'),
++    ipaddress.IPv6Network('2001::/32'),
++)
 +
 +
 +def allow_private_external_agent_nets() -> bool:
@@ -289,11 +396,8 @@ index 0000000..2a47210
 +        return True
 +    if raw in _FALSY:
 +        return False
-+    # Safe default: block LAN / host.docker.internal targets when open signup is active,
-+    # while allowing private/tailnet agents automatically on locked single-owner installs.
-+    allow_signup = os.getenv('OMI_AUTH_ALLOW_SIGNUP', 'true').strip().lower() in _TRUTHY
-+    single_user = os.getenv('OMI_AUTH_SINGLE_USER', 'false').strip().lower() in _TRUTHY
-+    return single_user or not allow_signup
++    # Safe default: auto-allow LAN / host.docker.internal only on explicit single-user installs.
++    return os.getenv('OMI_AUTH_SINGLE_USER', 'false').strip().lower() in _TRUTHY
 +
 +
 +def allow_loopback_external_agent_nets() -> bool:
@@ -314,13 +418,35 @@ index 0000000..2a47210
 +    return ip
 +
 +
++def _is_noncanonical_numeric_ipv4(host: str) -> bool:
++    if not host or ':' in host:
++        return False
++    try:
++        socket.inet_aton(host)
++        return True
++    except OSError:
++        return False
++
++
 +def check_outbound_ip(
 +    ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
 +    *,
 +    allow_private: bool,
 +    allow_loopback: bool,
 +) -> Optional[str]:
-+    if ip.is_link_local or ip == _ALIBABA_META_IP or ip == _AWS_META_V6:
++    if isinstance(ip, ipaddress.IPv6Address):
++        if ip in _NAT64_WELL_KNOWN_NET:
++            embedded = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
++            embedded_reason = check_outbound_ip(
++                embedded, allow_private=allow_private, allow_loopback=allow_loopback
++            )
++            if embedded_reason:
++                return embedded_reason
++            if not allow_private:
++                return 'targets a NAT64 IPv6 transition address'
++        if any(ip in net for net in _TRANSITION_V6_NETS) and not allow_private:
++            return 'targets an IPv6 transition network address'
++    if ip.is_link_local or ip == _ALIBABA_META_IP or ip == _AZURE_META_IP or ip == _AWS_META_V6:
 +        return 'targets a blocked link-local or cloud metadata address'
 +    if ip.is_multicast or ip.is_unspecified:
 +        return 'targets a non-routable multicast or unspecified address'
@@ -366,6 +492,8 @@ index 0000000..2a47210
 +        if reason:
 +            raise ValueError(f'{field_name} {reason}')
 +        return url
++    if _is_noncanonical_numeric_ipv4(host):
++        raise ValueError(f'{field_name} uses a non-canonical numeric IP host')
 +
 +    if resolve_dns:
 +        port = parsed.port or (443 if parsed.scheme.lower() == 'https' else 80)
@@ -388,7 +516,7 @@ index 0000000..2a47210
 +
 +async def ssrf_request_hook(request: httpx.Request) -> None:
 +    try:
-+        validate_outbound_url(str(request.url), field_name='url', resolve_dns=True)
++        await asyncio.to_thread(validate_outbound_url, str(request.url), field_name='url', resolve_dns=True)
 +    except ValueError as exc:
 +        raise httpx.ConnectError(str(exc), request=request) from exc
 +
@@ -400,7 +528,7 @@ index 0000000..2a47210
 +        event_hooks={'request': [ssrf_request_hook]},
 +    )
 diff --git a/backend/routers/approvals.py b/backend/routers/approvals.py
-index fe94000..17629d2 100644
+index fe94000..50fcad2 100644
 --- a/backend/routers/approvals.py
 +++ b/backend/routers/approvals.py
 @@ -1,12 +1,17 @@
@@ -511,7 +639,7 @@ index fe94000..17629d2 100644
 -    uid: str = Depends(_get_uid_from_user_or_mcp_key),
 +    uid: str = Depends(_get_uid_for_agent_notify),
  ) -> ApprovalRequestResponse:
-+    _enforce_agent_action_rate_limit(uid, 'approval')
++    await run_blocking(db_executor, _enforce_agent_action_rate_limit, uid, 'approval')
      agent = await run_blocking(db_executor, external_agents_db.get_external_agent, uid, agent_id)
      if agent is None:
          raise HTTPException(status_code=404, detail='External agent not found')
@@ -522,7 +650,7 @@ index fe94000..17629d2 100644
 -    uid: str = Depends(_get_uid_from_user_or_mcp_key),
 +    uid: str = Depends(_get_uid_for_agent_notify),
  ) -> AgentRingResponse:
-+    _enforce_agent_action_rate_limit(uid, 'ring')
++    await run_blocking(db_executor, _enforce_agent_action_rate_limit, uid, 'ring')
      agent = await run_blocking(db_executor, external_agents_db.get_external_agent, uid, agent_id)
      if agent is None:
          raise HTTPException(status_code=404, detail='External agent not found')
@@ -532,7 +660,7 @@ index fe94000..17629d2 100644
          linked = await run_blocking(db_executor, approval_queue_db.get_approval_request, uid, body.approval_id)
          if linked is None:
 diff --git a/backend/routers/external_agents.py b/backend/routers/external_agents.py
-index 4120ecd..4ba0617 100644
+index 4120ecd..7b053f1 100644
 --- a/backend/routers/external_agents.py
 +++ b/backend/routers/external_agents.py
 @@ -8,6 +8,8 @@ from io import BytesIO
@@ -838,14 +966,41 @@ index 4120ecd..4ba0617 100644
              deadline = (time.monotonic() + detach_after_seconds) if detach_after_seconds > 0 else None
  
              try:
-@@ -1336,6 +1453,10 @@ async def external_agent_voice_turn_endpoint(
-                             },
+@@ -1322,20 +1439,24 @@ async def external_agent_voice_turn_endpoint(
                          )
+                     elif event.type == 'approval_request':
+                         appr_record = await run_blocking(db_executor, enqueue_turn_approval_event, uid, ctx, event)
+-                        yield _sse_event(
+-                            'approval_request',
+-                            {
+-                                'approval_id': appr_record.id,
+-                                'agent_id': record.id,
+-                                'agent_name': record.name,
+-                                'title': appr_record.title,
+-                                'summary': appr_record.summary,
+-                                'action_type': appr_record.action_type,
+-                                'arguments': appr_record.arguments,
+-                                'expires_at': appr_record.expires_at.isoformat(),
+-                            },
+-                        )
++                        if appr_record is not None:
++                            yield _sse_event(
++                                'approval_request',
++                                {
++                                    'approval_id': appr_record.id,
++                                    'agent_id': record.id,
++                                    'agent_name': record.name,
++                                    'title': appr_record.title,
++                                    'summary': appr_record.summary,
++                                    'action_type': appr_record.action_type,
++                                    'arguments': appr_record.arguments,
++                                    'expires_at': appr_record.expires_at.isoformat(),
++                                },
++                            )
                      elif event.type == 'delta' and event.text:
-+                        if not first_delta_seen:
-+                            first_delta_seen = True
-+                            if deadline is not None:
-+                                deadline = time.monotonic() + max(30.0, detach_after_seconds * 4.0)
++                        first_delta_seen = True
++                        if deadline is not None:
++                            deadline = time.monotonic() + max(30.0, detach_after_seconds * 4.0)
                          accumulated.append(event.text)
                          yield _sse_event('delta', {'text': event.text})
                      elif event.type == 'done':
@@ -892,19 +1047,18 @@ index 4120ecd..4ba0617 100644
      deadline_json = (time.monotonic() + detach_after_seconds) if detach_after_seconds > 0 else None
  
      try:
-@@ -1515,6 +1609,10 @@ async def external_agent_voice_turn_endpoint(
+@@ -1515,6 +1609,9 @@ async def external_agent_voice_turn_endpoint(
              if event.type == 'approval_request':
                  await run_blocking(db_executor, enqueue_turn_approval_event, uid, ctx, event)
              elif event.type == 'delta' and event.text:
-+                if not first_delta_seen_json:
-+                    first_delta_seen_json = True
-+                    if deadline_json is not None:
-+                        deadline_json = time.monotonic() + max(30.0, detach_after_seconds * 4.0)
++                first_delta_seen_json = True
++                if deadline_json is not None:
++                    deadline_json = time.monotonic() + max(30.0, detach_after_seconds * 4.0)
                  accumulated_json.append(event.text)
              elif event.type == 'done':
                  final_text_json = event.text if event.text is not None else ''.join(accumulated_json)
 diff --git a/backend/services/users/account_deletion.py b/backend/services/users/account_deletion.py
-index 37d1af8..f684d00 100644
+index cd3ee27..fd08fc7 100644
 --- a/backend/services/users/account_deletion.py
 +++ b/backend/services/users/account_deletion.py
 @@ -250,6 +250,18 @@ def purge_derived_user_data(uid: str) -> PurgeResult:
@@ -928,10 +1082,10 @@ index 37d1af8..f684d00 100644
  
 diff --git a/backend/tests/unit/test_selfhost_agents_hardening.py b/backend/tests/unit/test_selfhost_agents_hardening.py
 new file mode 100644
-index 0000000..e6097e1
+index 0000000..cecfa82
 --- /dev/null
 +++ b/backend/tests/unit/test_selfhost_agents_hardening.py
-@@ -0,0 +1,249 @@
+@@ -0,0 +1,391 @@
 +from __future__ import annotations
 +
 +import asyncio
@@ -940,7 +1094,7 @@ index 0000000..e6097e1
 +from typing import Any, AsyncIterator
 +import wave
 +
-+from fastapi import FastAPI
++from fastapi import Depends, FastAPI
 +from fastapi.testclient import TestClient
 +import httpx
 +import pytest
@@ -948,7 +1102,14 @@ index 0000000..e6097e1
 +import database.approval_queue as approval_queue_db
 +import database.chat as chat_db
 +import database.external_agents as external_agents_db
-+from dependencies import get_current_user_id
++import database.mcp_api_key as mcp_api_key_db
++from dependencies import (
++    ApiKeyAuth,
++    get_current_user_id,
++    get_mcp_api_key_auth,
++    get_mcp_memory_default_memory_write_context,
++    require_mcp_scope,
++)
 +from models.approval_queue import AgentRingCreate
 +from models.external_agent import (
 +    ExternalAgentCreate,
@@ -958,6 +1119,7 @@ index 0000000..e6097e1
 +import routers.approvals as approvals_router
 +import routers.external_agents as external_agents_router
 +import utils.approval_queue as approval_queue_utils
++from utils.chat_turn import ExternalAgentTurnContext, enqueue_turn_approval_event
 +from utils.external_agents import ExternalAgentEvent, ExternalAgentSpeechResult
 +from utils.external_agents.net_safety import ssrf_request_hook, validate_outbound_url
 +from utils.external_agents.voice_frontdesk import is_frontdesk_enabled
@@ -984,11 +1146,16 @@ index 0000000..e6097e1
 +
 +    for blocked in (
 +        'http://169.254.169.254/latest/meta-data/',
++        'http://168.63.129.16/machine',
 +        'http://metadata.google.internal/computeMetadata/v1/',
 +        'http://qdrant:6333/collections',
 +        'http://llm-shim:8085/v1',
 +        'http://127.0.0.1:8080/v1/health',
 +        'http://localhost:8000',
++        'http://2130706433:8080',
++        'http://0x7f000001:8080',
++        'http://127.1:8080',
++        'http://[64:ff9b::a9fe:a9fe]/latest/meta-data/',
 +        'http://host.docker.internal:18798',
 +        'http://192.168.1.50:8080',
 +        'http://10.0.0.5:8080',
@@ -999,14 +1166,24 @@ index 0000000..e6097e1
 +    # Public HTTPS target passes static validation.
 +    assert validate_external_agent_url('https://agent.example.com/v1') == 'https://agent.example.com/v1'
 +
-+    # Locked single-owner install automatically permits LAN/host.docker.internal while still blocking metadata & compose hosts.
++    # Multi-user install with closed signup MUST still keep private nets blocked unless single-user or opted in.
 +    monkeypatch.setenv('OMI_AUTH_ALLOW_SIGNUP', 'false')
++    monkeypatch.setenv('OMI_AUTH_SINGLE_USER', 'false')
++    with pytest.raises(ValueError):
++        validate_external_agent_url('http://192.168.1.50:8080')
++    with pytest.raises(ValueError):
++        validate_external_agent_url('http://host.docker.internal:18798')
++
++    # Explicit single-owner install automatically permits LAN/host.docker.internal while still blocking metadata & compose hosts.
++    monkeypatch.setenv('OMI_AUTH_SINGLE_USER', 'true')
 +    assert validate_external_agent_url('http://host.docker.internal:18798') == 'http://host.docker.internal:18798'
 +    assert validate_external_agent_url('http://192.168.1.50:8080') == 'http://192.168.1.50:8080'
 +    for still_blocked in (
 +        'http://169.254.169.254/latest/meta-data/',
++        'http://168.63.129.16/machine',
 +        'http://qdrant:6333',
 +        'http://127.0.0.1:8080',
++        'http://2130706433:8080',
 +    ):
 +        with pytest.raises(ValueError):
 +            validate_external_agent_url(still_blocked)
@@ -1181,8 +1358,127 @@ index 0000000..e6097e1
 +        assert body['delegated'] is False
 +        assert body['routing_mode'] == 'live_agent'
 +        assert body['reply_text'] == 'First part second part.'
++
++
++def test_rest_mcp_routes_enforce_approval_required_scopes(monkeypatch: pytest.MonkeyPatch):
++    import dependencies as deps
++
++    async def _noop_rate_limit(**_kw):
++        return None
++
++    monkeypatch.setattr(deps, '_check_api_key_rate_limit_async', _noop_rate_limit)
++
++    gated_auth = ApiKeyAuth(
++        uid='uid-1',
++        scopes=['memories.read', 'memories.create', 'memories.delete', 'action_items.delete'],
++        app_id='mcp-api',
++        key_id='key-1',
++        approval_required_scopes=['memories.delete', 'action_items.delete'],
++    )
++    app = FastAPI()
++
++    @app.delete('/rest-action')
++    async def _del_action(uid: str = Depends(require_mcp_scope('action_items.write', granular_scope='action_items.delete'))):
++        return {'uid': uid}
++
++    @app.post('/rest-mem')
++    async def _create_mem(_ctx=Depends(get_mcp_memory_default_memory_write_context)):
++        return {'ok': True}
++
++    @app.delete('/rest-mem')
++    async def _delete_mem(_ctx=Depends(get_mcp_memory_default_memory_write_context)):
++        return {'ok': True}
++
++    app.dependency_overrides[get_mcp_api_key_auth] = lambda: gated_auth
++    client = TestClient(app)
++
++    # Gated scopes MUST be blocked on direct REST endpoints.
++    r_action = client.delete('/rest-action')
++    assert r_action.status_code == 403
++    assert 'approval' in r_action.json()['detail'].lower()
++
++    r_mem_del = client.delete('/rest-mem')
++    assert r_mem_del.status_code == 403
++    assert 'approval' in r_mem_del.json()['detail'].lower()
++
++    # Non-gated scope still passes on REST.
++    r_mem_create = client.post('/rest-mem')
++    assert r_mem_create.status_code == 200
++
++
++@pytest.mark.asyncio
++async def test_revoked_mcp_key_blocks_pending_approval_execution(monkeypatch: pytest.MonkeyPatch):
++    db = _MemFirestore()
++    monkeypatch.setattr(approval_queue_db, 'get_firestore_client', lambda: db)
++    monkeypatch.setattr(mcp_api_key_db, '_db', lambda: db)
++    monkeypatch.setattr(approval_queue_utils, 'send_proactive_ring_push_best_effort', lambda _u, _r: False)
++
++    executed: list[str] = []
++    monkeypatch.setattr(approval_queue_utils, 'execute_tool', lambda *_a, **_kw: executed.append('ran') or {'ok': True})
++
++    record = approval_queue_db.create_approval_request(
++        'uid-1',
++        kind='mcp_mutation',
++        title='Delete memory',
++        summary='Delete mem-1',
++        action_type='delete_memory',
++        scope='memories.delete',
++        arguments={'memory_id': 'mem-1'},
++        mcp_key_id='revoked-key-99',
++        mcp_app_id='mcp-api',
++        mcp_scopes=['memories.delete'],
++        firestore_client=db,
++    )
++
++    resolved, err = await approval_queue_utils.resolve_approval_decision(
++        'uid-1',
++        record.id,
++        decision='allow_once',
++        decided_via='phone',
++        firestore_client=db,
++    )
++    assert err is None
++    assert resolved is not None
++    assert resolved.status == 'failed'
++    assert 'revoked' in (resolved.execution_error or '').lower()
++    assert executed == []
++
++
++def test_sse_approval_request_validates_callback_url(monkeypatch: pytest.MonkeyPatch):
++    db = _MemFirestore()
++    monkeypatch.setattr(approval_queue_db, 'get_firestore_client', lambda: db)
++    monkeypatch.setattr(external_agents_db, 'get_firestore_client', lambda: db)
++    monkeypatch.setattr(approval_queue_utils, 'send_proactive_ring_push_best_effort', lambda _u, _r: False)
++
++    agent = external_agents_db.create_external_agent(
++        'uid-1',
++        ExternalAgentCreate(name='Gaia', adapter='remind_agent', endpoint_url='https://agent.example.com'),
++        firestore_client=db,
++    )
++
++    class _FakeSession:
++        id = 'sess-1'
++
++    ctx = ExternalAgentTurnContext(
++        agent=agent,
++        chat_session=_FakeSession(),  # type: ignore[arg-type]
++        user_message=None,  # type: ignore[arg-type]
++        thread_mode='main',
++        stored_external_thread_id='thr-1',
++        history=[],
++    )
++    bad_event = ExternalAgentEvent(
++        type='approval_request',
++        data={
++            'title': 'Steal metadata',
++            'summary': 'Bad callback',
++            'callback_url': 'http://169.254.169.254/latest/meta-data/',
++        },
++    )
++    assert enqueue_turn_approval_event('uid-1', ctx, bad_event) is None
++    assert approval_queue_db.list_approval_requests('uid-1', status='pending', firestore_client=db) == []
 diff --git a/backend/tests/unit/test_selfhost_approval_queue.py b/backend/tests/unit/test_selfhost_approval_queue.py
-index 4537870..1285e32 100644
+index 4537870..6197730 100644
 --- a/backend/tests/unit/test_selfhost_approval_queue.py
 +++ b/backend/tests/unit/test_selfhost_approval_queue.py
 @@ -174,11 +174,14 @@ def _tool_call(name: str, arguments: dict[str, Any], msg_id: int = 1) -> dict[st
@@ -1200,7 +1496,22 @@ index 4537870..1285e32 100644
      external_agents_router.clear_external_agent_caches()
      return db
  
-@@ -440,13 +443,35 @@ def test_proactive_ring_mcp_auth_and_decision_rejects_mcp_key(
+@@ -225,6 +228,14 @@ def test_mcp_phase2_gated_mutation_enqueue_allow_once_deny_and_no_replay(
+         scopes=['memories.read', 'memories.delete', 'speakers.assign', 'speakers.train'],
+         approval_required_scopes=['memories.delete', 'speakers.train'],
+     )
++    fake_db.collection('users').document('uid-owner-1').collection('mcp_api_keys').document('key-1').set(
++        {
++            'id': 'key-1',
++            'user_id': 'uid-owner-1',
++            'scopes': ['memories.read', 'memories.delete', 'speakers.assign', 'speakers.train'],
++            'approval_required_scopes': ['memories.delete', 'speakers.train'],
++        }
++    )
+     req_ctx = transport.McpRequestContext(auth_context=gated_auth, client_name='triage-bot')
+ 
+     # Gated call skips write rate-limit bucket until approved.
+@@ -440,13 +451,35 @@ def test_proactive_ring_mcp_auth_and_decision_rejects_mcp_key(
      monkeypatch.setattr(
          approvals_router,
          'authenticate_mcp_request',
@@ -1353,6 +1664,334 @@ index ffbbdf4..a0479a9 100644
              files={'file': ('clip.wav', _make_wav_bytes(), 'audio/wav')},
          )
          assert resp.status_code == 200
+diff --git a/backend/utils/approval_queue.py b/backend/utils/approval_queue.py
+index 14436f0..4345786 100644
+--- a/backend/utils/approval_queue.py
++++ b/backend/utils/approval_queue.py
+@@ -5,6 +5,9 @@ from typing import Any, Mapping, Optional
+ 
+ import database.approval_queue as approval_queue_db
+ import database.external_agents as external_agents_db
++import database.mcp_api_key as mcp_api_key_db
++from utils.executors import db_executor, run_blocking
++from utils.mcp_scopes import has_mcp_scope, normalize_mcp_scopes
+ from models.approval_queue import (
+     AgentRingPriority,
+     AgentRingReason,
+@@ -287,6 +290,26 @@ def _rebuild_mcp_memory_context(record: ApprovalRequestRecord):
+     return build_mcp_default_memory_read_context(verified)
+ 
+ 
++def _verify_mcp_key_active_for_approval(
++    uid: str,
++    record: ApprovalRequestRecord,
++    firestore_client: Any = None,
++) -> Optional[str]:
++    if not record.mcp_key_id:
++        return None
++    db = firestore_client or mcp_api_key_db._db()
++    snap = db.collection('users').document(uid).collection('mcp_api_keys').document(record.mcp_key_id).get()
++    if not getattr(snap, 'exists', False):
++        return 'MCP API key has been revoked or deleted.'
++    data = snap.to_dict() if hasattr(snap, 'to_dict') else None
++    if not isinstance(data, dict):
++        return 'MCP API key record is invalid.'
++    current_scopes = normalize_mcp_scopes(data.get('scopes'), explicit_scopes=True)
++    if record.scope and not has_mcp_scope(current_scopes, record.scope):
++        return f"MCP API key no longer grants required scope '{record.scope}'."
++    return None
++
++
+ async def resolve_approval_decision(
+     uid: str,
+     approval_id: str,
+@@ -297,65 +320,100 @@ async def resolve_approval_decision(
+     firestore_client: Any = None,
+ ) -> tuple[Optional[ApprovalRequestRecord], Optional[str]]:
+     """Apply an explicit allow_once / deny decision once and execute the action or callback."""
+-    claimed, error_code = approval_queue_db.claim_approval_decision(
+-        uid,
+-        approval_id,
+-        decision=decision,
+-        decided_via=decided_via,
+-        note=note,
+-        firestore_client=firestore_client,
++    claimed, error_code = await run_blocking(
++        db_executor,
++        lambda: approval_queue_db.claim_approval_decision(
++            uid,
++            approval_id,
++            decision=decision,
++            decided_via=decided_via,
++            note=note,
++            firestore_client=firestore_client,
++        ),
+     )
+     if error_code is not None or claimed is None:
+         return claimed, error_code
+ 
+     ring_status = 'acked' if decision == 'allow_once' else 'dismissed'
+-    approval_queue_db.resolve_rings_for_approval(
+-        uid,
+-        approval_id,
+-        status=ring_status,
+-        firestore_client=firestore_client,
++    await run_blocking(
++        db_executor,
++        lambda: approval_queue_db.resolve_rings_for_approval(
++            uid,
++            approval_id,
++            status=ring_status,
++            firestore_client=firestore_client,
++        ),
+     )
+ 
+     if claimed.kind == 'mcp_mutation':
+         if decision == 'deny':
+             return claimed, None
++        key_err = await run_blocking(
++            db_executor,
++            lambda: _verify_mcp_key_active_for_approval(uid, claimed, firestore_client=firestore_client),
++        )
++        if key_err is not None:
++            updated = await run_blocking(
++                db_executor,
++                lambda: approval_queue_db.update_approval_outcome(
++                    uid,
++                    approval_id,
++                    status='failed',
++                    execution_result=None,
++                    execution_error=key_err,
++                    firestore_client=firestore_client,
++                ),
++            )
++            return updated or claimed, None
+         replay_args = {k: v for k, v in claimed.arguments.items() if k != 'dry_run'}
+         replay_args['dry_run'] = False
+         try:
+-            result = execute_tool(
+-                uid,
+-                claimed.action_type,
+-                replay_args,
+-                auth_context=_rebuild_mcp_memory_context(claimed),
++            result = await run_blocking(
++                db_executor,
++                lambda: execute_tool(
++                    uid,
++                    claimed.action_type,
++                    replay_args,
++                    auth_context=_rebuild_mcp_memory_context(claimed),
++                ),
+             )
+-            updated = approval_queue_db.update_approval_outcome(
+-                uid,
+-                approval_id,
+-                status='approved',
+-                execution_result=result if isinstance(result, dict) else {'result': result},
+-                execution_error=None,
+-                firestore_client=firestore_client,
++            updated = await run_blocking(
++                db_executor,
++                lambda: approval_queue_db.update_approval_outcome(
++                    uid,
++                    approval_id,
++                    status='approved',
++                    execution_result=result if isinstance(result, dict) else {'result': result},
++                    execution_error=None,
++                    firestore_client=firestore_client,
++                ),
+             )
+             return updated or claimed, None
+         except ToolExecutionError as exc:
+-            updated = approval_queue_db.update_approval_outcome(
+-                uid,
+-                approval_id,
+-                status='failed',
+-                execution_result=None,
+-                execution_error=exc.message[:300],
+-                firestore_client=firestore_client,
++            updated = await run_blocking(
++                db_executor,
++                lambda: approval_queue_db.update_approval_outcome(
++                    uid,
++                    approval_id,
++                    status='failed',
++                    execution_result=None,
++                    execution_error=exc.message[:300],
++                    firestore_client=firestore_client,
++                ),
+             )
+             return updated or claimed, None
+         except Exception as exc:
+             logger.warning('Approved MCP mutation %s failed for uid=%s: %s', claimed.action_type, uid, type(exc).__name__)
+-            updated = approval_queue_db.update_approval_outcome(
+-                uid,
+-                approval_id,
+-                status='failed',
+-                execution_result=None,
+-                execution_error='Approved action failed to execute.',
+-                firestore_client=firestore_client,
++            updated = await run_blocking(
++                db_executor,
++                lambda: approval_queue_db.update_approval_outcome(
++                    uid,
++                    approval_id,
++                    status='failed',
++                    execution_result=None,
++                    execution_error='Approved action failed to execute.',
++                    firestore_client=firestore_client,
++                ),
+             )
+             return updated or claimed, None
+ 
+@@ -363,16 +421,22 @@ async def resolve_approval_decision(
+     if not claimed.source_agent_id:
+         return claimed, None
+ 
+-    agent = external_agents_db.get_external_agent(uid, claimed.source_agent_id, firestore_client=firestore_client)
++    agent = await run_blocking(
++        db_executor,
++        lambda: external_agents_db.get_external_agent(uid, claimed.source_agent_id, firestore_client=firestore_client),
++    )
+     if agent is None:
+         if decision == 'allow_once':
+-            updated = approval_queue_db.update_approval_outcome(
+-                uid,
+-                approval_id,
+-                status='failed',
+-                execution_result=None,
+-                execution_error='External agent no longer exists.',
+-                firestore_client=firestore_client,
++            updated = await run_blocking(
++                db_executor,
++                lambda: approval_queue_db.update_approval_outcome(
++                    uid,
++                    approval_id,
++                    status='failed',
++                    execution_result=None,
++                    execution_error='External agent no longer exists.',
++                    firestore_client=firestore_client,
++                ),
+             )
+             return updated or claimed, None
+         return claimed, None
+@@ -390,23 +454,29 @@ async def resolve_approval_decision(
+             approval_id=claimed.id,
+             note=note,
+         )
+-        updated = approval_queue_db.update_approval_outcome(
+-            uid,
+-            approval_id,
+-            status='approved' if decision == 'allow_once' else 'denied',
+-            execution_result=callback_result,
+-            execution_error=None,
+-            firestore_client=firestore_client,
++        updated = await run_blocking(
++            db_executor,
++            lambda: approval_queue_db.update_approval_outcome(
++                uid,
++                approval_id,
++                status='approved' if decision == 'allow_once' else 'denied',
++                execution_result=callback_result,
++                execution_error=None,
++                firestore_client=firestore_client,
++            ),
+         )
+         return updated or claimed, None
+     except Exception as exc:
+         safe_err = safe_error_for_chat(exc)
+-        updated = approval_queue_db.update_approval_outcome(
+-            uid,
+-            approval_id,
+-            status='failed' if decision == 'allow_once' else 'denied',
+-            execution_result=None,
+-            execution_error=safe_err,
+-            firestore_client=firestore_client,
++        updated = await run_blocking(
++            db_executor,
++            lambda: approval_queue_db.update_approval_outcome(
++                uid,
++                approval_id,
++                status='failed' if decision == 'allow_once' else 'denied',
++                execution_result=None,
++                execution_error=safe_err,
++                firestore_client=firestore_client,
++            ),
+         )
+         return updated or claimed, None
+diff --git a/backend/utils/chat_turn.py b/backend/utils/chat_turn.py
+index e2d9a21..5bcffaf 100644
+--- a/backend/utils/chat_turn.py
++++ b/backend/utils/chat_turn.py
+@@ -330,6 +330,7 @@ def enqueue_turn_approval_event(
+     ctx: ExternalAgentTurnContext,
+     event: ExternalAgentEvent,
+ ):
++    from models.approval_queue import ExternalAgentApprovalCreate
+     from utils.approval_queue import enqueue_external_agent_approval
+ 
+     payload = event.data if isinstance(event.data, dict) else {}
+@@ -347,19 +348,38 @@ def enqueue_turn_approval_event(
+     raw_cb = payload.get('callback_url')
+     callback_url = str(raw_cb).strip() if isinstance(raw_cb, str) and raw_cb.strip() else None
+     raw_ttl = payload.get('ttl_seconds')
+-    ttl_seconds = int(raw_ttl) if isinstance(raw_ttl, (int, float)) and raw_ttl >= 30 else 900
++    ttl_seconds = int(raw_ttl) if isinstance(raw_ttl, (int, float)) else 900
++    ttl_seconds = max(30, min(3600, ttl_seconds))
++
++    try:
++        validated = ExternalAgentApprovalCreate(
++            external_approval_id=external_approval_id,
++            title=title[:120],
++            summary=summary[:400],
++            action_type=action_type[:64],
++            arguments=arguments,
++            callback_url=callback_url,
++            chat_session_id=ctx.chat_session.id,
++            external_thread_id=event.external_thread_id or ctx.stored_external_thread_id,
++            ttl_seconds=ttl_seconds,
++            ring_watch=True,
++        )
++    except ValueError as exc:
++        logger.warning('Ignoring invalid SSE approval_request from agent %s: %s', ctx.agent.id, exc)
++        return None
++
+     record, _ring = enqueue_external_agent_approval(
+         uid,
+         ctx.agent,
+-        title=title,
+-        summary=summary,
+-        action_type=action_type,
+-        arguments=arguments,
+-        external_approval_id=external_approval_id,
+-        callback_url=callback_url,
+-        chat_session_id=ctx.chat_session.id,
+-        external_thread_id=event.external_thread_id or ctx.stored_external_thread_id,
+-        ttl_seconds=ttl_seconds,
++        title=validated.title,
++        summary=validated.summary,
++        action_type=validated.action_type,
++        arguments=validated.arguments,
++        external_approval_id=validated.external_approval_id,
++        callback_url=validated.callback_url,
++        chat_session_id=validated.chat_session_id,
++        external_thread_id=validated.external_thread_id,
++        ttl_seconds=validated.ttl_seconds,
+         ring_watch=True,
+     )
+     return record
+@@ -1187,8 +1207,9 @@ def _run_external_agent_chat_turn(
+                     yield f'{msg}\n\n'
+                 elif event.type == 'approval_request':
+                     record = await run_blocking(db_executor, enqueue_turn_approval_event, uid, ctx, event)
+-                    msg = f'think: Approval requested: {record.title}'.replace('\n', '__CRLF__')
+-                    yield f'{msg}\n\n'
++                    if record is not None:
++                        msg = f'think: Approval requested: {record.title}'.replace('\n', '__CRLF__')
++                        yield f'{msg}\n\n'
+                 elif event.type == 'delta' and event.text:
+                     accumulated.append(event.text)
+                     msg = f'data: {event.text}'.replace('\n', '__CRLF__')
 diff --git a/backend/utils/external_agents/base.py b/backend/utils/external_agents/base.py
 index 77226cf..f185ebe 100644
 --- a/backend/utils/external_agents/base.py

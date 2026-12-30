@@ -32,7 +32,7 @@ Watch Mic (16 kHz mono)
 ### Wrist Voice Codec, Approvals & Incoming Callbacks
 - Tap the agent card on the watch home screen to open the round-safe **Codec** voice screen (with synced agent portrait thumbnails, rotary/swipe agent switcher, and `FLAG_KEEP_SCREEN_ON` while a turn or ring is active).
 - **Hands-Free `AUTO` & Walkie-Talkie `HOLD` modes:** `AUTO` uses on-device Silero VAD v5 for continuous multi-turn voice calls (automatically pausing passive ambient capture via `PassiveRecordingGate` and re-arming the mic after each reply); `HOLD` provides push-to-talk.
-- **Background detach & full-screen callback ringing:** Tap **RING ME** (or let a slow lookup auto-detach) to drop your wrist while the agent finishes in the background. When the `callback_ready` ring arrives, the watch wakes with a full-screen **ANSWER / LATER** screen and repeating chime + vibration loop (~22 s before falling back to a quiet missed-call notification).
+- **Background detach & full-screen callback ringing:** Tap **RING ME** (or let a slow lookup auto-detach) to drop your wrist while the agent finishes in the background. When the `callback_ready` ring arrives, the watch wakes with a full-screen **ANSWER / LATER** screen and repeating chime + vibration loop (~22 s before falling back to a quiet missed-call notification). On Android 14+ (Wear OS 5/6), full-screen wake requires the **Full-screen notifications** permission to remain granted for reMIND (otherwise Wear OS falls back to a high-priority notification card).
 - **Wrist approval cards:** Pending server-side approval requests buzz the watch with **ALLOW** (`allow_once`) and **DENY** actions — never "Always".
 
 ## Build & Install Requirements

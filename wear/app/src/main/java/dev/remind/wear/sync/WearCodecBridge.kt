@@ -388,9 +388,11 @@ object WearCodecBridge {
         val appContext = context.applicationContext
         val state = WearCodecStore.state.value
         if (state.turnState == CodecTurnState.THINKING || state.turnState == CodecTurnState.CONNECTING) {
+            continuousCallActive = false
             detachActiveTurn(appContext)
             return
         }
+        continuousCallActive = false
         stopPlaybackAndCancelInternal(appContext, notifyPhone = true)
         WearCodecStore.resetToIdle(clearCaption = false)
     }
@@ -617,17 +619,29 @@ object WearCodecBridge {
         stopPlaybackAndCancelInternal(appContext, notifyPhone = false)
         continuousCallActive = WearCodecStore.state.value.inputMode == CodecInputMode.HANDS_FREE_VAD
         val turnId = "ring_${ring.id}"
-        val passivePaused = acquirePassiveGate()
         val caption = ring.replyText.ifEmpty { ring.message }
         WearCodecStore.beginAwaitingRingAudio(
             turnId = turnId,
             agentId = ring.agentId,
             caption = caption,
-            passivePaused = passivePaused,
+            passivePaused = false,
         )
         startTurnTimeout(turnId)
         val payload = CodecApprovalParser.buildRingAnswerPayload(ring).toByteArray(Charsets.UTF_8)
         scope.launch {
+            val passivePaused = acquirePassiveGate()
+            if (WearCodecStore.state.value.activeTurnId != turnId) {
+                releasePassiveGate()
+                return@launch
+            }
+            if (passivePaused) {
+                WearCodecStore.beginAwaitingRingAudio(
+                    turnId = turnId,
+                    agentId = ring.agentId,
+                    caption = caption,
+                    passivePaused = true,
+                )
+            }
             val phone = WearSyncManager.refreshPhoneConnection(appContext)
             if (phone == null) {
                 releasePassiveGate()
