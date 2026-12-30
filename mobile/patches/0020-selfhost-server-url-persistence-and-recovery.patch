@@ -1,3 +1,56 @@
+diff --git a/app/lib/backend/http/shared.dart b/app/lib/backend/http/shared.dart
+index e591cf18b5..03f258b645 100644
+--- a/app/lib/backend/http/shared.dart
++++ b/app/lib/backend/http/shared.dart
+@@ -218,11 +218,14 @@ Future<Map<String, String>> buildHeaders({
+   AuthService? authService,
+   bool Function()? canSend,
+ }) async {
+-  final effectiveAuthCheck = shouldHonorRequestedOmiAuth(
+-    requested: requireAuthCheck,
+-    customBackendActive: Env.hasApiBaseUrlOverride,
+-    url: url,
+-  );
++  final trustedSelfhostTarget = url != null && _matchesConfiguredSelfhostOrigin(url);
++  final effectiveAuthCheck = trustedSelfhostTarget
++      ? requireAuthCheck
++      : shouldHonorRequestedOmiAuth(
++          requested: requireAuthCheck,
++          customBackendActive: Env.hasApiBaseUrlOverride,
++          url: url,
++        );
+   final headers = <String, String>{
+     'X-Request-Start-Time': (DateTime.now().millisecondsSinceEpoch / 1000).toString(),
+     'X-App-Platform': PlatformManager.instance.platform,
+@@ -282,8 +285,28 @@ String normalizeOmiApiUrlForHostMatch(String url) {
+       .replaceFirst(RegExp(r'^ws://', caseSensitive: false), '');
+ }
+ 
++bool _matchesConfiguredSelfhostOrigin(String url) {
++  if (!Env.selfhostedAuth) return false;
++  final baseRaw = (Env.apiBaseUrl ?? '').trim();
++  if (baseRaw.isEmpty) return false;
++  final base = Uri.tryParse(baseRaw);
++  final target = Uri.tryParse(url);
++  if (base == null || target == null || base.host.isEmpty || target.host.isEmpty) return false;
++  final baseScheme = base.scheme.toLowerCase();
++  final targetScheme = target.scheme.toLowerCase();
++  final schemeMatches = targetScheme == baseScheme ||
++      (baseScheme == 'https' && targetScheme == 'wss') ||
++      (baseScheme == 'http' && targetScheme == 'ws');
++  if (!schemeMatches) return false;
++  return target.host.toLowerCase() == base.host.toLowerCase() && target.port == base.port;
++}
++
++@visibleForTesting
++bool isRequiredAuthCheckForTesting(String url) => _isRequiredAuthCheck(url);
++
+ bool _isRequiredAuthCheck(String url) {
+   if (shouldAttachOmiCredentials(url)) return true;
++  if (_matchesConfiguredSelfhostOrigin(url)) return true;
+   // A runtime override is a separate trust boundary. Never send the user's
+   // Omi credential to it, even when it happens to share a path with the
+   // configured API base URL.
 diff --git a/app/lib/env/backend_url_override.dart b/app/lib/env/backend_url_override.dart
 index 272ef76831..2c4b44211e 100644
 --- a/app/lib/env/backend_url_override.dart
@@ -394,10 +447,10 @@ index 8afbce565f..f424889693 100644
 +  }
  }
 diff --git a/app/test/unit/selfhost_app_experience_test.dart b/app/test/unit/selfhost_app_experience_test.dart
-index 01af9b9b8c..1af0e88258 100644
+index 01af9b9b8c..7d1e0822cf 100644
 --- a/app/test/unit/selfhost_app_experience_test.dart
 +++ b/app/test/unit/selfhost_app_experience_test.dart
-@@ -1,13 +1,19 @@
+@@ -1,13 +1,20 @@
 -import 'package:flutter/widgets.dart';
 +import 'package:flutter/material.dart';
 +import 'package:flutter_localizations/flutter_localizations.dart';
@@ -405,6 +458,7 @@ index 01af9b9b8c..1af0e88258 100644
  
 +import 'package:omi/backend/http/api/account_deletion.dart';
 +import 'package:omi/backend/http/api_result.dart';
++import 'package:omi/backend/http/shared.dart';
  import 'package:omi/env/backend_url_override.dart';
  import 'package:omi/env/env.dart';
  import 'package:omi/env/environment_profile.dart';
@@ -418,7 +472,7 @@ index 01af9b9b8c..1af0e88258 100644
  
  void main() {
    tearDown(Env.clearApiBaseUrlOverrideForTesting);
-@@ -73,4 +79,114 @@ void main() {
+@@ -73,4 +80,125 @@ void main() {
      );
      expect(options.map((o) => o.uri.toString()), ['https://omi.example.com/v1/health']);
    });
@@ -531,5 +585,16 @@ index 01af9b9b8c..1af0e88258 100644
 +    expect(currentUrl, 'https://new.example.com/');
 +    expect(checks, 2);
 +    expect(find.text('Product Home'), findsOneWidget);
++  });
++
++  test('Self-hosted runtime backend URL override attaches auth only for configured origin', () {
++    if (!Env.selfhostedAuth) return;
++
++    Env.overrideApiBaseUrl('https://remind.example.com:8444/');
++    expect(Env.hasApiBaseUrlOverride, isTrue);
++    expect(isRequiredAuthCheckForTesting('https://remind.example.com:8444/v1/users/deletion-status'), isTrue);
++    expect(isRequiredAuthCheckForTesting('wss://remind.example.com:8444/v4/listen'), isTrue);
++    expect(isRequiredAuthCheckForTesting('https://remind.example.com/v1/users/deletion-status'), isFalse);
++    expect(isRequiredAuthCheckForTesting('https://evil.example.com:8444/v1/users/deletion-status'), isFalse);
 +  });
  }
