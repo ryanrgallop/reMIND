@@ -1,5 +1,5 @@
 diff --git a/app/android/app/src/main/AndroidManifest.xml b/app/android/app/src/main/AndroidManifest.xml
-index b4f48961..1ffc4a83 100644
+index b4f48961..9e65c538 100644
 --- a/app/android/app/src/main/AndroidManifest.xml
 +++ b/app/android/app/src/main/AndroidManifest.xml
 @@ -5,6 +5,7 @@
@@ -18,7 +18,7 @@ index b4f48961..1ffc4a83 100644
      <uses-permission android:name="android.permission.FOREGROUND_BLUETOOTH_CONNECT" />
      <uses-permission android:name="android.permission.FOREGROUND_BLUETOOTH_SCAN" />
      <uses-permission android:name="android.permission.FOREGROUND_CHANGE_NETWORK_STATE" />
-@@ -250,6 +252,16 @@
+@@ -250,6 +252,25 @@
              </intent-filter>
          </service>
  
@@ -31,6 +31,15 @@ index b4f48961..1ffc4a83 100644
 +        <receiver
 +            android:name="com.friend.ios.wear.PhoneCallActionReceiver"
 +            android:exported="false" />
++
++        <activity
++            android:name="com.friend.ios.wear.IncomingAgentCallActivity"
++            android:exported="false"
++            android:excludeFromRecents="true"
++            android:launchMode="singleTop"
++            android:showWhenLocked="true"
++            android:turnScreenOn="true"
++            android:theme="@android:style/Theme.DeviceDefault.NoActionBar" />
 +
          <meta-data
              android:name="com.friend.ios.omi_api_base_url"
@@ -77,6 +86,375 @@ index 6c3b4303..ae638b36 100644
      override fun configureFlutterEngine(@NonNull flutterEngine: FlutterEngine) {
          super.configureFlutterEngine(flutterEngine)
          OmiPostHogSetup.register(this, flutterEngine.dartExecutor.binaryMessenger)
+diff --git a/app/android/app/src/main/kotlin/com/friend/ios/wear/IncomingAgentCallActivity.kt b/app/android/app/src/main/kotlin/com/friend/ios/wear/IncomingAgentCallActivity.kt
+new file mode 100644
+index 00000000..76529cbb
+--- /dev/null
++++ b/app/android/app/src/main/kotlin/com/friend/ios/wear/IncomingAgentCallActivity.kt
+@@ -0,0 +1,363 @@
++package com.friend.ios.wear
++
++import android.app.Activity
++import android.app.KeyguardManager
++import android.content.Context
++import android.content.Intent
++import android.graphics.Color
++import android.graphics.Typeface
++import android.graphics.drawable.GradientDrawable
++import android.media.AudioAttributes
++import android.media.AudioManager
++import android.media.Ringtone
++import android.media.RingtoneManager
++import android.os.Build
++import android.os.Bundle
++import android.os.Handler
++import android.os.Looper
++import android.os.VibrationEffect
++import android.os.Vibrator
++import android.os.VibratorManager
++import android.util.Log
++import android.util.TypedValue
++import android.view.Gravity
++import android.view.WindowManager
++import android.widget.Button
++import android.widget.LinearLayout
++import android.widget.TextView
++import org.json.JSONObject
++import java.lang.ref.WeakReference
++
++/**
++ * Dedicated full-screen incoming call screen for proactive external-agent calls.
++ * Never auto-answers: rings and vibrates until the user taps Answer, taps Later,
++ * answers on the paired Wear OS watch, or the ring times out.
++ */
++class IncomingAgentCallActivity : Activity() {
++
++    private val mainHandler = Handler(Looper.getMainLooper())
++    private var ringId: String = ""
++    private var ringJson: String = ""
++    private var ringtone: Ringtone? = null
++    private var vibrator: Vibrator? = null
++    private var resolved: Boolean = false
++
++    private val timeoutRunnable = Runnable {
++        if (!resolved) {
++            resolved = true
++            stopRinging()
++            WearCodecBridge.cancelIncomingPhoneRingNotification(this, ringId)
++            finish()
++        }
++    }
++
++    override fun onCreate(savedInstanceState: Bundle?) {
++        super.onCreate(savedInstanceState)
++
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
++            setShowWhenLocked(true)
++            setTurnScreenOn(true)
++        } else {
++            @Suppress("DEPRECATION")
++            window.addFlags(
++                WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
++                    WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON,
++            )
++        }
++        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
++
++        ringJson = intent?.getStringExtra(WearCodecBridge.EXTRA_INCOMING_RING_JSON)?.trim().orEmpty()
++        ringId = intent?.getStringExtra(WearCodecBridge.EXTRA_INCOMING_RING_ID)?.trim().orEmpty()
++        if (ringJson.isEmpty() || ringId.isEmpty()) {
++            finish()
++            return
++        }
++
++        val parsed = runCatching { JSONObject(ringJson) }.getOrNull()
++        val agentName = parsed?.optString("agent_name", "Agent").orEmpty().ifBlank { "Agent" }
++        val title = parsed?.optString("title", "").orEmpty().trim()
++        val message = parsed?.optString("message", "").orEmpty().trim()
++
++        activeInstance = WeakReference(this)
++        activeRingId = ringId
++
++        setContentView(buildCallView(agentName, title, message))
++        startRinging()
++        mainHandler.postDelayed(timeoutRunnable, RING_TIMEOUT_MS)
++    }
++
++    override fun onNewIntent(intent: Intent?) {
++        super.onNewIntent(intent)
++        if (intent == null) return
++        val nextJson = intent.getStringExtra(WearCodecBridge.EXTRA_INCOMING_RING_JSON)?.trim().orEmpty()
++        val nextId = intent.getStringExtra(WearCodecBridge.EXTRA_INCOMING_RING_ID)?.trim().orEmpty()
++        if (nextJson.isNotEmpty() && nextId.isNotEmpty() && nextId != ringId) {
++            setIntent(intent)
++            ringJson = nextJson
++            ringId = nextId
++            activeRingId = nextId
++            val parsed = runCatching { JSONObject(ringJson) }.getOrNull()
++            val agentName = parsed?.optString("agent_name", "Agent").orEmpty().ifBlank { "Agent" }
++            val title = parsed?.optString("title", "").orEmpty().trim()
++            val message = parsed?.optString("message", "").orEmpty().trim()
++            setContentView(buildCallView(agentName, title, message))
++            mainHandler.removeCallbacks(timeoutRunnable)
++            mainHandler.postDelayed(timeoutRunnable, RING_TIMEOUT_MS)
++        }
++    }
++
++    override fun onDestroy() {
++        mainHandler.removeCallbacks(timeoutRunnable)
++        stopRinging()
++        if (activeRingId == ringId) {
++            activeInstance = null
++            activeRingId = null
++        }
++        super.onDestroy()
++    }
++
++    private fun dp(value: Int): Int = TypedValue.applyDimension(
++        TypedValue.COMPLEX_UNIT_DIP,
++        value.toFloat(),
++        resources.displayMetrics,
++    ).toInt()
++
++    private fun buildCallView(agentName: String, title: String, message: String): LinearLayout {
++        val root = LinearLayout(this).apply {
++            orientation = LinearLayout.VERTICAL
++            gravity = Gravity.CENTER_HORIZONTAL
++            setBackgroundColor(Color.parseColor("#0B0F17"))
++            setPadding(dp(28), dp(88), dp(28), dp(56))
++        }
++
++        val badge = TextView(this).apply {
++            text = "INCOMING AGENT CALL"
++            setTextColor(Color.parseColor("#38BDF8"))
++            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
++            typeface = Typeface.DEFAULT_BOLD
++            letterSpacing = 0.14f
++        }
++        root.addView(badge)
++
++        val nameView = TextView(this).apply {
++            text = agentName
++            setTextColor(Color.WHITE)
++            setTextSize(TypedValue.COMPLEX_UNIT_SP, 36f)
++            typeface = Typeface.DEFAULT_BOLD
++            gravity = Gravity.CENTER
++            setPadding(0, dp(24), 0, dp(12))
++        }
++        root.addView(nameView)
++
++        if (title.isNotBlank()) {
++            val titleView = TextView(this).apply {
++                text = title
++                setTextColor(Color.parseColor("#E2E8F0"))
++                setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
++                gravity = Gravity.CENTER
++                setPadding(0, 0, 0, dp(10))
++            }
++            root.addView(titleView)
++        }
++
++        if (message.isNotBlank() && message != title) {
++            val msgView = TextView(this).apply {
++                text = message
++                setTextColor(Color.parseColor("#94A3B8"))
++                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
++                gravity = Gravity.CENTER
++                maxLines = 4
++                setPadding(dp(8), 0, dp(8), 0)
++            }
++            root.addView(msgView)
++        }
++
++        val spacer = LinearLayout(this).apply {
++            layoutParams = LinearLayout.LayoutParams(
++                LinearLayout.LayoutParams.MATCH_PARENT,
++                0,
++                1f,
++            )
++        }
++        root.addView(spacer)
++
++        val buttonRow = LinearLayout(this).apply {
++            orientation = LinearLayout.HORIZONTAL
++            gravity = Gravity.CENTER
++            layoutParams = LinearLayout.LayoutParams(
++                LinearLayout.LayoutParams.MATCH_PARENT,
++                LinearLayout.LayoutParams.WRAP_CONTENT,
++            )
++        }
++
++        val laterBtn = makePillButton("Later", "#DC2626").apply {
++            setOnClickListener { onLaterTapped() }
++        }
++        val answerBtn = makePillButton("Answer", "#16A34A").apply {
++            setOnClickListener { onAnswerTapped() }
++        }
++
++        val lpLeft = LinearLayout.LayoutParams(0, dp(58), 1f).apply { marginEnd = dp(12) }
++        val lpRight = LinearLayout.LayoutParams(0, dp(58), 1f).apply { marginStart = dp(12) }
++        buttonRow.addView(laterBtn, lpLeft)
++        buttonRow.addView(answerBtn, lpRight)
++        root.addView(buttonRow)
++
++        return root
++    }
++
++    private fun makePillButton(label: String, hexColor: String): Button {
++        val bg = GradientDrawable().apply {
++            shape = GradientDrawable.RECTANGLE
++            cornerRadius = dp(29).toFloat()
++            setColor(Color.parseColor(hexColor))
++        }
++        return Button(this).apply {
++            text = label
++            setTextColor(Color.WHITE)
++            setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
++            typeface = Typeface.DEFAULT_BOLD
++            isAllCaps = false
++            background = bg
++        }
++    }
++
++    private fun startRinging() {
++        val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
++        val ringerMode = audioManager?.ringerMode ?: AudioManager.RINGER_MODE_NORMAL
++
++        if (ringerMode == AudioManager.RINGER_MODE_NORMAL) {
++            try {
++                val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
++                    ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
++                val rt = RingtoneManager.getRingtone(applicationContext, uri)
++                if (rt != null) {
++                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
++                        rt.audioAttributes = AudioAttributes.Builder()
++                            .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
++                            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
++                            .build()
++                    }
++                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
++                        rt.isLooping = true
++                    }
++                    rt.play()
++                    ringtone = rt
++                }
++            } catch (t: Throwable) {
++                Log.w(TAG, "Unable to start incoming call ringtone: ${t.message}")
++            }
++        }
++
++        if (ringerMode != AudioManager.RINGER_MODE_SILENT) {
++            try {
++                val vib = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
++                    getSystemService(VibratorManager::class.java)?.defaultVibrator
++                } else {
++                    @Suppress("DEPRECATION")
++                    getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
++                }
++                if (vib != null && vib.hasVibrator()) {
++                    val pattern = longArrayOf(0L, 450L, 350L, 450L, 900L)
++                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
++                        vib.vibrate(VibrationEffect.createWaveform(pattern, 0))
++                    } else {
++                        @Suppress("DEPRECATION")
++                        vib.vibrate(pattern, 0)
++                    }
++                    vibrator = vib
++                }
++            } catch (t: Throwable) {
++                Log.w(TAG, "Unable to start incoming call vibration: ${t.message}")
++            }
++        }
++    }
++
++    private fun stopRinging() {
++        try {
++            ringtone?.stop()
++        } catch (_: Throwable) {
++        }
++        ringtone = null
++        try {
++            vibrator?.cancel()
++        } catch (_: Throwable) {
++        }
++        vibrator = null
++    }
++
++    private fun onAnswerTapped() {
++        if (resolved) return
++        resolved = true
++        mainHandler.removeCallbacks(timeoutRunnable)
++        stopRinging()
++        WearCodecBridge.cancelIncomingPhoneRingNotification(this, ringId)
++
++        val launch = packageManager.getLaunchIntentForPackage(packageName)?.apply {
++            addFlags(
++                Intent.FLAG_ACTIVITY_NEW_TASK or
++                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
++                    Intent.FLAG_ACTIVITY_CLEAR_TOP,
++            )
++            putExtra(WearCodecBridge.EXTRA_INCOMING_RING_JSON, ringJson)
++            putExtra(WearCodecBridge.EXTRA_INCOMING_RING_ID, ringId)
++        }
++        if (launch != null) {
++            val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
++            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && km != null && km.isKeyguardLocked) {
++                km.requestDismissKeyguard(
++                    this,
++                    object : KeyguardManager.KeyguardDismissCallback() {
++                        override fun onDismissSucceeded() {
++                            startActivity(launch)
++                            finish()
++                        }
++
++                        override fun onDismissCancelled() {
++                            startActivity(launch)
++                            finish()
++                        }
++
++                        override fun onDismissError() {
++                            startActivity(launch)
++                            finish()
++                        }
++                    },
++                )
++                return
++            }
++            startActivity(launch)
++        }
++        finish()
++    }
++
++    private fun onLaterTapped() {
++        if (resolved) return
++        resolved = true
++        mainHandler.removeCallbacks(timeoutRunnable)
++        stopRinging()
++        WearCodecBridge.cancelIncomingPhoneRingNotification(this, ringId)
++        WearCodecBridge.dismissRingFromPhone(applicationContext, ringId)
++        finish()
++    }
++
++    companion object {
++        private const val TAG = "RemindIncomingCall"
++        private const val RING_TIMEOUT_MS = 25_000L
++
++        @Volatile
++        private var activeInstance: WeakReference<IncomingAgentCallActivity>? = null
++        @Volatile
++        private var activeRingId: String? = null
++
++        fun dismissIfShowing(ringId: String) {
++            if (ringId.isBlank() || activeRingId != ringId) return
++            val activity = activeInstance?.get() ?: return
++            activity.runOnUiThread {
++                activity.resolved = true
++                activity.stopRinging()
++                activity.finish()
++            }
++        }
++    }
++}
 diff --git a/app/android/app/src/main/kotlin/com/friend/ios/wear/PhoneCallActionReceiver.kt b/app/android/app/src/main/kotlin/com/friend/ios/wear/PhoneCallActionReceiver.kt
 new file mode 100644
 index 00000000..a4c9820a
@@ -447,7 +825,7 @@ index e3b20a17..d93f40fb 100644
          context: Context,
          baseUrl: String,
 diff --git a/app/android/app/src/main/kotlin/com/friend/ios/wear/WearCodecBridge.kt b/app/android/app/src/main/kotlin/com/friend/ios/wear/WearCodecBridge.kt
-index 6dbc40e0..34d46062 100644
+index 6dbc40e0..a0b57c2b 100644
 --- a/app/android/app/src/main/kotlin/com/friend/ios/wear/WearCodecBridge.kt
 +++ b/app/android/app/src/main/kotlin/com/friend/ios/wear/WearCodecBridge.kt
 @@ -1,11 +1,15 @@
@@ -497,7 +875,7 @@ index 6dbc40e0..34d46062 100644
  
              if (audioUrl.isNotEmpty() || replyText.isNotEmpty()) {
                  putRingMeta(
-@@ -484,21 +498,31 @@ object WearCodecBridge {
+@@ -484,21 +498,32 @@ object WearCodecBridge {
              }
              if (isRingSeen(seenPrefs, ringId, nowMs)) continue
  
@@ -515,6 +893,7 @@ index 6dbc40e0..34d46062 100644
                      title = title,
                      message = replyText.ifEmpty { message },
 +                    isCallLike = isCallLike,
++                    watchConnected = watchNodeId != null,
 +                )
 +            } else if (reason == "approval_pending") {
 +                postCallbackPhoneNotification(
@@ -534,7 +913,7 @@ index 6dbc40e0..34d46062 100644
                  continue
              }
  
-@@ -515,7 +539,7 @@ object WearCodecBridge {
+@@ -515,12 +540,13 @@ object WearCodecBridge {
                  .put("chatSessionId", chatSessionId)
                  .put("messageId", messageId)
                  .put("replyText", replyText)
@@ -543,7 +922,13 @@ index 6dbc40e0..34d46062 100644
                  .put("createdAtMs", nowMs)
                  .toString()
                  .toByteArray(Charsets.UTF_8)
-@@ -585,6 +609,7 @@ object WearCodecBridge {
+             try {
+                 Tasks.await(msgClient.sendMessage(watchNodeId, WearBridgeStore.PATH_CODEC_RING, payload), 10, TimeUnit.SECONDS)
++                Log.i(TAG, "Dispatched Codec ring $ringId (reason=$reason) to watch node $watchNodeId")
+                 markRingSeen(seenPrefs, ringId, nowMs)
+             } catch (t: Throwable) {
+                 Log.w(TAG, "Failed sending Codec ring $ringId to watch: ${t.message}")
+@@ -585,6 +611,7 @@ object WearCodecBridge {
              }
              val ringId = parsed.optString("ringId", "").trim()
              if (!VALID_ID_REGEX.matches(ringId)) return@execute
@@ -551,7 +936,7 @@ index 6dbc40e0..34d46062 100644
              val status = if (parsed.optString("status", "acked") == "dismissed") "dismissed" else "acked"
              val body = JSONObject().put("status", status).toString()
              executePostJson(appContext, "v1/agent-rings/$ringId/ack", body)
-@@ -601,6 +626,7 @@ object WearCodecBridge {
+@@ -601,6 +628,7 @@ object WearCodecBridge {
              }
              val ringId = parsed.optString("ringId", "").trim()
              if (!VALID_ID_REGEX.matches(ringId)) return@execute
@@ -559,12 +944,13 @@ index 6dbc40e0..34d46062 100644
              val cached = getRingMeta(ringId)
              val agentId = parsed.optString("agentId", "").trim().ifEmpty { cached?.agentId.orEmpty() }
              val audioUrl = parsed.optString("audioUrl", "").trim().ifEmpty { cached?.audioUrl.orEmpty() }
-@@ -635,6 +661,140 @@ object WearCodecBridge {
+@@ -635,6 +663,161 @@ object WearCodecBridge {
          }
      }
  
 +    fun cancelIncomingPhoneRingNotification(context: Context, ringId: String) {
 +        if (ringId.isBlank()) return
++        IncomingAgentCallActivity.dismissIfShowing(ringId)
 +        try {
 +            NotificationManagerCompat.from(context.applicationContext).cancel(ringId.hashCode())
 +        } catch (_: Throwable) {
@@ -599,6 +985,7 @@ index 6dbc40e0..34d46062 100644
 +        title: String,
 +        message: String,
 +        isCallLike: Boolean,
++        watchConnected: Boolean = false,
 +    ) {
 +        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
 +            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
@@ -630,7 +1017,25 @@ index 6dbc40e0..34d46062 100644
 +                )
 +            }
 +
-+            val launchIntent = context.packageManager.getLaunchIntentForPackage(context.packageName)?.apply {
++            // Full-screen and notification-tap open the dedicated ringing UI (never auto-answering).
++            val ringScreenIntent = Intent(context, IncomingAgentCallActivity::class.java).apply {
++                addFlags(
++                    Intent.FLAG_ACTIVITY_NEW_TASK or
++                        Intent.FLAG_ACTIVITY_SINGLE_TOP or
++                        Intent.FLAG_ACTIVITY_NO_USER_ACTION,
++                )
++                putExtra(EXTRA_INCOMING_RING_JSON, ring.toString())
++                putExtra(EXTRA_INCOMING_RING_ID, ringId)
++            }
++            val fullScreenPi = PendingIntent.getActivity(
++                context,
++                ("ringscreen_$ringId").hashCode(),
++                ringScreenIntent,
++                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
++            )
++
++            // Explicit Answer action jumps directly into MainActivity to play speech and open voice mode.
++            val answerIntent = context.packageManager.getLaunchIntentForPackage(context.packageName)?.apply {
 +                addFlags(
 +                    Intent.FLAG_ACTIVITY_NEW_TASK or
 +                        Intent.FLAG_ACTIVITY_SINGLE_TOP or
@@ -639,7 +1044,7 @@ index 6dbc40e0..34d46062 100644
 +                putExtra(EXTRA_INCOMING_RING_JSON, ring.toString())
 +                putExtra(EXTRA_INCOMING_RING_ID, ringId)
 +            }
-+            val answerPi = launchIntent?.let {
++            val answerPi = answerIntent?.let {
 +                PendingIntent.getActivity(
 +                    context,
 +                    ringId.hashCode(),
@@ -673,16 +1078,17 @@ index 6dbc40e0..34d46062 100644
 +                .setPriority(NotificationCompat.PRIORITY_MAX)
 +                .setCategory(if (isCallLike) NotificationCompat.CATEGORY_CALL else NotificationCompat.CATEGORY_MESSAGE)
 +                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
++                .setLocalOnly(watchConnected)
 +                .setAutoCancel(true)
 +                .setOngoing(isCallLike)
 +                .setTimeoutAfter(INCOMING_CALL_TIMEOUT_MS)
 +                .setVibrate(INCOMING_CALL_VIBRATION_MS)
++                .setContentIntent(if (isCallLike) fullScreenPi else (answerPi ?: fullScreenPi))
 +                .apply {
++                    if (isCallLike) {
++                        setFullScreenIntent(fullScreenPi, true)
++                    }
 +                    if (answerPi != null) {
-+                        setContentIntent(answerPi)
-+                        if (isCallLike) {
-+                            setFullScreenIntent(answerPi, true)
-+                        }
 +                        addAction(0, if (isCallLike) "Answer" else "Open", answerPi)
 +                    }
 +                    addAction(0, "Later", dismissPi)
