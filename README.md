@@ -39,6 +39,27 @@ Self-hosted personal memory backend, Android client (**reMIND**), and Wear OS wa
   </tr>
 </table>
 
+<table>
+  <tr>
+    <td align="center" width="25%">
+      <img src="docs/assets/watch-home.png" alt="Wear OS home screen with capture dial and agent card" width="180" /><br />
+      <sub><b>Watch Home</b><br />Silero VAD dial &amp; agent card</sub>
+    </td>
+    <td align="center" width="25%">
+      <img src="docs/assets/watch-codec.png" alt="Wear OS Codec hands-free voice call screen" width="180" /><br />
+      <sub><b>Wrist Codec</b><br />Continuous AUTO voice calls</sub>
+    </td>
+    <td align="center" width="25%">
+      <img src="docs/assets/watch-ring.png" alt="Wear OS full-screen incoming callback ring" width="180" /><br />
+      <sub><b>Callback Ring</b><br />Async work calls back when ready</sub>
+    </td>
+    <td align="center" width="25%">
+      <img src="docs/assets/watch-approval.png" alt="Wear OS wrist approval card with Allow and Deny" width="180" /><br />
+      <sub><b>Wrist Approvals</b><br />One-tap Allow once / Deny</sub>
+    </td>
+  </tr>
+</table>
+
 ## Architecture
 
 ```mermaid

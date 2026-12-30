@@ -2,6 +2,27 @@
 
 `wear/` is a standalone Wear OS 3-6 (Android 11-16) companion app for **reMIND** that turns a Wear OS watch (Samsung Galaxy Watch 4/5/6/7/Ultra, Pixel Watch, OnePlus Watch) into a voice-activated, flash-buffered recording device alongside or in place of an Omi BLE pendant.
 
+<table>
+  <tr>
+    <td align="center" width="25%">
+      <img src="assets/watch-home.png" alt="Wear OS home screen with capture dial and agent card" width="170" /><br />
+      <sub><b>Home &amp; Capture Dial</b></sub>
+    </td>
+    <td align="center" width="25%">
+      <img src="assets/watch-codec.png" alt="Wear OS Codec hands-free voice call screen" width="170" /><br />
+      <sub><b>Wrist Codec (AUTO)</b></sub>
+    </td>
+    <td align="center" width="25%">
+      <img src="assets/watch-ring.png" alt="Wear OS full-screen incoming callback ring" width="170" /><br />
+      <sub><b>Callback Ring</b></sub>
+    </td>
+    <td align="center" width="25%">
+      <img src="assets/watch-approval.png" alt="Wear OS wrist approval card" width="170" /><br />
+      <sub><b>Wrist Approvals</b></sub>
+    </td>
+  </tr>
+</table>
+
 ## Architecture
 
 ```text
@@ -60,6 +81,8 @@ adb pair <watch-ip>:<pair-port> <6-digit-code>
 adb connect <watch-ip>:<debug-port>
 adb install -r dist/remind-wear-release.apk
 ```
+
+*Phone-only sideload (no PC):* You can also push `remind-wear-release.apk` directly from your Android phone over Wireless Debugging using **Wear Installer 2** or **Bugjaeger**.
 
 ### Galaxy Watch Ultra Quick Button Setup
 `reMIND` registers as a launcher app, Wear OS Tile, and `ASSIST`/`VOICE_ASSIST` target. On Samsung Galaxy Watch Ultra, map the orange Quick Button under **Settings -> Buttons and gestures -> Quick button -> Open app -> reMIND** (or add the `reMIND` Tile next to your watch face).
