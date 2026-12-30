@@ -1,6 +1,6 @@
 # Architecture & Upstream Patch Policy
 
-Technical reference for the `omi-selfhost` service topology, internal contracts, storage layout, and pinned upstream patch series.
+Technical reference for the `reMIND` service topology, internal contracts, storage layout, and pinned upstream patch series.
 
 ## Service Topology
 
@@ -50,11 +50,26 @@ flowchart TD
   - `0001-selfhost-seams.patch`: Local storage backend, LLM gateway routing, self-hosted STT/embedding/LID/TTS endpoints, offline sync backfill, and storage purge support.
   - `0002-local-storage-auth-and-proxy.patch`: Fail-closed `/_local/storage` auth (signed URLs + Bearer JWTs) and `X-Forwarded-Proto` HTTPS link rewriting.
   - `0003-hybrid-bm25-stopwords.patch`: Filters common English stopwords in hybrid BM25 scoring so stopword-only matches do not invert vector relevance in `rrf_rerank`.
+  - `0004-device-calendar.patch`: Self-hosted native Android Device Calendar integration seams.
+  - `0005-selfhost-inline-conversation-audio-merge.patch`: Inline v3 conversation audio merge without Cloud Tasks.
+  - `0006-selfhost-sync-speaker-resolution-and-prompts.patch`: Offline sync speaker resolution and identification prompts.
+  - `0007-selfhost-local-backfill-delivery.patch`: Reliable local backfill delivery for batch-synced wearables.
+  - `0008-selfhost-speaker-teaching-selection.patch`: Self-hosted speaker sample selection and voiceprint enrollment fixes.
+  - `0009-selfhost-mcp-granular-scopes.patch`: Granular per-agent MCP scopes, presets, `dry_run` previews, and triage tools ([docs/MCP.md](MCP.md)).
+  - `0010-selfhost-external-agents.patch`: External agent registry, encrypted `auth_header` store, OpenAI SSE + Agent Contract adapters, Option-A thread routing, 3-step TTS, and `/voice-turn` ([docs/AGENTS.md](AGENTS.md)).
+  - `0011-selfhost-approval-queue.patch`: Server-side approval queue, gated MCP mutations, and proactive watch ring inbox.
+  - `0012-selfhost-external-agent-chat-isolation.patch`: Per-agent chat session history isolation.
+  - `0013-selfhost-voice-frontdesk-and-callbacks.patch`: Opt-in Voice Front-Desk triage, async detach, and `callback_ready` audio ring delivery.
+  - `0014-selfhost-agents-hardening.patch`: SSRF guard (`models/external_agent_net_safety.py`), strict `audio_url` path enforcement, `agents.notify` scope & rate limits, REST MCP approval-gate parity, disk-backed multi-worker voice audio store, atomic Lua Redis claim lock, MCP key revocation re-check, SSE approval validation, and interactive STT surface header.
 - **Native auth & hardening (`patches/auth/`):**
   - `0001-native-selfhost-auth.patch`: Email/password registration, login, refresh token rotation, and JWT verification stored in Kor/Postgres in place of Firebase Auth.
   - `0002-selfhost-unlimited.patch`: Opt-in `OMI_SELFHOST_UNLIMITED` paywall and free-tier quota bypass.
   - `0003-auth-hardening.patch`: Fail-closed secret validation, sliding-window auth rate limiting, and `/v1/auth/change-password` + operator reset hooks.
-- **Mobile (`mobile/patches/`):** `0001-selfhost-mobile.patch`, `0002-pin-posthog-android.patch`, `0003-selfhost-ux-branding.patch`, and `apply_home_auth.py` for native self-hosted auth, configurable `API_BASE_URL` and `OMI_APP_NAME` (`Self-Host Omi`), self-hosted auth/privacy copy, and external telemetry/SDK isolation.
+- **Mobile (`mobile/patches/`):**
+  - `0001`–`0008` + `apply_home_auth.py`: Native self-hosted auth, runtime `API_BASE_URL`, `reMIND` visual identity & navbar, Android Device Calendar sync, integrations polish, and external telemetry/SDK isolation.
+  - `0009`–`0011`: Wear OS DataLayer companion bridge, auth refresh, and speaker review people refresh.
+  - `0012`–`0013`, `0016`: Scoped MCP key presets UI, Ask-Agent bar, chat agent switcher, Settings Agents page, and per-agent chat history isolation.
+  - `0014`–`0015`, `0017`–`0018`: Android Wear Codec & approval/ring bridge, Phone Voice Mode (`AUTO`/`HOLD`), safe `audio_url` checks, and the in-app Phone Approvals sheet (`ApprovalsProvider`, `ApprovalsSheet`, Chat header pill, Settings `Approvals` row).
 
 ### omelas-tech/kor (`services/kor/upstream.env`)
 

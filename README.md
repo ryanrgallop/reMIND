@@ -14,11 +14,30 @@ Self-hosted personal memory backend, Android client (**reMIND**), and Wear OS wa
 | Component | Path | Summary |
 | --- | --- | --- |
 | **Backend stack** | `docker-compose.yml`, `services/`, `patches/` | FastAPI backend, native email/password auth, Kor (Firestore on Postgres), Redis, Typesense, Qdrant, local signed audio storage, inline v3 audio merge, WeSpeaker diarization, Kokoro TTS, and scheduler |
-| **Android app (`reMIND`)** | `mobile/`, `scripts/build-android.sh` | Self-hosted Android client with runtime server URL, native auth, Android Device Calendar sync, on-device Whisper STT option, Omi BLE pendant support, and multi-device recording switcher |
+| **Android app (`reMIND`)** | `mobile/`, `scripts/build-android.sh` | Self-hosted Android client with runtime server URL, native auth, Ask-Agent chat & Phone Voice Mode (`AUTO`/`HOLD`), in-app Approvals sheet, Android Device Calendar sync, on-device Whisper STT, Omi BLE pendant support, and multi-device recording switcher |
 | **Wear OS companion** | `wear/`, `scripts/build-wear.sh` | Standalone Wear OS 3-6 watch recorder + Codec hands-free voice call UI (`AUTO`/`HOLD`), full-screen callback ringing, and wrist approval cards ([docs/WEAR_OS.md](docs/WEAR_OS.md)) |
 | **MCP server** | `/v1/mcp`, [docs/MCP.md](docs/MCP.md) | Built-in Streamable HTTP MCP server with per-agent granular CRUD/speaker/triage scopes, permission presets, and `dry_run` previews |
 | **External agents** | `/v1/external-agents`, [docs/AGENTS.md](docs/AGENTS.md) | Route Ask-Agent chat and voice turns to OpenAI-compatible SSE servers or custom reMIND Agent Contract adapters (`scripts/mock-agent-server.py`) with 3-step per-agent TTS |
 | **Hardware overlays** | `docker-compose.gpu.yml`, `docker-compose.mlx.yml` | Optional Linux NVIDIA CUDA ([docs/GPU.md](docs/GPU.md)) and Apple Silicon Metal host-bridge ([docs/APPLE_SILICON.md](docs/APPLE_SILICON.md)) acceleration |
+
+## App Preview
+
+<table>
+  <tr>
+    <td align="center" width="33%">
+      <img src="docs/assets/phone-agents.png" alt="reMIND External Agents settings screen" width="240" /><br />
+      <sub><b>External Agents</b><br />reMIND Agent Contract &amp; OpenAI SSE</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="docs/assets/phone-voice-mode.png" alt="reMIND Phone Voice Mode sheet" width="240" /><br />
+      <sub><b>Phone Voice Mode</b><br />Hands-free AUTO &amp; Hold-to-Talk</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="docs/assets/phone-approvals.png" alt="reMIND Phone Approvals sheet with dry-run preview" width="240" /><br />
+      <sub><b>In-App Approvals</b><br />Allow once / Deny with dry-run preview</sub>
+    </td>
+  </tr>
+</table>
 
 ## Architecture
 
@@ -129,7 +148,7 @@ python3 scripts/verify-stack.py --llm-mode mock --build
 COMPOSE_PROJECT_NAME=omi-selfhost python3 scripts/verify-stack.py --use-running
 ```
 
-`scripts/verify-stack.py` verifies live `/v4/listen` finalization, offline `/v2/sync-local-files` with Opus frames, speaker enrollment and 2-speaker diarization, Typesense + Qdrant search, Ask Omi chat with PDF attachment + Kokoro TTS, and daily summary + full account storage purge.
+`scripts/verify-stack.py` verifies live `/v4/listen` finalization, offline `/v2/sync-local-files` with Opus frames, speaker enrollment and 2-speaker diarization, Typesense + Qdrant search, Ask-Agent chat with PDF attachment + Kokoro TTS, and daily summary + full account storage purge.
 
 4. **Set up HTTPS reverse proxy (for physical phones):**
 
@@ -183,7 +202,7 @@ EMBED_MODEL=nomic-embed-text
 EMBED_DIMS=768
 ```
 
-If Ollama runs on the same Linux/macOS host, ensure it listens on an interface reachable from containers (`OLLAMA_HOST=0.0.0.0:11434` when required by your Docker runtime) and raise its context window to at least **32K** (`OLLAMA_CONTEXT_LENGTH=32768`). Ollama's default 4096-token context silently truncates Ask Omi's tool/attachment prompts and memory extraction. Use a **14B+ instruction-following model** (for example `qwen2.5:14b` or `qwen3:32b`; smaller 7B models can fail strict JSON parsing on memory extraction).
+If Ollama runs on the same Linux/macOS host, ensure it listens on an interface reachable from containers (`OLLAMA_HOST=0.0.0.0:11434` when required by your Docker runtime) and raise its context window to at least **32K** (`OLLAMA_CONTEXT_LENGTH=32768`). Ollama's default 4096-token context silently truncates chat tool/attachment prompts and memory extraction. Use a **14B+ instruction-following model** (for example `qwen2.5:14b` or `qwen3:32b`; smaller 7B models can fail strict JSON parsing on memory extraction).
 
 ### vLLM
 
@@ -273,7 +292,7 @@ See [docs/OPERATIONS.md](docs/OPERATIONS.md) for the full operations runbook.
 
 ## Pinned Upstream Revision Policy
 
-`omi-selfhost` builds against exact upstream commit SHAs rather than floating branches so every patch series (`git apply --check`) and build remains reproducible:
+`reMIND` builds against exact upstream commit SHAs rather than floating branches so every patch series (`git apply --check`) and build remains reproducible:
 
 | Upstream | Repository | Pinned Commit | Pin File | Patch Series |
 | --- | --- | --- | --- | --- |
@@ -295,11 +314,11 @@ When bumping a pinned upstream SHA:
 - **Docker build DNS failures on Colima:** Pass `--network=host` to manual `docker build` commands (`docker-compose.yml` and `scripts/build-android.sh` already set this).
 - **Android APK build OOM or slowness on macOS / `<8 GiB` Docker VMs:** The builder container targets `linux/amd64`. On Apple Silicon Macs, R8 minification under x86_64 emulation can OOM in a `6 GiB` Docker VM. Allocate at least `8 GiB` RAM to your Docker VM, run `.github/workflows/build-android.yml` on `ubuntu-latest`, or build natively with Flutter `3.44.5` (see [mobile/README.md](mobile/README.md)).
 
-## Features & Limitations (v0.2)
+## Features & Limitations
 
-`omi-selfhost` v0.2 is verified end-to-end against both the built-in mock LLM and live OpenAI-compatible providers (`scripts/verify-stack.py`), the automated clean-volume restore drill (`scripts/restore-drill.sh`), and a live Android emulator running the sideloaded APK against a local Compose stack.
+`reMIND` is verified end-to-end against both the built-in mock LLM and live OpenAI-compatible providers (`scripts/verify-stack.py`), the automated clean-volume restore drill (`scripts/restore-drill.sh`), backend/Flutter/Wear unit tests in CI, and sideloaded Android phone + Wear OS devices running against a local Compose stack.
 
-| Capability | Status in v0.2 | Notes |
+| Capability | Status | Notes |
 | --- | --- | --- |
 | Core backend, Kor/Postgres, Redis, Typesense, Qdrant | Supported | Single `docker compose up -d --build --wait` stack with healthchecks and `scheduler` background loops |
 | Native auth, rate limiting, password reset | Supported | Email/password `/v1/auth/*` with JWT rotation, fail-closed secrets, `./scripts/init-env.sh`, `./scripts/reset-password.sh` |
@@ -307,10 +326,13 @@ When bumping a pinned upstream SHA:
 | Authenticated `/_local/storage`, inline audio merge & HTTPS proxy | Supported | Fail-closed signed URLs / Bearer JWTs, inline v3 conversation audio merge (no Cloud Tasks required), and `X-Forwarded-Proto` rewriting (`docs/REVERSE_PROXY.md`) |
 | BYO LLM & embeddings + local document Q&A | Supported | OpenAI-compatible `/v1` via `llm-shim` (Ollama, vLLM, OpenRouter, MLX) + local `/v1/files` extraction |
 | Local or external STT, speaker diarization, LID, TTS | Supported | CPU `whisper-small` default (`speech`), CUDA overlay (`docs/GPU.md`), Apple Silicon Metal overlay (`docs/APPLE_SILICON.md`), Kokoro TTS |
+| Streamable HTTP MCP server & scoped keys | Supported | Granular CRUD/speaker/triage/`agents.notify` scopes, presets, `dry_run` previews, and approval-gated writes ([docs/MCP.md](docs/MCP.md)) |
+| External agents, Voice Mode & async callbacks | Supported | OpenAI SSE + reMIND Agent Contract adapters, Option-A thread routing, 3-step per-agent TTS, Phone Voice Mode (`AUTO`/`HOLD`), and async `callback_ready` rings ([docs/AGENTS.md](docs/AGENTS.md)) |
+| Interactive action approvals (Phone & Watch) | Supported | Server-side queue for gated MCP mutations and external agent actions with `Allow once` / `Deny` cards on both Android phone and Wear OS watch (plus REST fallback) |
 | Backup, restore, upgrade & restore drill | Supported | `./scripts/backup.sh`, `./scripts/restore.sh`, `./scripts/upgrade.sh`, `./scripts/restore-drill.sh` (`docs/OPERATIONS.md`) |
-| Android mobile client (`mobile/`) | Supported (Android only) | `reMIND` APK builder (`./scripts/build-android.sh` + CI), native auth, runtime Server URL, native Android Device Calendar sync, on-device Whisper STT option, signed playback, firmware 3.0.21 ring parser |
+| Android mobile client (`mobile/`) | Supported (Android only) | `reMIND` APK builder (`./scripts/build-android.sh` + CI), native auth, runtime Server URL, Ask-Agent chat & Phone Voice Mode, in-app Approvals sheet, Android Device Calendar sync, on-device Whisper STT, signed playback, firmware 3.0.21 ring parser |
 | Wear OS watch companion (`wear/`) | Supported (Wear OS 3-6) | Silero VAD-gated Opus flash-buffered watch recorder (`./scripts/build-wear.sh` + unified CI), hands-free Codec voice calls with full-screen callback ringing, wrist approval cards, charging-only upload toggle, coexists with Omi pendant ([docs/WEAR_OS.md](docs/WEAR_OS.md)) |
-| iOS mobile client | Not supported yet | Android-only in v0.2; no iOS build or TestFlight packaging yet |
+| iOS mobile client | Not supported yet | Android-only currently; no iOS build or TestFlight packaging yet |
 | Push notifications (FCM) | Disabled by design | External Firebase/Crashlytics/Intercom/Analytics SDKs are isolated off; no push notifications are sent |
 | Dream background agent sweeps | Opt-in (`DREAM_AGENT_ENABLED=true`) | Runs in `scheduler` during `DREAM_SWEEP_HOURS` (`1,2,3,4` local by default) on your BYO LLM (14B+/32K+ recommended) |
 | macOS desktop app | Backend ready (`--profile desktop`); client planned | `desktop-backend` Compose profile + offline FluidAudio CoreML seeder ready; see [docs/DESKTOP.md](docs/DESKTOP.md) for remaining Swift native-auth seams |
