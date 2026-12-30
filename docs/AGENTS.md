@@ -39,9 +39,10 @@ All endpoints require a standard reMIND Bearer JWT (`Authorization: Bearer <toke
 | `POST /v1/external-agents/{agent_id}/voice-turn` | Transcribe an audio clip, run an Option A turn, and synthesize reply audio via 3-step TTS (SSE or JSON) |
 | `GET /v1/external-agents/{agent_id}/voice-audio/{audio_id}` | Fetch synthesized audio bytes produced by `/voice-turn` (300 s cache TTL) |
 | `POST /v1/external-agents/{agent_id}/approval-requests` | Enqueue an out-of-band external agent approval request (accepts user JWT or MCP API key) and ring the watch |
-| `POST /v1/external-agents/{agent_id}/ring` | Send a proactive agent-to-watch Codec ring (`completed_work`, `approval_pending`, or `alert`; accepts user JWT or MCP API key) |
+| `POST /v1/external-agents/{agent_id}/ring` | Send a proactive agent call/ring (`completed_work`, `callback_ready`, `approval_pending`, or `alert`, optional `speak: true` server-side TTS; accepts user JWT or MCP API key) |
 | `GET /v1/approvals` | List approval requests (`?status=pending|approved|denied|expired|failed`) |
-| `GET /v1/approvals/watch-inbox` | Fetch pending approvals and pending proactive rings for the Wear OS companion bridge |
+| `GET /v1/approvals/watch-inbox` | Fetch pending approvals and pending proactive rings for the phone and Wear OS companion bridge |
+| `GET /v1/approvals/watch-inbox/stream` | Server-Sent Events stream pushing live `inbox` snapshots whenever a proactive ring or approval changes (zero-FCM delivery) |
 | `POST /v1/approvals/{approval_id}/decision` | Resolve a pending approval with `allow_once` or `deny` (user JWT only; executes gated MCP mutation or delivers agent callback) |
 | `POST /v1/agent-rings/{ring_id}/ack` | Mark a proactive watch ring as `acked` or `dismissed` |
 
@@ -284,20 +285,23 @@ When an agent advertises `capabilities.approvals: true` and emits an `approval_r
 }
 ```
 
-### 5. Proactive Agent-to-Watch Ring (`POST /v1/external-agents/{agent_id}/ring`)
+### 5. Proactive Agent-to-Phone & Watch Ring (`POST /v1/external-agents/{agent_id}/ring`)
 
-Agents can proactively ring the wrist Codec screen when background work finishes (`completed_work` or `callback_ready`) or confirmation is needed (`approval_pending`). Authenticated with either a user JWT or an `omi_mcp_...` API key explicitly granted the opt-in `agents.notify` scope (rate-limited to `30/min` per user by default):
+Agents can proactively call the user's phone and wrist Codec screen when background work finishes (`completed_work` or `callback_ready`), an urgent alert hits (`alert`), or confirmation is needed (`approval_pending`). Authenticated with either a user JWT or an `omi_mcp_...` API key explicitly granted the opt-in `agents.notify` scope (rate-limited to `30/min` per user by default):
 
 ```json
 {
-  "reason": "completed_work",
+  "reason": "callback_ready",
   "title": "Digest Ready",
   "message": "Summarized 4 calls from this afternoon.",
-  "priority": "normal"
+  "priority": "normal",
+  "speak": true
 }
 ```
 
-When `audio_url` is supplied (for `callback_ready` rings), it must be a server-relative `/v1/external-agents/{agent_id}/voice-audio/{audio_id}` path matching the target agent; external URLs are rejected (`422`) so client Bearer tokens are never sent off-origin.
+- Set `"speak": true` (with optional `"voice_id"` and `"response_format": "mp3"|"wav"`) to have `omi-backend` synthesize `reply_text` (or `message`) through the agent's 3-step TTS pipeline and attach a server-relative `audio_url` automatically. If TTS fails transiently, the ring is still delivered as text.
+- On self-hosted Android installs without Firebase/FCM, the phone companion maintains a lightweight SSE listener (`GET /v1/approvals/watch-inbox/stream`) that wakes both the phone (incoming-call notification with **Answer** / **Later**) and the paired Wear OS watch within a second. Answering on either device silences the other, plays the synthesized voice clip, and opens live hands-free voice chat.
+- When `audio_url` is supplied manually, it must be a server-relative `/v1/external-agents/{agent_id}/voice-audio/{audio_id}` path matching the target agent; external URLs are rejected (`422`) so client Bearer tokens are never sent off-origin.
 
 Approval **decisions** (`POST /v1/approvals/{approval_id}/decision`) strictly require a user JWT and reject MCP API keys so an external agent can never approve its own requests. Interactive **Allow once** / **Deny** approval cards are available in both the Android phone app (pending pill in the Chat header and **Settings -> Approvals**, with expandable arguments/preview and optional decision notes) and the Wear OS watch, plus REST API fallback for headless callers.
 
