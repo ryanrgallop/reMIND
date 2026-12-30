@@ -234,7 +234,7 @@ You may also return `X-External-Thread-Id` (or `X-Thread-Id`) as an HTTP respons
 | --- | --- | --- |
 | `status` | `{"text": "Checking memories...", "external_thread_id": "..."}` | Intermediate thinking or status line |
 | `tool` | `{"name": "search_memories", "status": "running", "text": "Searching memories"}` | Tool invocation progress |
-| `approval_request` | `{"approval_id": "ext-42", "title": "Send invite", "summary": "...", "action_type": "calendar_invite", "arguments": {}, "callback_url": "/approvals/ext-42/decision"}` | Enqueues a pending server-side approval and rings the Wear OS watch (REST API fallback when no watch is paired) |
+| `approval_request` | `{"approval_id": "ext-42", "title": "Send invite", "summary": "...", "action_type": "calendar_invite", "arguments": {}, "callback_url": "/approvals/ext-42/decision"}` | Enqueues a pending server-side approval shown in the phone app (`Approvals` sheet) and rings the Wear OS watch |
 | `delta` | `{"text": "Alex asked you to "}` | Incremental reply text chunk (also accepts `delta` or `content`) |
 | `done` | `{"text": "<full reply>", "external_thread_id": "thread-main", "finish_reason": "stop"}` | Final event; if `text` is omitted, reMIND joins prior `delta` chunks |
 | `error` | `{"code": "upstream_error", "message": "...", "retryable": false}` | Terminal failure (`code: "timeout"` and `"cancelled"` map to typed errors) |
@@ -299,7 +299,7 @@ Agents can proactively ring the wrist Codec screen when background work finishes
 
 When `audio_url` is supplied (for `callback_ready` rings), it must be a server-relative `/v1/external-agents/{agent_id}/voice-audio/{audio_id}` path matching the target agent; external URLs are rejected (`422`) so client Bearer tokens are never sent off-origin.
 
-Approval **decisions** (`POST /v1/approvals/{approval_id}/decision`) strictly require a user JWT and reject MCP API keys so an external agent can never approve its own requests. Currently interactive approval cards render on the Wear OS watch (phone/desktop callers can resolve via REST API; an in-app phone approval UI is planned).
+Approval **decisions** (`POST /v1/approvals/{approval_id}/decision`) strictly require a user JWT and reject MCP API keys so an external agent can never approve its own requests. Interactive **Allow once** / **Deny** approval cards are available in both the Android phone app (pending pill in the Chat header and **Settings -> Approvals**, with expandable arguments/preview and optional decision notes) and the Wear OS watch, plus REST API fallback for headless callers.
 
 ## Option A Thread Model & Chat/Voice Routing
 
