@@ -1,0 +1,535 @@
+diff --git a/app/lib/env/backend_url_override.dart b/app/lib/env/backend_url_override.dart
+index 272ef76831..2c4b44211e 100644
+--- a/app/lib/env/backend_url_override.dart
++++ b/app/lib/env/backend_url_override.dart
+@@ -58,6 +58,39 @@ final class BackendUrlOverride {
+     }
+   }
+ 
++  /// Restores a persisted override, or seeds and persists a valid build-time
++  /// self-hosted default so upgrading later to a universal APK retains the server URL.
++  static String? restoreWithSelfhostDefault({
++    required String persistedUrl,
++    required String defaultSelfhostUrl,
++    required void Function(String normalizedUrl) persist,
++    bool? runtimeAllowed,
++  }) {
++    final allowed = runtimeAllowed ?? runtimeOverrideAllowed;
++    if (!allowed) {
++      Env.clearApiBaseUrlOverride();
++      return null;
++    }
++    final persisted = persistedUrl.trim();
++    if (persisted.isNotEmpty && restore(persisted, runtimeAllowed: true)) {
++      return Env.apiBaseUrl;
++    }
++    final fallback = defaultSelfhostUrl.trim();
++    if (fallback.isEmpty) {
++      Env.clearApiBaseUrlOverride();
++      return null;
++    }
++    try {
++      final normalized = BackendUrlOverride.parse(fallback).url;
++      persist(normalized);
++      Env.overrideApiBaseUrl(normalized);
++      return normalized;
++    } on FormatException {
++      Env.clearApiBaseUrlOverride();
++      return null;
++    }
++  }
++
+   static bool _isPrivateHost(String host) {
+     final normalized = host.toLowerCase();
+     if (normalized.endsWith('.local')) {
+diff --git a/app/lib/main.dart b/app/lib/main.dart
+index af41b1429a..fc46ac33a2 100644
+--- a/app/lib/main.dart
++++ b/app/lib/main.dart
+@@ -323,7 +323,11 @@ Future _init() async {
+ 
+   await PhysicalQualification.startupStage('shared_preferences', SharedPreferencesUtil.init);
+   // Persisted override must be live before self-hosted auth restore, auth resolution, and product traffic.
+-  BackendUrlOverride.restore(SharedPreferencesUtil().customBackendUrl);
++  BackendUrlOverride.restoreWithSelfhostDefault(
++    persistedUrl: SharedPreferencesUtil().customBackendUrl,
++    defaultSelfhostUrl: Env.defaultSelfhostApiBaseUrl,
++    persist: (url) => SharedPreferencesUtil().customBackendUrl = url,
++  );
+   if (Env.selfhostedAuth) {
+     await PhysicalQualification.startupStage('selfhost_auth_restore', AuthService.instance.restoreSelfhostSession);
+   }
+diff --git a/app/lib/mobile/mobile_app.dart b/app/lib/mobile/mobile_app.dart
+index 3b159968aa..5e57fd14ed 100644
+--- a/app/lib/mobile/mobile_app.dart
++++ b/app/lib/mobile/mobile_app.dart
+@@ -1,6 +1,7 @@
+ import 'dart:async';
+ import 'package:omi/services/account_cutover/account_cutover_runtime.dart';
+ import 'package:omi/core/app_shell.dart';
++import 'package:omi/env/env.dart';
+ import 'package:flutter/material.dart';
+ 
+ import 'package:provider/provider.dart';
+@@ -58,6 +59,7 @@ class _MobileAppState extends State<MobileApp> {
+           return AccountDeletionGate(
+             key: ValueKey(authProvider.currentUid ?? SharedPreferencesUtil().uid),
+             check: authProvider.checkAccountDeletion,
++            selfhostServerRecovery: Env.selfhostedAuth,
+             onFinished: () =>
+                 Navigator.of(context).pushAndRemoveUntil(omiPageRoute(builder: (_) => const AppShell()), (_) => false),
+             onRestored: () {
+diff --git a/app/lib/pages/onboarding/auth.dart b/app/lib/pages/onboarding/auth.dart
+index 23ba1e6451..c72631d233 100644
+--- a/app/lib/pages/onboarding/auth.dart
++++ b/app/lib/pages/onboarding/auth.dart
+@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
+ import 'package:font_awesome_flutter/font_awesome_flutter.dart';
+ import 'package:provider/provider.dart';
+ 
++import 'package:omi/backend/preferences.dart';
+ import 'package:omi/env/backend_url_override.dart';
+ import 'package:omi/env/env.dart';
+ import 'package:omi/pages/onboarding/widgets/onboarding_card.dart';
+@@ -123,6 +124,12 @@ class _AuthComponentState extends State<AuthComponent> {
+     if (_editingServerUrl || currentServer.isEmpty) {
+       final ok = await _probeAndApplyServer(_serverUrlController.text, persist: true);
+       if (!ok || !mounted) return;
++    } else if (SharedPreferencesUtil().customBackendUrl.trim().isEmpty) {
++      try {
++        provider.applySelfhostServerUrl(currentServer);
++      } on FormatException {
++        // Keep current runtime URL if it cannot be normalized.
++      }
+     }
+     final email = _emailController.text.trim();
+     final password = _passwordController.text;
+diff --git a/app/lib/pages/settings/restore_account.dart b/app/lib/pages/settings/restore_account.dart
+index 8afbce565f..f424889693 100644
+--- a/app/lib/pages/settings/restore_account.dart
++++ b/app/lib/pages/settings/restore_account.dart
+@@ -2,6 +2,12 @@ import 'package:flutter/material.dart';
+ 
+ import 'package:omi/backend/http/api/account_deletion.dart';
+ import 'package:omi/backend/http/api_result.dart';
++import 'package:omi/backend/preferences.dart';
++import 'package:omi/env/backend_url_override.dart';
++import 'package:omi/env/env.dart';
++import 'package:omi/services/auth/selfhost_auth_service.dart';
++import 'package:omi/services/auth_service.dart';
++import 'package:omi/services/connectivity_service.dart';
+ import 'package:omi/ui/ui.dart';
+ import 'package:omi/utils/l10n_extensions.dart';
+ import 'package:omi/utils/auth/finish_account_deletion.dart';
+@@ -149,25 +155,113 @@ class _RestoreAccountState extends State<RestoreAccount> {
+ /// Construct product widgets only after status is known. Older endpoints are
+ /// supported, while network failures remain retryable rather than masquerading as active accounts.
+ class AccountDeletionGate extends StatefulWidget {
+-  const AccountDeletionGate(
+-      {super.key,
+-      required this.check,
+-      required this.productBuilder,
+-      required this.onFinished,
+-      required this.onRestored});
++  const AccountDeletionGate({
++    super.key,
++    required this.check,
++    required this.productBuilder,
++    required this.onFinished,
++    required this.onRestored,
++    this.selfhostServerRecovery = false,
++    this.apiBaseUrlProvider,
++    this.probeServer,
++    this.applyServerUrl,
++  });
+   final Future<ApiResult<AccountDeletionStatus>> Function({bool refresh}) check;
+   final WidgetBuilder productBuilder;
+   final VoidCallback onFinished;
+   final VoidCallback onRestored;
++  final bool selfhostServerRecovery;
++  final String Function()? apiBaseUrlProvider;
++  final Future<SelfhostServerProbe> Function(String url)? probeServer;
++  final void Function(String normalizedUrl)? applyServerUrl;
+ 
+   @override
+   State<AccountDeletionGate> createState() => _AccountDeletionGateState();
+ }
+ 
+ class _AccountDeletionGateState extends State<AccountDeletionGate> {
+-  late Future<ApiResult<AccountDeletionStatus>> _status = widget.check();
++  Future<ApiResult<AccountDeletionStatus>>? _status;
++  late final TextEditingController _serverUrlController;
++  bool _editingServerUrl = false;
++  bool _probingServer = false;
++  String? _serverError;
++
++  bool get _isSelfhost => widget.selfhostServerRecovery;
++
++  String get _currentApiBaseUrl => (widget.apiBaseUrlProvider?.call() ?? Env.apiBaseUrl ?? '').trim();
++
++  @override
++  void initState() {
++    super.initState();
++    final initialUrl = _currentApiBaseUrl.replaceFirst(RegExp(r'/+$'), '');
++    _serverUrlController = TextEditingController(text: initialUrl);
++    if (_isSelfhost && initialUrl.isEmpty) {
++      _editingServerUrl = true;
++    } else {
++      _status = widget.check();
++    }
++  }
++
++  @override
++  void dispose() {
++    _serverUrlController.dispose();
++    super.dispose();
++  }
++
++  void _applyNormalizedServerUrl(String normalized) {
++    final customApply = widget.applyServerUrl;
++    if (customApply != null) {
++      customApply(normalized);
++      return;
++    }
++    SharedPreferencesUtil().customBackendUrl = normalized;
++    BackendUrlOverride.restore(normalized);
++    ConnectivityService().refreshForBackendChange();
++  }
++
++  Future<void> _connectServer() async {
++    if (_probingServer) return;
++    final trimmed = _serverUrlController.text.trim();
++    if (trimmed.isEmpty) {
++      setState(() => _serverError = 'Enter your server URL (for example https://omi.example.com).');
++      return;
++    }
++    String normalized;
++    try {
++      normalized = BackendUrlOverride.parse(trimmed).url;
++    } on FormatException catch (e) {
++      setState(() => _serverError = e.message);
++      return;
++    }
++    setState(() {
++      _probingServer = true;
++      _serverError = null;
++    });
++    final probeFn = widget.probeServer ?? AuthService.instance.probeSelfhostServer;
++    final probe = await probeFn(normalized);
++    if (!mounted) return;
++    if (!probe.healthy) {
++      setState(() {
++        _probingServer = false;
++        _serverError = probe.error ?? 'Could not connect to server.';
++      });
++      return;
++    }
++    _applyNormalizedServerUrl(normalized);
++    setState(() {
++      _probingServer = false;
++      _serverError = null;
++      _editingServerUrl = false;
++      _serverUrlController.text = normalized.replaceFirst(RegExp(r'/+$'), '');
++    });
++    await _retry();
++  }
+ 
+   Future<void> _retry() async {
++    if (_isSelfhost && _currentApiBaseUrl.isEmpty) {
++      setState(() => _editingServerUrl = true);
++      return;
++    }
+     final next = widget.check(refresh: true);
+     setState(() {
+       _status = next;
+@@ -181,32 +275,124 @@ class _AccountDeletionGateState extends State<AccountDeletionGate> {
+     }
+   }
+ 
+-  @override
+-  Widget build(BuildContext context) => FutureBuilder<ApiResult<AccountDeletionStatus>>(
+-        future: _status,
+-        builder: (context, snapshot) {
+-          final result = snapshot.data;
+-          if (result case ApiSuccess<AccountDeletionStatus>(:final data)) {
+-            if (!data.pendingDeletion) return widget.productBuilder(context);
+-            return RestoreAccount(
+-              status: data,
+-              onRestored: () {
+-                _status = widget.check(refresh: true);
+-                widget.onRestored();
+-              },
+-              onFinished: widget.onFinished,
+-            );
+-          }
+-          return Scaffold(
+-            backgroundColor: OmiColors.surface0,
+-            body: snapshot.connectionState != ConnectionState.done
+-                ? const OmiLoadingState()
+-                : OmiErrorState(
+-                    key: const Key('deletion_status_retry'),
+-                    message: context.l10n.somethingWentWrong,
+-                    onRetry: _retry,
++  Widget _buildServerSetup(BuildContext context) {
++    final canCancel = _currentApiBaseUrl.isNotEmpty;
++    return Scaffold(
++      key: const Key('deletion_gate_server_setup'),
++      backgroundColor: OmiColors.surface0,
++      body: SafeArea(
++        child: Center(
++          child: SingleChildScrollView(
++            padding: const EdgeInsets.symmetric(horizontal: OmiSpacing.xl, vertical: OmiSpacing.lg),
++            child: ConstrainedBox(
++              constraints: const BoxConstraints(maxWidth: 420),
++              child: Column(
++                mainAxisSize: MainAxisSize.min,
++                crossAxisAlignment: CrossAxisAlignment.stretch,
++                children: [
++                  Text(
++                    'Connect to your server',
++                    style: OmiType.title2,
++                    textAlign: TextAlign.center,
++                  ),
++                  const SizedBox(height: OmiSpacing.sm),
++                  Text(
++                    'Enter your self-hosted reMIND server URL to continue.',
++                    style: OmiType.subhead.copyWith(color: OmiColors.textSecondary),
++                    textAlign: TextAlign.center,
++                  ),
++                  const SizedBox(height: OmiSpacing.lg),
++                  TextField(
++                    key: const Key('deletion_gate_server_url_field'),
++                    controller: _serverUrlController,
++                    keyboardType: TextInputType.url,
++                    autocorrect: false,
++                    enableSuggestions: false,
++                    textInputAction: TextInputAction.done,
++                    onSubmitted: (_) => _connectServer(),
++                    decoration: InputDecoration(
++                      labelText: 'Server URL',
++                      hintText: 'https://remind.example.com',
++                      errorText: _serverError,
++                    ),
+                   ),
++                  const SizedBox(height: OmiSpacing.md),
++                  OmiButton(
++                    key: const Key('deletion_gate_connect_server'),
++                    label: _probingServer ? 'Connecting...' : 'Connect',
++                    expand: true,
++                    isLoading: _probingServer,
++                    onPressed: _probingServer ? null : _connectServer,
++                  ),
++                  if (canCancel) ...[
++                    const SizedBox(height: OmiSpacing.sm),
++                    OmiButton.secondary(
++                      label: 'Cancel',
++                      expand: true,
++                      onPressed: _probingServer ? null : () => setState(() => _editingServerUrl = false),
++                    ),
++                  ],
++                ],
++              ),
++            ),
++          ),
++        ),
++      ),
++    );
++  }
++
++  @override
++  Widget build(BuildContext context) {
++    if (_editingServerUrl) {
++      return _buildServerSetup(context);
++    }
++    return FutureBuilder<ApiResult<AccountDeletionStatus>>(
++      future: _status,
++      builder: (context, snapshot) {
++        final result = snapshot.data;
++        if (result case ApiSuccess<AccountDeletionStatus>(:final data)) {
++          if (!data.pendingDeletion) return widget.productBuilder(context);
++          return RestoreAccount(
++            status: data,
++            onRestored: () {
++              _status = widget.check(refresh: true);
++              widget.onRestored();
++            },
++            onFinished: widget.onFinished,
+           );
+-        },
+-      );
++        }
++        return Scaffold(
++          backgroundColor: OmiColors.surface0,
++          body: snapshot.connectionState != ConnectionState.done
++              ? const OmiLoadingState()
++              : Column(
++                  mainAxisAlignment: MainAxisAlignment.center,
++                  children: [
++                    OmiErrorState(
++                      key: const Key('deletion_status_retry'),
++                      message: context.l10n.somethingWentWrong,
++                      onRetry: _retry,
++                    ),
++                    if (_isSelfhost)
++                      Padding(
++                        padding: const EdgeInsets.only(top: OmiSpacing.xs),
++                        child: OmiButton.secondary(
++                          key: const Key('deletion_gate_change_server'),
++                          label: 'Change Server',
++                          size: OmiButtonSize.compact,
++                          onPressed: () {
++                            _serverUrlController.text = _currentApiBaseUrl.replaceFirst(RegExp(r'/+$'), '');
++                            setState(() {
++                              _serverError = null;
++                              _editingServerUrl = true;
++                            });
++                          },
++                        ),
++                      ),
++                  ],
++                ),
++        );
++      },
++    );
++  }
+ }
+diff --git a/app/test/unit/selfhost_app_experience_test.dart b/app/test/unit/selfhost_app_experience_test.dart
+index 01af9b9b8c..1af0e88258 100644
+--- a/app/test/unit/selfhost_app_experience_test.dart
++++ b/app/test/unit/selfhost_app_experience_test.dart
+@@ -1,13 +1,19 @@
+-import 'package:flutter/widgets.dart';
++import 'package:flutter/material.dart';
++import 'package:flutter_localizations/flutter_localizations.dart';
+ import 'package:flutter_test/flutter_test.dart';
+ 
++import 'package:omi/backend/http/api/account_deletion.dart';
++import 'package:omi/backend/http/api_result.dart';
+ import 'package:omi/env/backend_url_override.dart';
+ import 'package:omi/env/env.dart';
+ import 'package:omi/env/environment_profile.dart';
+ import 'package:omi/l10n/app_localizations.dart';
++import 'package:omi/pages/settings/restore_account.dart';
+ import 'package:omi/pages/settings/settings_search_index.dart';
+ import 'package:omi/pages/settings/sign_out.dart';
++import 'package:omi/services/auth/selfhost_auth_service.dart';
+ import 'package:omi/services/connectivity_service.dart';
++import 'package:omi/ui/ui.dart';
+ 
+ void main() {
+   tearDown(Env.clearApiBaseUrlOverrideForTesting);
+@@ -73,4 +79,114 @@ void main() {
+     );
+     expect(options.map((o) => o.uri.toString()), ['https://omi.example.com/v1/health']);
+   });
++
++  test('BackendUrlOverride.restoreWithSelfhostDefault persists build-time default when prefs are empty', () {
++    String? persisted;
++    final restored = BackendUrlOverride.restoreWithSelfhostDefault(
++      persistedUrl: '',
++      defaultSelfhostUrl: 'https://remind.example.com',
++      persist: (url) => persisted = url,
++      runtimeAllowed: true,
++    );
++    expect(restored, 'https://remind.example.com/');
++    expect(persisted, 'https://remind.example.com/');
++    expect(Env.apiBaseUrl, 'https://remind.example.com/');
++
++    // Existing persisted URL is preserved and not overwritten by build-time default.
++    String? overwritten;
++    final kept = BackendUrlOverride.restoreWithSelfhostDefault(
++      persistedUrl: 'https://custom.example.com',
++      defaultSelfhostUrl: 'https://remind.example.com',
++      persist: (url) => overwritten = url,
++      runtimeAllowed: true,
++    );
++    expect(kept, 'https://custom.example.com/');
++    expect(overwritten, isNull);
++    expect(Env.apiBaseUrl, 'https://custom.example.com/');
++  });
++
++  Widget gateHost(Widget child) => MaterialApp(
++        theme: buildOmiTheme(brightness: Brightness.dark),
++        localizationsDelegates: const [
++          AppLocalizations.delegate,
++          GlobalMaterialLocalizations.delegate,
++          GlobalWidgetsLocalizations.delegate,
++          GlobalCupertinoLocalizations.delegate,
++        ],
++        supportedLocales: const [Locale('en')],
++        home: child,
++      );
++
++  testWidgets('AccountDeletionGate prompts for server URL when self-hosted URL is empty', (tester) async {
++    OmiColors.active = OmiColors.forBrightness(Brightness.dark);
++    var currentUrl = '';
++    var checks = 0;
++    var restoredCalls = 0;
++
++    await tester.pumpWidget(gateHost(AccountDeletionGate(
++      selfhostServerRecovery: true,
++      apiBaseUrlProvider: () => currentUrl,
++      probeServer: (url) async => SelfhostServerProbe(serverUrl: url, healthy: true, latencyMs: 12),
++      applyServerUrl: (url) => currentUrl = url,
++      check: ({bool refresh = false}) async {
++        checks++;
++        return const ApiSuccess(AccountDeletionStatus(pendingDeletion: false));
++      },
++      productBuilder: (_) => const Text('Product Home'),
++      onFinished: () {},
++      onRestored: () => restoredCalls++,
++    )));
++    await tester.pumpAndSettle();
++
++    expect(checks, 0);
++    expect(find.byKey(const Key('deletion_gate_server_setup')), findsOneWidget);
++
++    await tester.enterText(find.byKey(const Key('deletion_gate_server_url_field')), 'https://remind.example.com');
++    await tester.tap(find.byKey(const Key('deletion_gate_connect_server')));
++    await tester.pumpAndSettle();
++
++    expect(currentUrl, 'https://remind.example.com/');
++    expect(checks, 1);
++    expect(restoredCalls, 1);
++    expect(find.text('Product Home'), findsOneWidget);
++  });
++
++  testWidgets('AccountDeletionGate offers Change Server recovery on failed self-hosted check', (tester) async {
++    OmiColors.active = OmiColors.forBrightness(Brightness.dark);
++    var currentUrl = 'https://old.example.com/';
++    var checks = 0;
++
++    await tester.pumpWidget(gateHost(AccountDeletionGate(
++      selfhostServerRecovery: true,
++      apiBaseUrlProvider: () => currentUrl,
++      probeServer: (url) async => SelfhostServerProbe(serverUrl: url, healthy: true, latencyMs: 10),
++      applyServerUrl: (url) => currentUrl = url,
++      check: ({bool refresh = false}) async {
++        checks++;
++        if (currentUrl == 'https://old.example.com/') {
++          return const ApiFailure(ApiProblem(ApiProblemKind.transport));
++        }
++        return const ApiSuccess(AccountDeletionStatus(pendingDeletion: false));
++      },
++      productBuilder: (_) => const Text('Product Home'),
++      onFinished: () {},
++      onRestored: () {},
++    )));
++    await tester.pumpAndSettle();
++
++    expect(checks, 1);
++    expect(find.byKey(const Key('deletion_status_retry')), findsOneWidget);
++    expect(find.byKey(const Key('deletion_gate_change_server')), findsOneWidget);
++
++    await tester.tap(find.byKey(const Key('deletion_gate_change_server')));
++    await tester.pumpAndSettle();
++
++    await tester.enterText(find.byKey(const Key('deletion_gate_server_url_field')), 'https://new.example.com');
++    await tester.tap(find.byKey(const Key('deletion_gate_connect_server')));
++    await tester.pumpAndSettle();
++
++    expect(currentUrl, 'https://new.example.com/');
++    expect(checks, 2);
++    expect(find.text('Product Home'), findsOneWidget);
++  });
+ }
