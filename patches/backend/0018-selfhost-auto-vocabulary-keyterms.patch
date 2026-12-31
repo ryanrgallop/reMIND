@@ -49,7 +49,7 @@ index 0000000000..05df1faa39
 +    monkeypatch.setattr(stt_vocabulary, 'cached_terms', _fail)
 +    assert asyncio.run(dream_vocabulary.keyterms('uid-1', ['Omi'])) == ['Omi']
 diff --git a/backend/utils/dream_vocabulary.py b/backend/utils/dream_vocabulary.py
-index 00ef5343d9..201346a560 100644
+index 00ef5343d9..87518fc0ec 100644
 --- a/backend/utils/dream_vocabulary.py
 +++ b/backend/utils/dream_vocabulary.py
 @@ -1,5 +1,6 @@
@@ -117,7 +117,7 @@ index 00ef5343d9..201346a560 100644
 +
 +            auto_terms = await asyncio.wait_for(
 +                run_blocking(db_executor, stt_vocabulary.cached_terms, uid),
-+                timeout=2.0,
++                timeout=4.0,
 +            )
 +            extra.extend(auto_terms or ())
 +        except Exception:
