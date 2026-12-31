@@ -357,6 +357,13 @@ services:
       STT_EXTERNAL_SEND_KEYTERMS: ${STT_EXTERNAL_SEND_KEYTERMS:-auto}
       LID_ENABLED: ${LID_ENABLED:-true}
       EMBEDDING_ENABLED: ${EMBEDDING_ENABLED:-true}
+      HF_TOKEN: ${HF_TOKEN:-}
+      DIARIZER_MODE: ${DIARIZER_MODE:-auto}
+      DIARIZER_MODEL_ID: ${DIARIZER_MODEL_ID:-pyannote/speaker-diarization-community-1}
+      DIARIZER_DEVICE: ${DIARIZER_DEVICE:-auto}
+      DIARIZER_EXTERNAL_URL: ${DIARIZER_EXTERNAL_URL:-}
+      DIARIZER_EXTERNAL_API_KEY: ${DIARIZER_EXTERNAL_API_KEY:-}
+      SPEAKER_AHC_THRESHOLD: ${SPEAKER_AHC_THRESHOLD:-0.64}
     volumes:
       - speech_hf_cache:/data/hf-cache
     extra_hosts:

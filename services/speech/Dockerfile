@@ -9,6 +9,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     HF_HOME=/data/hf-cache \
+    MPLCONFIGDIR=/tmp/matplotlib \
     SPEECH_HOST=0.0.0.0 \
     SPEECH_PORT=8080 \
     OMP_NUM_THREADS=1 \

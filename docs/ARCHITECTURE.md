@@ -62,6 +62,7 @@ flowchart TD
   - `0013-selfhost-voice-frontdesk-and-callbacks.patch`: Opt-in Voice Front-Desk triage, async detach, and `callback_ready` audio ring delivery.
   - `0014-selfhost-agents-hardening.patch`: SSRF guard (`models/external_agent_net_safety.py`), strict `audio_url` path enforcement, `agents.notify` scope & rate limits, REST MCP approval-gate parity, disk-backed multi-worker voice audio store, atomic Lua Redis claim lock, MCP key revocation re-check, SSE approval validation, and interactive STT surface header.
   - `0015-selfhost-proactive-voice-rings.patch`: Proactive spoken voice rings, watch-inbox SSE stream (55 s keepalive, per-user subscriber cap, periodic auth re-check), and off-loop voice audio storage.
+  - `0016-selfhost-sync-speaker-matching.patch`: Complete-link acoustic `voice_groups` (`< 0.55`) in `utils/sync/speaker_identity.py` so over-split synced chunks of the same person do not self-contend as `ambiguous` or `duplicate_person`.
 - **Native auth & hardening (`patches/auth/`):**
   - `0001-native-selfhost-auth.patch`: Email/password registration, login, refresh token rotation, and JWT verification stored in Kor/Postgres in place of Firebase Auth.
   - `0002-selfhost-unlimited.patch`: Opt-in `OMI_SELFHOST_UNLIMITED` paywall and free-tier quota bypass.

@@ -55,6 +55,12 @@ class SpeechConfig:
     embedding_model_revision: str
     embedding_external_url: str
     min_embedding_audio_duration: float
+    diarizer_mode: str
+    diarizer_model_id: str
+    diarizer_device: str
+    diarizer_external_url: str
+    diarizer_external_api_key: str
+    diarizer_external_timeout_seconds: float
     speaker_ahc_threshold: float
     speaker_max_speakers: int
 
@@ -80,6 +86,18 @@ class SpeechConfig:
         stt_external_response_format = (
             os.getenv("STT_EXTERNAL_RESPONSE_FORMAT", "verbose_json").strip() or "verbose_json"
         )
+
+        diarizer_mode = os.getenv("DIARIZER_MODE", "auto").strip().lower() or "auto"
+        if diarizer_mode not in {"auto", "pyannote", "external", "ahc"}:
+            raise ValueError(f"DIARIZER_MODE must be auto|pyannote|external|ahc, got {diarizer_mode!r}")
+
+        diarizer_device = os.getenv("DIARIZER_DEVICE", "auto").strip().lower() or "auto"
+        if diarizer_device not in {"auto", "cpu", "cuda"}:
+            raise ValueError(f"DIARIZER_DEVICE must be auto|cpu|cuda, got {diarizer_device!r}")
+
+        diarizer_external_url = os.getenv("DIARIZER_EXTERNAL_URL", "").strip().rstrip("/")
+        if role in {"all", "stt"} and diarizer_mode == "external" and not diarizer_external_url:
+            raise ValueError("DIARIZER_EXTERNAL_URL is required when DIARIZER_MODE=external")
 
         default_concurrency = 1 if stt_mode == "local" else 2
         return cls(
@@ -115,7 +133,16 @@ class SpeechConfig:
             ).strip(),
             embedding_external_url=os.getenv("SPEAKER_EMBEDDING_EXTERNAL_URL", "").strip().rstrip("/"),
             min_embedding_audio_duration=_env_float("MIN_EMBEDDING_AUDIO_DURATION", 0.5),
-            speaker_ahc_threshold=_env_float("SPEAKER_AHC_THRESHOLD", 0.55),
+            diarizer_mode=diarizer_mode,
+            diarizer_model_id=os.getenv(
+                "DIARIZER_MODEL_ID", "pyannote/speaker-diarization-community-1"
+            ).strip()
+            or "pyannote/speaker-diarization-community-1",
+            diarizer_device=diarizer_device,
+            diarizer_external_url=diarizer_external_url,
+            diarizer_external_api_key=os.getenv("DIARIZER_EXTERNAL_API_KEY", "").strip(),
+            diarizer_external_timeout_seconds=_env_float("DIARIZER_EXTERNAL_TIMEOUT_SECONDS", 120.0),
+            speaker_ahc_threshold=_env_float("SPEAKER_AHC_THRESHOLD", 0.64),
             speaker_max_speakers=max(1, _env_int("SPEAKER_CLUSTERING_MAX_SPEAKERS", 20)),
         )
 

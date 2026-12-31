@@ -51,7 +51,7 @@ jobs:
         run: |
           python3 scripts/test-mock-agent-server.py
           python3 -m pip install --quiet pytest
-          PYTHONPATH=services/speech pytest -q services/speech/tests/test_decode_queue.py
+          PYTHONPATH=services/speech pytest -q services/speech/tests/test_decode_queue.py services/speech/tests/test_diarizer.py
 
   backend-unit-tests:
     name: Backend Self-Host Unit Tests
@@ -74,7 +74,8 @@ jobs:
             tests/unit/test_selfhost_agents_hardening.py \
             tests/unit/test_selfhost_companion_session.py \
             tests/unit/test_selfhost_refresh_grace.py \
-            tests/unit/test_proactive_voice_rings.py
+            tests/unit/test_proactive_voice_rings.py \
+            tests/unit/test_selfhost_sync_speaker_matching.py
 
   wear-os:
     name: Wear OS Unit Tests & APK Build

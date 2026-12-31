@@ -17,7 +17,7 @@ from fastapi.responses import JSONResponse, PlainTextResponse
 
 from .audio import get_audio_duration_seconds
 from .config import SpeechConfig
-from .diarizer import diarize_segments
+from .diarizer import SpeakerDiarizer, diarize_segments
 from .embedding import AudioTooShortError, SpeakerEmbedder
 from .lid import MAX_UPLOAD_BYTES, LanguageDetector
 from .queue import DecodeQueue, QueueTimeoutError
@@ -39,11 +39,13 @@ def create_app(config: Optional[SpeechConfig] = None) -> FastAPI:
     cfg = config or SpeechConfig.from_env()
     transcriber = SpeechTranscriber(cfg) if cfg.mounts_stt else None
     embedder = SpeakerEmbedder(cfg) if (cfg.mounts_embedding or cfg.mounts_stt) else None
+    diarizer = SpeakerDiarizer(cfg) if cfg.mounts_stt else None
     lid = LanguageDetector(cfg) if cfg.mounts_lid else None
     decode_queue = DecodeQueue(max_concurrency=cfg.stt_max_concurrency, live_first=cfg.stt_live_first)
 
     stt_pool = ThreadPoolExecutor(max_workers=max(2, cfg.stt_max_concurrency + 1), thread_name_prefix="stt")
     embed_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="embed")
+    diarize_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="diarize")
     lid_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="lid")
     lid_inflight = 0
     load_error: Optional[str] = None
@@ -56,6 +58,8 @@ def create_app(config: Optional[SpeechConfig] = None) -> FastAPI:
             tasks = []
             if embedder is not None:
                 tasks.append(loop.run_in_executor(embed_pool, embedder.load))
+            if diarizer is not None:
+                tasks.append(loop.run_in_executor(diarize_pool, diarizer.load))
             if lid is not None:
                 tasks.append(loop.run_in_executor(lid_pool, lid.load))
             if transcriber is not None:
@@ -63,9 +67,10 @@ def create_app(config: Optional[SpeechConfig] = None) -> FastAPI:
             if tasks:
                 await asyncio.gather(*tasks)
             logger.info(
-                "Speech service ready (role=%s, stt_mode=%s, lid=%s, embedding=%s)",
+                "Speech service ready (role=%s, stt_mode=%s, diarizer=%s, lid=%s, embedding=%s)",
                 cfg.role,
                 cfg.stt_mode if cfg.mounts_stt else "off",
+                diarizer.active_backend if diarizer is not None else "off",
                 cfg.mounts_lid,
                 cfg.mounts_embedding,
             )
@@ -86,10 +91,13 @@ def create_app(config: Optional[SpeechConfig] = None) -> FastAPI:
                 transcriber.close()
             if embedder is not None:
                 embedder.close()
+            if diarizer is not None:
+                diarizer.close()
             if lid is not None:
                 lid.close()
             stt_pool.shutdown(wait=False)
             embed_pool.shutdown(wait=False)
+            diarize_pool.shutdown(wait=False)
             lid_pool.shutdown(wait=False)
 
     app = FastAPI(title="omi-selfhost speech service", lifespan=lifespan)
@@ -97,9 +105,10 @@ def create_app(config: Optional[SpeechConfig] = None) -> FastAPI:
     @app.get("/health")
     async def health() -> JSONResponse:
         stt_ok = (not cfg.mounts_stt) or (transcriber is not None and transcriber.ready)
+        diar_ok = (not cfg.mounts_stt) or (diarizer is not None and diarizer.ready)
         lid_ok = (not cfg.mounts_lid) or (lid is not None and lid.ready)
         emb_ok = (not cfg.mounts_embedding) or (embedder is not None and embedder.ready)
-        ready = (load_error is None) and stt_ok and lid_ok and emb_ok
+        ready = (load_error is None) and stt_ok and diar_ok and lid_ok and emb_ok
         status = "healthy" if ready else ("error" if load_error is not None else "loading")
         body: Dict[str, Any] = {
             "status": status,
@@ -110,6 +119,14 @@ def create_app(config: Optional[SpeechConfig] = None) -> FastAPI:
             "stt_device": transcriber.device if (cfg.mounts_stt and transcriber is not None) else None,
             "stt_compute_type": transcriber.compute_type if (cfg.mounts_stt and transcriber is not None) else None,
             "stt_cpu_threads": transcriber.cpu_threads if (cfg.mounts_stt and transcriber is not None) else None,
+            "diarizer_mode": cfg.diarizer_mode if cfg.mounts_stt else "disabled",
+            "diarizer_backend": diarizer.active_backend if (cfg.mounts_stt and diarizer is not None) else None,
+            "diarizer_model": (
+                cfg.diarizer_model_id
+                if (cfg.mounts_stt and diarizer is not None and diarizer.active_backend == "pyannote")
+                else None
+            ),
+            "diarizer_device": diarizer.device if (cfg.mounts_stt and diarizer is not None) else None,
             "lid_enabled": cfg.mounts_lid,
             "embedding_enabled": cfg.mounts_embedding,
         }
@@ -148,9 +165,10 @@ def create_app(config: Optional[SpeechConfig] = None) -> FastAPI:
     @app.get("/ready")
     async def ready_probe() -> JSONResponse:
         stt_ok = (not cfg.mounts_stt) or (transcriber is not None and transcriber.ready)
+        diar_ok = (not cfg.mounts_stt) or (diarizer is not None and diarizer.ready)
         lid_ok = (not cfg.mounts_lid) or (lid is not None and lid.ready)
         emb_ok = (not cfg.mounts_embedding) or (embedder is not None and embedder.ready)
-        local_ready = (load_error is None) and stt_ok and lid_ok and emb_ok
+        local_ready = (load_error is None) and stt_ok and diar_ok and lid_ok and emb_ok
         if not local_ready:
             return JSONResponse(
                 status_code=503,
@@ -321,20 +339,34 @@ def create_app(config: Optional[SpeechConfig] = None) -> FastAPI:
 
             result = await decode_queue.run("backfill", _run_stt)
             if diarize:
-                result = await loop.run_in_executor(
-                    embed_pool,
-                    functools.partial(
-                        diarize_segments,
-                        audio_bytes,
-                        result,
-                        embedder,
-                        threshold=cfg.speaker_ahc_threshold,
-                        max_speakers_cap=cfg.speaker_max_speakers,
-                        num_speakers=num_speakers,
-                        min_speakers=min_speakers,
-                        max_speakers=max_speakers,
-                    ),
-                )
+                if diarizer is not None:
+                    result = await loop.run_in_executor(
+                        diarize_pool,
+                        functools.partial(
+                            diarizer.diarize,
+                            audio_bytes,
+                            result,
+                            embedder,
+                            num_speakers=num_speakers,
+                            min_speakers=min_speakers,
+                            max_speakers=max_speakers,
+                        ),
+                    )
+                else:
+                    result = await loop.run_in_executor(
+                        embed_pool,
+                        functools.partial(
+                            diarize_segments,
+                            audio_bytes,
+                            result,
+                            embedder,
+                            threshold=cfg.speaker_ahc_threshold,
+                            max_speakers_cap=cfg.speaker_max_speakers,
+                            num_speakers=num_speakers,
+                            min_speakers=min_speakers,
+                            max_speakers=max_speakers,
+                        ),
+                    )
             else:
                 for seg in result.get("segments", []):
                     seg["speaker"] = "SPEAKER_0"
@@ -344,6 +376,48 @@ def create_app(config: Optional[SpeechConfig] = None) -> FastAPI:
                 "text": result.get("text", ""),
                 "segments": result.get("segments", []),
                 "detected_language": detected,
+            }
+
+        @app.post("/v1/diarize", response_model=None)
+        async def diarize_v1(
+            file: UploadFile = File(...),
+            num_speakers: Optional[int] = Form(None, gt=0),
+            min_speakers: Optional[int] = Form(None, gt=0),
+            max_speakers: Optional[int] = Form(None, gt=0),
+        ) -> Any:
+            if diarizer is None or not diarizer.ready:
+                return JSONResponse(status_code=503, content={"detail": "Diarizer loading, try again shortly"})
+            if min_speakers is not None and max_speakers is not None and min_speakers > max_speakers:
+                return JSONResponse(
+                    status_code=422,
+                    content={"detail": f"min_speakers ({min_speakers}) cannot exceed max_speakers ({max_speakers})"},
+                )
+            if num_speakers is not None and (min_speakers is not None or max_speakers is not None):
+                return JSONResponse(
+                    status_code=422,
+                    content={"detail": "num_speakers cannot be combined with min_speakers or max_speakers"},
+                )
+            audio_bytes = await file.read()
+            too_long = _duration_check(audio_bytes)
+            if too_long is not None:
+                return too_long
+            loop = asyncio.get_running_loop()
+            turns = await loop.run_in_executor(
+                diarize_pool,
+                functools.partial(
+                    diarizer.extract_turns,
+                    audio_bytes,
+                    num_speakers=num_speakers,
+                    min_speakers=min_speakers,
+                    max_speakers=max_speakers,
+                ),
+            )
+            return {
+                "backend": diarizer.active_backend,
+                "turns": [
+                    {"start": round(t.start, 3), "end": round(t.end, 3), "speaker": t.speaker}
+                    for t in turns
+                ],
             }
 
         @app.websocket("/v3/stream")
