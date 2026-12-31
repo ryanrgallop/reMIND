@@ -47,10 +47,10 @@ jobs:
           (cd "$WORK" && python3 "$OLDPWD/mobile/patches/apply_home_auth.py")
           echo "All backend, auth, and mobile patches applied cleanly."
 
-      - name: Run mock-agent-server smoke test and speech DecodeQueue unit tests
+      - name: Run mock-agent-server smoke test and speech unit tests
         run: |
           python3 scripts/test-mock-agent-server.py
-          python3 -m pip install --quiet pytest
+          python3 -m pip install --quiet pytest httpx numpy scipy soundfile
           PYTHONPATH=services/speech pytest -q services/speech/tests/test_decode_queue.py services/speech/tests/test_diarizer.py
 
   backend-unit-tests:
