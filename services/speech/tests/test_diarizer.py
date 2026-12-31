@@ -181,6 +181,28 @@ def test_diarizer_external_http_endpoint_and_ahc_fallback(monkeypatch):
 
 
 def test_diarizer_pyannote_prefers_exclusive_speaker_diarization(monkeypatch):
+    import contextlib
+    import sys
+
+    class _FakeTensor:
+        def __init__(self, arr):
+            self.arr = arr
+
+        def unsqueeze(self, _axis: int):
+            return self
+
+    class _FakeTorch:
+        @staticmethod
+        def from_numpy(arr):
+            return _FakeTensor(arr)
+
+        @staticmethod
+        def inference_mode():
+            return contextlib.nullcontext()
+
+    if "torch" not in sys.modules:
+        monkeypatch.setitem(sys.modules, "torch", _FakeTorch())
+
     class _FakeAnnotation:
         def __init__(self, rows: List[tuple[float, float, str]]):
             self._rows = rows
