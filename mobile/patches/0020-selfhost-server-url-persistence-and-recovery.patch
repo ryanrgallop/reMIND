@@ -158,7 +158,7 @@ index 23ba1e6451..c72631d233 100644
      final email = _emailController.text.trim();
      final password = _passwordController.text;
 diff --git a/app/lib/pages/settings/restore_account.dart b/app/lib/pages/settings/restore_account.dart
-index 8afbce565f..f424889693 100644
+index 8afbce565f..d218920995 100644
 --- a/app/lib/pages/settings/restore_account.dart
 +++ b/app/lib/pages/settings/restore_account.dart
 @@ -2,6 +2,12 @@ import 'package:flutter/material.dart';
@@ -174,7 +174,7 @@ index 8afbce565f..f424889693 100644
  import 'package:omi/ui/ui.dart';
  import 'package:omi/utils/l10n_extensions.dart';
  import 'package:omi/utils/auth/finish_account_deletion.dart';
-@@ -149,25 +155,113 @@ class _RestoreAccountState extends State<RestoreAccount> {
+@@ -149,25 +155,135 @@ class _RestoreAccountState extends State<RestoreAccount> {
  /// Construct product widgets only after status is known. Older endpoints are
  /// supported, while network failures remain retryable rather than masquerading as active accounts.
  class AccountDeletionGate extends StatefulWidget {
@@ -194,6 +194,7 @@ index 8afbce565f..f424889693 100644
 +    this.apiBaseUrlProvider,
 +    this.probeServer,
 +    this.applyServerUrl,
++    this.onHostChangedSignOut,
 +  });
    final Future<ApiResult<AccountDeletionStatus>> Function({bool refresh}) check;
    final WidgetBuilder productBuilder;
@@ -203,6 +204,7 @@ index 8afbce565f..f424889693 100644
 +  final String Function()? apiBaseUrlProvider;
 +  final Future<SelfhostServerProbe> Function(String url)? probeServer;
 +  final void Function(String normalizedUrl)? applyServerUrl;
++  final Future<void> Function()? onHostChangedSignOut;
  
    @override
    State<AccountDeletionGate> createState() => _AccountDeletionGateState();
@@ -236,6 +238,17 @@ index 8afbce565f..f424889693 100644
 +  void dispose() {
 +    _serverUrlController.dispose();
 +    super.dispose();
++  }
++
++  static bool _sameOrigin(String a, String b) {
++    final uriA = Uri.tryParse(a.trim());
++    final uriB = Uri.tryParse(b.trim());
++    if (uriA == null || uriB == null || uriA.host.isEmpty || uriB.host.isEmpty) {
++      return false;
++    }
++    return uriA.scheme.toLowerCase() == uriB.scheme.toLowerCase() &&
++        uriA.host.toLowerCase() == uriB.host.toLowerCase() &&
++        uriA.port == uriB.port;
 +  }
 +
 +  void _applyNormalizedServerUrl(String normalized) {
@@ -277,6 +290,13 @@ index 8afbce565f..f424889693 100644
 +      });
 +      return;
 +    }
++    final previousUrl = _currentApiBaseUrl;
++    final switchingHost = previousUrl.isNotEmpty && !_sameOrigin(previousUrl, normalized);
++    if (switchingHost) {
++      final signOutFn = widget.onHostChangedSignOut ?? AuthService.instance.signOut;
++      await signOutFn();
++      if (!mounted) return;
++    }
 +    _applyNormalizedServerUrl(normalized);
 +    setState(() {
 +      _probingServer = false;
@@ -284,7 +304,9 @@ index 8afbce565f..f424889693 100644
 +      _editingServerUrl = false;
 +      _serverUrlController.text = normalized.replaceFirst(RegExp(r'/+$'), '');
 +    });
-+    await _retry();
++    if (!switchingHost) {
++      await _retry();
++    }
 +  }
  
    Future<void> _retry() async {
@@ -295,7 +317,7 @@ index 8afbce565f..f424889693 100644
      final next = widget.check(refresh: true);
      setState(() {
        _status = next;
-@@ -181,32 +275,124 @@ class _AccountDeletionGateState extends State<AccountDeletionGate> {
+@@ -181,32 +297,124 @@ class _AccountDeletionGateState extends State<AccountDeletionGate> {
      }
    }
  
@@ -342,7 +364,7 @@ index 8afbce565f..f424889693 100644
 +                    'Connect to your server',
 +                    style: OmiType.title2,
 +                    textAlign: TextAlign.center,
-+                  ),
+                   ),
 +                  const SizedBox(height: OmiSpacing.sm),
 +                  Text(
 +                    'Enter your self-hosted reMIND server URL to continue.',
@@ -363,7 +385,7 @@ index 8afbce565f..f424889693 100644
 +                      hintText: 'https://remind.example.com',
 +                      errorText: _serverError,
 +                    ),
-                   ),
++                  ),
 +                  const SizedBox(height: OmiSpacing.md),
 +                  OmiButton(
 +                    key: const Key('deletion_gate_connect_server'),
@@ -447,7 +469,7 @@ index 8afbce565f..f424889693 100644
 +  }
  }
 diff --git a/app/test/unit/selfhost_app_experience_test.dart b/app/test/unit/selfhost_app_experience_test.dart
-index 01af9b9b8c..7d1e0822cf 100644
+index 01af9b9b8c..ed5cc8a608 100644
 --- a/app/test/unit/selfhost_app_experience_test.dart
 +++ b/app/test/unit/selfhost_app_experience_test.dart
 @@ -1,13 +1,20 @@
@@ -472,7 +494,7 @@ index 01af9b9b8c..7d1e0822cf 100644
  
  void main() {
    tearDown(Env.clearApiBaseUrlOverrideForTesting);
-@@ -73,4 +80,125 @@ void main() {
+@@ -73,4 +80,165 @@ void main() {
      );
      expect(options.map((o) => o.uri.toString()), ['https://omi.example.com/v1/health']);
    });
@@ -548,22 +570,26 @@ index 01af9b9b8c..7d1e0822cf 100644
 +    expect(find.text('Product Home'), findsOneWidget);
 +  });
 +
-+  testWidgets('AccountDeletionGate offers Change Server recovery on failed self-hosted check', (tester) async {
++  testWidgets('AccountDeletionGate signs out before switching to a different server host', (tester) async {
 +    OmiColors.active = OmiColors.forBrightness(Brightness.dark);
 +    var currentUrl = 'https://old.example.com/';
 +    var checks = 0;
++    final events = <String>[];
 +
 +    await tester.pumpWidget(gateHost(AccountDeletionGate(
 +      selfhostServerRecovery: true,
 +      apiBaseUrlProvider: () => currentUrl,
 +      probeServer: (url) async => SelfhostServerProbe(serverUrl: url, healthy: true, latencyMs: 10),
-+      applyServerUrl: (url) => currentUrl = url,
++      onHostChangedSignOut: () async {
++        events.add('signOut:$currentUrl');
++      },
++      applyServerUrl: (url) {
++        events.add('apply:$url');
++        currentUrl = url;
++      },
 +      check: ({bool refresh = false}) async {
 +        checks++;
-+        if (currentUrl == 'https://old.example.com/') {
-+          return const ApiFailure(ApiProblem(ApiProblemKind.transport));
-+        }
-+        return const ApiSuccess(AccountDeletionStatus(pendingDeletion: false));
++        return const ApiFailure(ApiProblem(ApiProblemKind.transport));
 +      },
 +      productBuilder: (_) => const Text('Product Home'),
 +      onFinished: () {},
@@ -583,6 +609,42 @@ index 01af9b9b8c..7d1e0822cf 100644
 +    await tester.pumpAndSettle();
 +
 +    expect(currentUrl, 'https://new.example.com/');
++    expect(events, ['signOut:https://old.example.com/', 'apply:https://new.example.com/']);
++    // Must not send the old server's JWT to the new host after signing out.
++    expect(checks, 1);
++  });
++
++  testWidgets('AccountDeletionGate reconnects to same server host without signing out', (tester) async {
++    OmiColors.active = OmiColors.forBrightness(Brightness.dark);
++    var currentUrl = 'https://same.example.com/';
++    var checks = 0;
++    var signOuts = 0;
++
++    await tester.pumpWidget(gateHost(AccountDeletionGate(
++      selfhostServerRecovery: true,
++      apiBaseUrlProvider: () => currentUrl,
++      probeServer: (url) async => SelfhostServerProbe(serverUrl: url, healthy: true, latencyMs: 10),
++      onHostChangedSignOut: () async => signOuts++,
++      applyServerUrl: (url) => currentUrl = url,
++      check: ({bool refresh = false}) async {
++        checks++;
++        if (checks == 1) {
++          return const ApiFailure(ApiProblem(ApiProblemKind.transport));
++        }
++        return const ApiSuccess(AccountDeletionStatus(pendingDeletion: false));
++      },
++      productBuilder: (_) => const Text('Product Home'),
++      onFinished: () {},
++      onRestored: () {},
++    )));
++    await tester.pumpAndSettle();
++
++    await tester.tap(find.byKey(const Key('deletion_gate_change_server')));
++    await tester.pumpAndSettle();
++    await tester.tap(find.byKey(const Key('deletion_gate_connect_server')));
++    await tester.pumpAndSettle();
++
++    expect(signOuts, 0);
 +    expect(checks, 2);
 +    expect(find.text('Product Home'), findsOneWidget);
 +  });

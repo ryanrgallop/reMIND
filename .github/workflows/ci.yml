@@ -71,7 +71,10 @@ jobs:
             tests/unit/test_selfhost_external_agent_routing.py \
             tests/unit/test_selfhost_approval_queue.py \
             tests/unit/test_selfhost_voice_callbacks.py \
-            tests/unit/test_selfhost_agents_hardening.py
+            tests/unit/test_selfhost_agents_hardening.py \
+            tests/unit/test_selfhost_companion_session.py \
+            tests/unit/test_selfhost_refresh_grace.py \
+            tests/unit/test_proactive_voice_rings.py
 
   wear-os:
     name: Wear OS Unit Tests & APK Build

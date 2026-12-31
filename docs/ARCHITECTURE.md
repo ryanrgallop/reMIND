@@ -61,16 +61,20 @@ flowchart TD
   - `0012-selfhost-external-agent-chat-isolation.patch`: Per-agent chat session history isolation.
   - `0013-selfhost-voice-frontdesk-and-callbacks.patch`: Opt-in Voice Front-Desk triage, async detach, and `callback_ready` audio ring delivery.
   - `0014-selfhost-agents-hardening.patch`: SSRF guard (`models/external_agent_net_safety.py`), strict `audio_url` path enforcement, `agents.notify` scope & rate limits, REST MCP approval-gate parity, disk-backed multi-worker voice audio store, atomic Lua Redis claim lock, MCP key revocation re-check, SSE approval validation, and interactive STT surface header.
-  - `0015-selfhost-proactive-voice-rings.patch`: Proactive spoken voice rings and watch-inbox SSE stream.
+  - `0015-selfhost-proactive-voice-rings.patch`: Proactive spoken voice rings, watch-inbox SSE stream (55 s keepalive, per-user subscriber cap, periodic auth re-check), and off-loop voice audio storage.
 - **Native auth & hardening (`patches/auth/`):**
   - `0001-native-selfhost-auth.patch`: Email/password registration, login, refresh token rotation, and JWT verification stored in Kor/Postgres in place of Firebase Auth.
   - `0002-selfhost-unlimited.patch`: Opt-in `OMI_SELFHOST_UNLIMITED` paywall and free-tier quota bypass.
   - `0003-auth-hardening.patch`: Fail-closed secret validation, sliding-window auth rate limiting, and `/v1/auth/change-password` + operator reset hooks.
+  - `0004-oauth-capability-flag.patch`: Exposes `google_oauth_configured` in `/v1/auth/mode`.
+  - `0005-selfhost-unlimited-data-layer.patch`: Unlimited data-layer helpers for self-hosted accounts.
+  - `0006-companion-background-session.patch`: Independent rotating companion refresh-token family for background phone/watch sync.
+  - `0007-refresh-grace-and-prune.patch`: `critical_executor` routing for `/v1/auth/refresh` & `/companion-session`, 30 s rotation grace window, family-scoped replay revocation, and automatic pruning of old refresh token docs.
 - **Mobile (`mobile/patches/`):**
   - `0001`–`0008` + `apply_home_auth.py`: Native self-hosted auth, runtime `API_BASE_URL`, `reMIND` visual identity & navbar, Android Device Calendar sync, integrations polish, and external telemetry/SDK isolation.
   - `0009`–`0011`: Wear OS DataLayer companion bridge, auth refresh, and speaker review people refresh.
   - `0012`–`0013`, `0016`: Scoped MCP key presets UI, Ask-Agent bar, chat agent switcher, Settings Agents page, and per-agent chat history isolation.
-  - `0014`–`0015`, `0017`–`0020`: Android Wear Codec & approval/ring bridge, Phone Voice Mode (`AUTO`/`HOLD`), safe `audio_url` checks, in-app Phone Approvals sheet (`ApprovalsProvider`, `ApprovalsSheet`, Chat header pill, Settings `Approvals` row), phone proactive call listener, and self-hosted server URL auto-persistence + startup recovery.
+  - `0014`–`0015`, `0017`–`0021`: Android Wear Codec & approval/ring bridge, Phone Voice Mode (`AUTO`/`HOLD`), safe `audio_url` checks, in-app Phone Approvals sheet (`ApprovalsProvider`, `ApprovalsSheet`, Chat header pill, Settings `Approvals` row), phone proactive call listener (90 s SSE read timeout, lockscreen redaction, Background Agent Calls toggle), self-hosted server URL persistence + host-switch sign-out recovery, and self-hosted token refresh stability (fresh JWT reuse + single-flight refresh).
 
 ### omelas-tech/kor (`services/kor/upstream.env`)
 

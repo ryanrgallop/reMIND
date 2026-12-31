@@ -1,5 +1,5 @@
 diff --git a/backend/models/approval_queue.py b/backend/models/approval_queue.py
-index dd44dc37..13512118 100644
+index dd44dc37eb..13512118f1 100644
 --- a/backend/models/approval_queue.py
 +++ b/backend/models/approval_queue.py
 @@ -193,6 +193,9 @@ class AgentRingCreate(BaseModel):
@@ -22,10 +22,10 @@ index dd44dc37..13512118 100644
      def _clean_approval_id(cls, value: Optional[str]) -> Optional[str]:
          if value is None:
 diff --git a/backend/routers/approvals.py b/backend/routers/approvals.py
-index 50fcad21..801866a3 100644
+index 50fcad216a..56638ec6a5 100644
 --- a/backend/routers/approvals.py
 +++ b/backend/routers/approvals.py
-@@ -1,13 +1,16 @@
+@@ -1,13 +1,17 @@
  from __future__ import annotations
  
 +import asyncio
@@ -40,10 +40,11 @@ index 50fcad21..801866a3 100644
 -from fastapi import APIRouter, Depends, Header, HTTPException, Query
 +from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 +from fastapi.responses import StreamingResponse
++from starlette.requests import ClientDisconnect
  
  import database.approval_queue as approval_queue_db
  import database.external_agents as external_agents_db
-@@ -27,15 +30,23 @@ from models.approval_queue import (
+@@ -27,15 +31,24 @@ from models.approval_queue import (
  from utils.approval_queue import (
      create_and_notify_ring,
      enqueue_external_agent_approval,
@@ -63,11 +64,12 @@ index 50fcad21..801866a3 100644
  router = APIRouter()
  
  _AGENT_NOTIFY_SCOPE = 'agents.notify'
-+_WATCH_INBOX_STREAM_KEEPALIVE_SECONDS = 25.0
++_WATCH_INBOX_STREAM_KEEPALIVE_SECONDS = 55.0
++_WATCH_INBOX_STREAM_AUTH_RECHECK_SECONDS = 300.0
  _RATE_LIMIT_LOCK = threading.Lock()
  _RATE_LIMIT_BUCKETS: dict[tuple[str, str], deque[float]] = {}
  
-@@ -86,7 +97,7 @@ async def _get_uid_from_user_or_mcp_key(
+@@ -86,7 +99,7 @@ async def _get_uid_from_user_or_mcp_key(
          if mcp_ctx is None:
              raise HTTPException(status_code=401, detail='Invalid MCP API key')
          return mcp_ctx.uid
@@ -76,7 +78,7 @@ index 50fcad21..801866a3 100644
  
  
  async def _get_uid_for_agent_notify(
-@@ -110,13 +121,10 @@ async def _get_uid_for_agent_notify(
+@@ -110,13 +123,10 @@ async def _get_uid_for_agent_notify(
                  detail=f'MCP API key lacks required scope: {_AGENT_NOTIFY_SCOPE}',
              )
          return mcp_ctx.uid
@@ -92,7 +94,7 @@ index 50fcad21..801866a3 100644
      approvals = await run_blocking(
          db_executor,
          lambda: approval_queue_db.list_approval_requests(uid, status='pending', limit=25),
-@@ -132,6 +140,59 @@ async def get_watch_approval_inbox_endpoint(
+@@ -132,6 +142,75 @@ async def get_watch_approval_inbox_endpoint(
      )
  
  
@@ -106,35 +108,51 @@ index 50fcad21..801866a3 100644
 +@router.get('/v1/approvals/watch-inbox/stream', tags=['approvals'])
 +async def stream_watch_approval_inbox_endpoint(
 +    request: Request,
++    authorization: Optional[str] = Header(default=None),
 +    uid: str = Depends(get_current_user_id),
 +) -> StreamingResponse:
 +    async def _event_stream():
 +        sub = subscribe_watch_inbox(uid)
 +        _, queue = sub
++        last_auth_check = time.monotonic()
 +        try:
 +            initial = await _load_watch_inbox_snapshot(uid)
 +            yield f'event: inbox\ndata: {initial.model_dump_json()}\n\n'
 +            while True:
 +                if await request.is_disconnected():
 +                    break
++                if authorization and (time.monotonic() - last_auth_check) >= _WATCH_INBOX_STREAM_AUTH_RECHECK_SECONDS:
++                    try:
++                        verified_uid = await get_current_user_id(authorization)
++                    except HTTPException:
++                        break
++                    if verified_uid != uid:
++                        break
++                    last_auth_check = time.monotonic()
 +                try:
-+                    await asyncio.wait_for(queue.get(), timeout=_WATCH_INBOX_STREAM_KEEPALIVE_SECONDS)
++                    event_kind = await asyncio.wait_for(queue.get(), timeout=_WATCH_INBOX_STREAM_KEEPALIVE_SECONDS)
 +                except asyncio.TimeoutError:
++                    if await request.is_disconnected():
++                        break
 +                    yield ': keepalive\n\n'
 +                    continue
++                if event_kind == '__evicted__':
++                    break
 +                # Coalesce rapid back-to-back mutations into one snapshot push.
 +                await asyncio.sleep(0.05)
++                evicted = False
 +                while not queue.empty():
 +                    try:
-+                        queue.get_nowait()
++                        if queue.get_nowait() == '__evicted__':
++                            evicted = True
 +                    except asyncio.QueueEmpty:
 +                        break
-+                if await request.is_disconnected():
++                if evicted or await request.is_disconnected():
 +                    break
 +                snapshot = await _load_watch_inbox_snapshot(uid)
 +                yield f'event: inbox\ndata: {snapshot.model_dump_json()}\n\n'
-+        except asyncio.CancelledError:
-+            raise
++        except (asyncio.CancelledError, ClientDisconnect):
++            return
 +        finally:
 +            unsubscribe_watch_inbox(uid, sub)
 +
@@ -152,7 +170,7 @@ index 50fcad21..801866a3 100644
  @router.get('/v1/approvals', response_model=list[ApprovalRequestResponse], tags=['approvals'])
  async def list_approvals_endpoint(
      status: Optional[ApprovalStatus] = Query(default='pending'),
-@@ -234,6 +295,46 @@ async def ring_external_agent_watch_endpoint(
+@@ -234,6 +313,49 @@ async def ring_external_agent_watch_endpoint(
          linked = await run_blocking(db_executor, approval_queue_db.get_approval_request, uid, body.approval_id)
          if linked is None:
              raise HTTPException(status_code=404, detail='Linked approval request not found')
@@ -179,12 +197,15 @@ index 50fcad21..801866a3 100644
 +                    voice_override=body.voice_id,
 +                    response_format=body.response_format,
 +                )
-+                audio_url = _store_voice_audio(
-+                    uid,
-+                    agent.id,
-+                    speech.audio,
-+                    speech.content_type,
-+                    persistent_callback=True,
++                audio_url = await run_blocking(
++                    db_executor,
++                    lambda: _store_voice_audio(
++                        uid,
++                        agent.id,
++                        speech.audio,
++                        speech.content_type,
++                        persistent_callback=True,
++                    ),
 +                )
 +                audio_content_type = speech.content_type
 +            except asyncio.CancelledError:
@@ -199,7 +220,7 @@ index 50fcad21..801866a3 100644
      ring = await run_blocking(
          db_executor,
          lambda: create_and_notify_ring(
-@@ -244,11 +345,11 @@ async def ring_external_agent_watch_endpoint(
+@@ -244,11 +366,11 @@ async def ring_external_agent_watch_endpoint(
              title=body.title,
              message=body.message,
              approval_id=body.approval_id,
@@ -214,7 +235,7 @@ index 50fcad21..801866a3 100644
              priority=body.priority,
              ttl_seconds=body.ttl_seconds,
          ),
-@@ -281,4 +382,5 @@ async def ack_agent_ring_endpoint(
+@@ -281,4 +403,5 @@ async def ack_agent_ring_endpoint(
      )
      if ring is None:
          raise HTTPException(status_code=404, detail='Agent ring not found')
@@ -222,10 +243,10 @@ index 50fcad21..801866a3 100644
      return AgentRingResponse.from_record(ring)
 diff --git a/backend/tests/unit/test_proactive_voice_rings.py b/backend/tests/unit/test_proactive_voice_rings.py
 new file mode 100644
-index 00000000..960a3673
+index 0000000000..389f935e1d
 --- /dev/null
 +++ b/backend/tests/unit/test_proactive_voice_rings.py
-@@ -0,0 +1,154 @@
+@@ -0,0 +1,275 @@
 +from __future__ import annotations
 +
 +import asyncio
@@ -380,8 +401,129 @@ index 00000000..960a3673
 +            approval_queue_utils.unsubscribe_watch_inbox('user-pubsub', sub)
 +
 +    asyncio.run(_run())
++
++
++def test_watch_inbox_keepalive_and_subscriber_cap():
++    assert approvals_router._WATCH_INBOX_STREAM_KEEPALIVE_SECONDS == 55.0
++
++    async def _run():
++        subs = []
++        try:
++            for _ in range(approval_queue_utils._MAX_WATCH_INBOX_SUBSCRIBERS_PER_USER + 1):
++                subs.append(approval_queue_utils.subscribe_watch_inbox('user-cap'))
++            # Oldest subscriber should have received eviction marker.
++            evicted = await asyncio.wait_for(subs[0][1].get(), timeout=1.0)
++            assert evicted == approval_queue_utils._WATCH_INBOX_EVICTED_EVENT
++            # Remaining subscribers still receive normal notifications.
++            notified = approval_queue_utils.notify_watch_inbox_changed('user-cap', 'ring')
++            assert notified == approval_queue_utils._MAX_WATCH_INBOX_SUBSCRIBERS_PER_USER
++            got = await asyncio.wait_for(subs[-1][1].get(), timeout=1.0)
++            assert got == 'ring'
++        finally:
++            for sub in subs:
++                approval_queue_utils.unsubscribe_watch_inbox('user-cap', sub)
++
++    asyncio.run(_run())
++
++
++def test_watch_inbox_stream_exits_on_eviction_and_auth_recheck(monkeypatch):
++    from fastapi import HTTPException
++    from models.approval_queue import WatchInboxResponse
++
++    async def _fake_snapshot(uid: str) -> WatchInboxResponse:
++        return WatchInboxResponse(pending_approvals=[], pending_rings=[], server_time=datetime.now(timezone.utc))
++
++    class _FakeRequest:
++        async def is_disconnected(self) -> bool:
++            return False
++
++    monkeypatch.setattr(approvals_router, '_load_watch_inbox_snapshot', _fake_snapshot)
++
++    async def _run_eviction():
++        resp = await approvals_router.stream_watch_approval_inbox_endpoint(
++            _FakeRequest(), authorization='Bearer tok', uid='user-stream-evict'
++        )
++        gen = resp.body_iterator
++        first_chunk = await gen.__anext__()
++        assert 'event: inbox' in first_chunk
++        approval_queue_utils.notify_watch_inbox_changed(
++            'user-stream-evict', approval_queue_utils._WATCH_INBOX_EVICTED_EVENT
++        )
++        with pytest.raises(StopAsyncIteration):
++            await asyncio.wait_for(gen.__anext__(), timeout=2.0)
++
++    asyncio.run(_run_eviction())
++
++    async def _failing_auth(authorization: str) -> str:
++        raise HTTPException(status_code=401, detail='Token has been revoked')
++
++    monkeypatch.setattr(approvals_router, 'get_current_user_id', _failing_auth)
++    monkeypatch.setattr(approvals_router, '_WATCH_INBOX_STREAM_AUTH_RECHECK_SECONDS', 0.0)
++
++    async def _run_auth_revoked():
++        resp = await approvals_router.stream_watch_approval_inbox_endpoint(
++            _FakeRequest(), authorization='Bearer revoked', uid='user-stream-auth'
++        )
++        gen = resp.body_iterator
++        first_chunk = await gen.__anext__()
++        assert 'event: inbox' in first_chunk
++        with pytest.raises(StopAsyncIteration):
++            await asyncio.wait_for(gen.__anext__(), timeout=2.0)
++
++    asyncio.run(_run_auth_revoked())
++
++
++def test_ring_endpoint_stores_voice_audio_off_event_loop(monkeypatch):
++    now = datetime.now(timezone.utc)
++    fake_agent = SimpleNamespace(id='agent-1', name='Atlas', adapter='remind_agent')
++    store_thread_ids: list[int] = []
++    main_thread_id = threading.get_ident()
++
++    monkeypatch.setattr(approvals_router, '_enforce_agent_action_rate_limit', lambda uid, bucket: None)
++    monkeypatch.setattr(approvals_router.external_agents_db, 'get_external_agent', lambda uid, aid: fake_agent)
++    monkeypatch.setattr(approvals_router, 'create_external_agent_adapter', lambda agent, uid: object())
++
++    async def _fake_discover(uid, agent, force_refresh=False):
++        return SimpleNamespace(native_tts=True, voice_id='voice-1')
++
++    async def _fake_synth(uid, text, agent, adapter, discovered=None, voice_override=None, response_format='mp3'):
++        return SimpleNamespace(audio=b'ID3fake-mp3', content_type='audio/mpeg')
++
++    def _fake_store(uid, agent_id, audio_bytes, content_type, *, persistent_callback=False):
++        store_thread_ids.append(threading.get_ident())
++        return f'/v1/external-agents/{agent_id}/voice-audio/audio-99'
++
++    def _fake_create_ring(uid, **kwargs):
++        return AgentRingRecord(
++            id='ring-99',
++            uid=uid,
++            agent_id=kwargs['agent_id'],
++            agent_name=kwargs['agent_name'],
++            reason=kwargs['reason'],
++            title=kwargs['title'],
++            message=kwargs['message'],
++            audio_url=kwargs['audio_url'],
++            audio_content_type=kwargs['audio_content_type'],
++            reply_text=kwargs['reply_text'],
++            priority=kwargs['priority'],
++            status='pending',
++            created_at=now,
++            expires_at=now + timedelta(seconds=1800),
++        )
++
++    import routers.external_agents as ext_agents_router
++
++    monkeypatch.setattr(ext_agents_router, 'discover_agent_metadata', _fake_discover)
++    monkeypatch.setattr(approvals_router, 'synthesize_external_agent_speech', _fake_synth)
++    monkeypatch.setattr(ext_agents_router, '_store_voice_audio', _fake_store)
++    monkeypatch.setattr(approvals_router, 'create_and_notify_ring', _fake_create_ring)
++
++    body = AgentRingCreate(reason='callback_ready', title='Check-in', message='Hello', speak=True)
++    resp = asyncio.run(approvals_router.ring_external_agent_watch_endpoint('agent-1', body, uid='user-1'))
++    assert resp.audio_url == '/v1/external-agents/agent-1/voice-audio/audio-99'
++    assert store_thread_ids and store_thread_ids[0] != main_thread_id
 diff --git a/backend/utils/approval_queue.py b/backend/utils/approval_queue.py
-index 4345786d..c8f22042 100644
+index 4345786dd6..9162010942 100644
 --- a/backend/utils/approval_queue.py
 +++ b/backend/utils/approval_queue.py
 @@ -1,6 +1,8 @@
@@ -393,20 +535,54 @@ index 4345786d..c8f22042 100644
  from typing import Any, Mapping, Optional
  
  import database.approval_queue as approval_queue_db
-@@ -27,6 +29,55 @@ from utils.mcp_server.registry import ToolSpec, execute_tool
+@@ -27,6 +29,75 @@ from utils.mcp_server.registry import ToolSpec, execute_tool
  
  logger = logging.getLogger(__name__)
  
 +_WATCH_INBOX_SUBSCRIBERS_LOCK = threading.Lock()
-+_WATCH_INBOX_SUBSCRIBERS: dict[str, set[tuple[asyncio.AbstractEventLoop, asyncio.Queue[str]]]] = {}
++_MAX_WATCH_INBOX_SUBSCRIBERS_PER_USER = 4
++_WATCH_INBOX_EVICTED_EVENT = '__evicted__'
++_WATCH_INBOX_SUBSCRIBERS: dict[str, list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[str]]]] = {}
++
++
++def _enqueue_watch_inbox_event(
++    loop: asyncio.AbstractEventLoop,
++    queue: asyncio.Queue[str],
++    event_kind: str,
++) -> bool:
++    if loop.is_closed():
++        return False
++
++    def _enqueue(q: asyncio.Queue[str] = queue, kind: str = event_kind) -> None:
++        if q.full():
++            try:
++                q.get_nowait()
++            except asyncio.QueueEmpty:
++                pass
++        try:
++            q.put_nowait(kind)
++        except asyncio.QueueFull:
++            pass
++
++    try:
++        loop.call_soon_threadsafe(_enqueue)
++        return True
++    except RuntimeError:
++        return False
 +
 +
 +def subscribe_watch_inbox(uid: str) -> tuple[asyncio.AbstractEventLoop, asyncio.Queue[str]]:
 +    loop = asyncio.get_running_loop()
 +    queue: asyncio.Queue[str] = asyncio.Queue(maxsize=16)
 +    entry = (loop, queue)
++    evicted: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[str]]] = []
 +    with _WATCH_INBOX_SUBSCRIBERS_LOCK:
-+        _WATCH_INBOX_SUBSCRIBERS.setdefault(uid, set()).add(entry)
++        subs = _WATCH_INBOX_SUBSCRIBERS.setdefault(uid, [])
++        while len(subs) >= _MAX_WATCH_INBOX_SUBSCRIBERS_PER_USER:
++            evicted.append(subs.pop(0))
++        subs.append(entry)
++    for old_loop, old_queue in evicted:
++        _enqueue_watch_inbox_event(old_loop, old_queue, _WATCH_INBOX_EVICTED_EVENT)
 +    return entry
 +
 +
@@ -415,7 +591,10 @@ index 4345786d..c8f22042 100644
 +        subs = _WATCH_INBOX_SUBSCRIBERS.get(uid)
 +        if not subs:
 +            return
-+        subs.discard(entry)
++        try:
++            subs.remove(entry)
++        except ValueError:
++            pass
 +        if not subs:
 +            _WATCH_INBOX_SUBSCRIBERS.pop(uid, None)
 +
@@ -425,31 +604,14 @@ index 4345786d..c8f22042 100644
 +        subs = list(_WATCH_INBOX_SUBSCRIBERS.get(uid) or ())
 +    notified = 0
 +    for loop, queue in subs:
-+        if loop.is_closed():
-+            continue
-+
-+        def _enqueue(q: asyncio.Queue[str] = queue, kind: str = event_kind) -> None:
-+            if q.full():
-+                try:
-+                    q.get_nowait()
-+                except asyncio.QueueEmpty:
-+                    pass
-+            try:
-+                q.put_nowait(kind)
-+            except asyncio.QueueFull:
-+                pass
-+
-+        try:
-+            loop.call_soon_threadsafe(_enqueue)
++        if _enqueue_watch_inbox_event(loop, queue, event_kind):
 +            notified += 1
-+        except RuntimeError:
-+            pass
 +    return notified
 +
  
  def _is_truthy_flag(value: Any) -> bool:
      if isinstance(value, bool):
-@@ -171,6 +222,7 @@ def create_and_notify_ring(
+@@ -171,6 +242,7 @@ def create_and_notify_ring(
          firestore_client=firestore_client,
      )
      send_proactive_ring_push_best_effort(uid, ring)
@@ -457,7 +619,7 @@ index 4345786d..c8f22042 100644
      return ring
  
  
-@@ -277,6 +329,8 @@ def enqueue_external_agent_approval(
+@@ -277,6 +349,8 @@ def enqueue_external_agent_approval(
              ttl_seconds=ttl_seconds,
              firestore_client=firestore_client,
          )
@@ -466,7 +628,7 @@ index 4345786d..c8f22042 100644
      return record, ring
  
  
-@@ -344,6 +398,7 @@ async def resolve_approval_decision(
+@@ -344,6 +418,7 @@ async def resolve_approval_decision(
              firestore_client=firestore_client,
          ),
      )

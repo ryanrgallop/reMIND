@@ -84,10 +84,10 @@ index 6c3b430317..bc7b98debc 100644
          OmiPostHogSetup.register(this, flutterEngine.dartExecutor.binaryMessenger)
 diff --git a/app/android/app/src/main/kotlin/com/friend/ios/wear/IncomingAgentCallActivity.kt b/app/android/app/src/main/kotlin/com/friend/ios/wear/IncomingAgentCallActivity.kt
 new file mode 100644
-index 0000000000..cd882d66c5
+index 0000000000..694cddd507
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/com/friend/ios/wear/IncomingAgentCallActivity.kt
-@@ -0,0 +1,391 @@
+@@ -0,0 +1,405 @@
 +package com.friend.ios.wear
 +
 +import android.app.Activity
@@ -254,27 +254,41 @@ index 0000000000..cd882d66c5
 +        }
 +        root.addView(nameView)
 +
-+        if (callTitle.isNotBlank()) {
-+            val titleView = TextView(this).apply {
-+                text = callTitle
-+                setTextColor(Color.parseColor("#E2E8F0"))
-+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
-+                gravity = Gravity.CENTER
-+                setPadding(0, 0, 0, dp(12))
-+            }
-+            root.addView(titleView)
-+        }
++        val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
++        val isLocked = km?.isKeyguardLocked == true
 +
-+        if (callMessage.isNotBlank() && callMessage != callTitle) {
-+            val msgView = TextView(this).apply {
-+                text = callMessage
++        if (isLocked) {
++            val lockedHint = TextView(this).apply {
++                text = "Unlock to answer"
 +                setTextColor(Color.parseColor("#CBD5E1"))
 +                setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
 +                gravity = Gravity.CENTER
-+                maxLines = 6
 +                setPadding(dp(8), dp(8), dp(8), 0)
 +            }
-+            root.addView(msgView)
++            root.addView(lockedHint)
++        } else {
++            if (callTitle.isNotBlank()) {
++                val titleView = TextView(this).apply {
++                    text = callTitle
++                    setTextColor(Color.parseColor("#E2E8F0"))
++                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
++                    gravity = Gravity.CENTER
++                    setPadding(0, 0, 0, dp(12))
++                }
++                root.addView(titleView)
++            }
++
++            if (callMessage.isNotBlank() && callMessage != callTitle) {
++                val msgView = TextView(this).apply {
++                    text = callMessage
++                    setTextColor(Color.parseColor("#CBD5E1"))
++                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
++                    gravity = Gravity.CENTER
++                    maxLines = 6
++                    setPadding(dp(8), dp(8), dp(8), 0)
++                }
++                root.addView(msgView)
++            }
 +        }
 +
 +        val spacer = LinearLayout(this).apply {
@@ -513,10 +527,10 @@ index 0000000000..a4c9820ab3
 +}
 diff --git a/app/android/app/src/main/kotlin/com/friend/ios/wear/ProactiveRingListenerService.kt b/app/android/app/src/main/kotlin/com/friend/ios/wear/ProactiveRingListenerService.kt
 new file mode 100644
-index 0000000000..22fe87660d
+index 0000000000..8b6073323e
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/com/friend/ios/wear/ProactiveRingListenerService.kt
-@@ -0,0 +1,312 @@
+@@ -0,0 +1,313 @@
 +package com.friend.ios.wear
 +
 +import android.app.Notification
@@ -561,7 +575,7 @@ index 0000000000..22fe87660d
 +    private val streamClient: OkHttpClient by lazy {
 +        OkHttpClient.Builder()
 +            .connectTimeout(15, TimeUnit.SECONDS)
-+            .readTimeout(0, TimeUnit.MILLISECONDS)
++            .readTimeout(90, TimeUnit.SECONDS)
 +            .writeTimeout(15, TimeUnit.SECONDS)
 +            .retryOnConnectionFailure(true)
 +            .build()
@@ -575,7 +589,7 @@ index 0000000000..22fe87660d
 +    }
 +
 +    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-+        if (intent?.action == ACTION_STOP) {
++        if (intent?.action == ACTION_STOP || !WearBridgeStore.isBackgroundCallsEnabled(applicationContext)) {
 +            stopSelf()
 +            return START_NOT_STICKY
 +        }
@@ -769,6 +783,7 @@ index 0000000000..22fe87660d
 +
 +        fun ensureRunning(context: Context) {
 +            val appContext = context.applicationContext
++            if (!WearBridgeStore.isBackgroundCallsEnabled(appContext)) return
 +            if (!WearBridgeStore.hasStoredAuth(appContext)) return
 +            val intent = Intent(appContext, ProactiveRingListenerService::class.java)
 +            try {
@@ -830,10 +845,18 @@ index 0000000000..22fe87660d
 +    }
 +}
 diff --git a/app/android/app/src/main/kotlin/com/friend/ios/wear/WearBridgeStore.kt b/app/android/app/src/main/kotlin/com/friend/ios/wear/WearBridgeStore.kt
-index e3b20a173d..d93f40fbc4 100644
+index e3b20a173d..c0c863fba3 100644
 --- a/app/android/app/src/main/kotlin/com/friend/ios/wear/WearBridgeStore.kt
 +++ b/app/android/app/src/main/kotlin/com/friend/ios/wear/WearBridgeStore.kt
-@@ -264,6 +264,14 @@ object WearBridgeStore {
+@@ -25,6 +25,7 @@ object WearBridgeStore {
+     private const val KEY_BASE_URL = "auth_base_url"
+     private const val KEY_ACCESS_TOKEN = "auth_access_token"
+     private const val KEY_REFRESH_TOKEN = "auth_refresh_token"
++    private const val KEY_BACKGROUND_CALLS_ENABLED = "background_calls_enabled"
+     private const val STALE_STAGING_MS = 10 * 60 * 1000L
+ 
+     const val PATH_STATE = "/remind/state"
+@@ -264,6 +265,25 @@ object WearBridgeStore {
              .orEmpty()
              .isNotBlank()
  
@@ -845,11 +868,22 @@ index e3b20a173d..d93f40fbc4 100644
 +        return baseUrl.isNotEmpty() && (token.isNotEmpty() || refresh.isNotEmpty())
 +    }
 +
++    fun isBackgroundCallsEnabled(context: Context): Boolean =
++        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
++            .getBoolean(KEY_BACKGROUND_CALLS_ENABLED, true)
++
++    fun setBackgroundCallsEnabled(context: Context, enabled: Boolean) {
++        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
++            .edit()
++            .putBoolean(KEY_BACKGROUND_CALLS_ENABLED, enabled)
++            .commit()
++    }
++
      fun saveAuthContext(
          context: Context,
          baseUrl: String,
 diff --git a/app/android/app/src/main/kotlin/com/friend/ios/wear/WearCodecBridge.kt b/app/android/app/src/main/kotlin/com/friend/ios/wear/WearCodecBridge.kt
-index 6dbc40e0b1..43b29dea91 100644
+index 6dbc40e0b1..a4b020f1d7 100644
 --- a/app/android/app/src/main/kotlin/com/friend/ios/wear/WearCodecBridge.kt
 +++ b/app/android/app/src/main/kotlin/com/friend/ios/wear/WearCodecBridge.kt
 @@ -1,11 +1,15 @@
@@ -968,7 +1002,7 @@ index 6dbc40e0b1..43b29dea91 100644
              val cached = getRingMeta(ringId)
              val agentId = parsed.optString("agentId", "").trim().ifEmpty { cached?.agentId.orEmpty() }
              val audioUrl = parsed.optString("audioUrl", "").trim().ifEmpty { cached?.audioUrl.orEmpty() }
-@@ -635,6 +663,163 @@ object WearCodecBridge {
+@@ -635,6 +663,171 @@ object WearCodecBridge {
          }
      }
  
@@ -1035,7 +1069,7 @@ index 6dbc40e0b1..43b29dea91 100644
 +                        NotificationManager.IMPORTANCE_HIGH,
 +                    ).apply {
 +                        description = "Incoming voice calls from your external agents"
-+                        lockscreenVisibility = Notification.VISIBILITY_PUBLIC
++                        lockscreenVisibility = Notification.VISIBILITY_PRIVATE
 +                        enableVibration(true)
 +                        vibrationPattern = INCOMING_CALL_VIBRATION_MS
 +                        setSound(ringtoneUri, audioAttrs)
@@ -1096,6 +1130,13 @@ index 6dbc40e0b1..43b29dea91 100644
 +            } else {
 +                message.ifBlank { title.ifBlank { "Tap Answer to hear reply." } }
 +            }
++            val publicVersion = NotificationCompat.Builder(context, INCOMING_CALL_CHANNEL_ID)
++                .setSmallIcon(context.applicationInfo.icon)
++                .setContentTitle(if (isCallLike) "$agentName is calling" else agentName)
++                .setContentText(if (isCallLike) "Unlock to answer" else "Unlock to view update")
++                .setCategory(if (isCallLike) NotificationCompat.CATEGORY_CALL else NotificationCompat.CATEGORY_MESSAGE)
++                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
++                .build()
 +            val builder = NotificationCompat.Builder(context, INCOMING_CALL_CHANNEL_ID)
 +                .setSmallIcon(context.applicationInfo.icon)
 +                .setContentTitle(headline)
@@ -1103,7 +1144,8 @@ index 6dbc40e0b1..43b29dea91 100644
 +                .setStyle(NotificationCompat.BigTextStyle().bigText(body))
 +                .setPriority(NotificationCompat.PRIORITY_MAX)
 +                .setCategory(if (isCallLike) NotificationCompat.CATEGORY_CALL else NotificationCompat.CATEGORY_MESSAGE)
-+                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
++                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
++                .setPublicVersion(publicVersion)
 +                .setLocalOnly(watchConnected)
 +                .setAutoCancel(true)
 +                .setOngoing(isCallLike)
@@ -1132,11 +1174,32 @@ index 6dbc40e0b1..43b29dea91 100644
      private fun postCallbackPhoneNotification(
          context: Context,
          ringId: String,
+@@ -671,12 +864,20 @@ object WearCodecBridge {
+                 )
+             }
+             val body = message.ifBlank { "Reply ready in chat." }
++            val publicVersion = NotificationCompat.Builder(context, CALLBACK_CHANNEL_ID)
++                .setSmallIcon(context.applicationInfo.icon)
++                .setContentTitle(agentName)
++                .setContentText("Unlock to view update")
++                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
++                .build()
+             val notif = NotificationCompat.Builder(context, CALLBACK_CHANNEL_ID)
+                 .setSmallIcon(context.applicationInfo.icon)
+                 .setContentTitle(title.ifBlank { "$agentName is ready" })
+                 .setContentText(body)
+                 .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+                 .setPriority(NotificationCompat.PRIORITY_HIGH)
++                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
++                .setPublicVersion(publicVersion)
+                 .setAutoCancel(true)
+                 .apply { if (pendingIntent != null) setContentIntent(pendingIntent) }
+                 .build()
 diff --git a/app/android/app/src/main/kotlin/com/friend/ios/wear/WearCompanionPlugin.kt b/app/android/app/src/main/kotlin/com/friend/ios/wear/WearCompanionPlugin.kt
-index b988b1c11e..6f4bb544a7 100644
+index b988b1c11e..b9f481dd61 100644
 --- a/app/android/app/src/main/kotlin/com/friend/ios/wear/WearCompanionPlugin.kt
 +++ b/app/android/app/src/main/kotlin/com/friend/ios/wear/WearCompanionPlugin.kt
-@@ -79,14 +79,20 @@ class WearCompanionPlugin private constructor(
+@@ -79,14 +79,33 @@ class WearCompanionPlugin private constructor(
                  }
                  pingConnectedWatch()
                  WearCodecBridge.enqueueAgentSync(context)
@@ -1151,13 +1214,42 @@ index b988b1c11e..6f4bb544a7 100644
 +            "consumePendingIncomingRing" -> {
 +                result.success(takePendingIncomingRingJson())
 +            }
++            "getBackgroundCallsEnabled" -> {
++                result.success(WearBridgeStore.isBackgroundCallsEnabled(context))
++            }
++            "setBackgroundCallsEnabled" -> {
++                val enabled = call.argument<Boolean>("enabled") ?: true
++                WearBridgeStore.setBackgroundCallsEnabled(context, enabled)
++                if (enabled) {
++                    ProactiveRingListenerService.ensureRunning(context)
++                } else {
++                    ProactiveRingListenerService.stop(context)
++                }
++                result.success(enabled)
++            }
              "clearAuthContext" -> {
                  WearBridgeStore.clearAuthContext(context)
 +                ProactiveRingListenerService.stop(context)
                  result.success(true)
              }
              else -> result.notImplemented()
-@@ -165,6 +171,28 @@ class WearCompanionPlugin private constructor(
+@@ -120,6 +139,7 @@ class WearCompanionPlugin private constructor(
+                         "stateJson" to WearBridgeStore.lastStateJson(context),
+                         "pendingInboxCount" to WearBridgeStore.pendingInboxFiles(context).size,
+                         "hasRefreshToken" to WearBridgeStore.hasRefreshToken(context),
++                        "backgroundCallsEnabled" to WearBridgeStore.isBackgroundCallsEnabled(context),
+                     ),
+                 )
+             }
+@@ -133,6 +153,7 @@ class WearCompanionPlugin private constructor(
+                         "stateJson" to WearBridgeStore.lastStateJson(context),
+                         "pendingInboxCount" to WearBridgeStore.pendingInboxFiles(context).size,
+                         "hasRefreshToken" to WearBridgeStore.hasRefreshToken(context),
++                        "backgroundCallsEnabled" to WearBridgeStore.isBackgroundCallsEnabled(context),
+                     ),
+                 )
+             }
+@@ -165,6 +186,28 @@ class WearCompanionPlugin private constructor(
          private const val METHOD_CHANNEL = "com.omi/wear_companion"
          private const val EVENT_CHANNEL = "com.omi/wear_companion/events"
  
@@ -1418,8 +1510,122 @@ index da5836a520..b0a8bcf4de 100644
        }
      }
    }
+diff --git a/app/lib/pages/settings/external_agents_page.dart b/app/lib/pages/settings/external_agents_page.dart
+index a2d90033af..9eb14bd721 100644
+--- a/app/lib/pages/settings/external_agents_page.dart
++++ b/app/lib/pages/settings/external_agents_page.dart
+@@ -6,6 +6,7 @@ import 'package:provider/provider.dart';
+ import 'package:omi/backend/schema/external_agent.dart';
+ import 'package:omi/providers/external_agents_provider.dart';
+ import 'package:omi/providers/message_provider.dart';
++import 'package:omi/providers/wear_device_provider.dart';
+ import 'package:omi/ui/selfhost/external_agent_widgets.dart';
+ import 'package:omi/ui/selfhost/remind_brand.dart';
+ import 'package:omi/ui/ui.dart';
+@@ -29,6 +30,14 @@ class _ExternalAgentsSettingsPageState extends State<ExternalAgentsSettingsPage>
+     }
+   }
+ 
++  WearDeviceProvider? _maybeWatchWearDeviceProvider(BuildContext context) {
++    try {
++      return context.watch<WearDeviceProvider>();
++    } on ProviderNotFoundException {
++      return null;
++    }
++  }
++
+   @override
+   void initState() {
+     super.initState();
+@@ -148,6 +157,7 @@ class _ExternalAgentsSettingsPageState extends State<ExternalAgentsSettingsPage>
+ 
+     final agents = provider.agents;
+     final defaultExternal = provider.defaultAgent;
++    final wearProvider = _maybeWatchWearDeviceProvider(context);
+ 
+     return Scaffold(
+       key: const ValueKey('settings_page_external_agents'),
+@@ -184,6 +194,15 @@ class _ExternalAgentsSettingsPageState extends State<ExternalAgentsSettingsPage>
+                   busy: defaultExternal != null && _busyDefaultIds.contains(defaultExternal.id),
+                   onResetToBuiltin: defaultExternal == null ? null : _resetBuiltinDefault,
+                 ),
++                if (wearProvider != null && wearProvider.isSupported) ...[
++                  const SizedBox(height: OmiSpacing.md),
++                  _BackgroundCallsToggleCard(
++                    enabled: wearProvider.backgroundCallsEnabled,
++                    onChanged: (value) {
++                      unawaited(wearProvider.setBackgroundCallsEnabled(value));
++                    },
++                  ),
++                ],
+                 const SizedBox(height: OmiSpacing.xl),
+                 Row(
+                   children: [
+@@ -357,6 +376,62 @@ class _BuiltinDefaultCard extends StatelessWidget {
+   }
+ }
+ 
++class _BackgroundCallsToggleCard extends StatelessWidget {
++  const _BackgroundCallsToggleCard({
++    required this.enabled,
++    required this.onChanged,
++  });
++
++  final bool enabled;
++  final ValueChanged<bool> onChanged;
++
++  @override
++  Widget build(BuildContext context) {
++    return Container(
++      padding: const EdgeInsets.symmetric(horizontal: OmiSpacing.md, vertical: OmiSpacing.sm),
++      decoration: BoxDecoration(
++        color: OmiColors.surface1,
++        borderRadius: OmiRadius.lgAll,
++        border: Border.all(color: OmiColors.border),
++      ),
++      child: Row(
++        children: [
++          Icon(
++            enabled ? Icons.ring_volume_rounded : Icons.notifications_paused_outlined,
++            size: 20,
++            color: enabled ? OmiColors.cyber : OmiColors.textSecondary,
++          ),
++          const SizedBox(width: OmiSpacing.sm),
++          Expanded(
++            child: Column(
++              crossAxisAlignment: CrossAxisAlignment.start,
++              children: [
++                Text(
++                  'Background Agent Calls',
++                  style: OmiType.callout.copyWith(fontWeight: FontWeight.w600),
++                ),
++                const SizedBox(height: 2),
++                Text(
++                  enabled
++                      ? 'Stay ready for incoming agent calls and watch approvals.'
++                      : 'Paused · turn on to receive proactive calls while the app is closed.',
++                  style: OmiType.footnote.copyWith(color: OmiColors.textSecondary),
++                ),
++              ],
++            ),
++          ),
++          const SizedBox(width: OmiSpacing.xs),
++          Switch.adaptive(
++            key: const ValueKey('external_agents_background_calls_toggle'),
++            value: enabled,
++            onChanged: onChanged,
++          ),
++        ],
++      ),
++    );
++  }
++}
++
+ class _ExternalAgentCard extends StatelessWidget {
+   const _ExternalAgentCard({
+     required this.agent,
 diff --git a/app/lib/providers/wear_device_provider.dart b/app/lib/providers/wear_device_provider.dart
-index a0eb0c545a..090ded6d41 100644
+index a0eb0c545a..4387b1e5ca 100644
 --- a/app/lib/providers/wear_device_provider.dart
 +++ b/app/lib/providers/wear_device_provider.dart
 @@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
@@ -1439,7 +1645,23 @@ index a0eb0c545a..090ded6d41 100644
    Timer? _authRefreshTimer;
    Timer? _startConfirmTimer;
    CaptureProvider? _captureProvider;
-@@ -99,6 +102,7 @@ class WearDeviceProvider extends ChangeNotifier {
+@@ -66,6 +69,7 @@ class WearDeviceProvider extends ChangeNotifier {
+   bool _pieceActive = false;
+   bool _uploadOnlyOnCharger = false;
+   bool _vadEnabled = true;
++  bool _backgroundCallsEnabled = true;
+   bool _configPendingSync = false;
+   int _queuedChunks = 0;
+   int _queuedBytes = 0;
+@@ -90,6 +94,7 @@ class WearDeviceProvider extends ChangeNotifier {
+   bool get pieceActive => _pieceActive;
+   bool get uploadOnlyOnCharger => _uploadOnlyOnCharger;
+   bool get vadEnabled => _vadEnabled;
++  bool get backgroundCallsEnabled => _backgroundCallsEnabled;
+   bool get configPendingSync => _configPendingSync;
+   int get queuedChunks => _queuedChunks + _pendingInboxCount;
+   int get watchQueuedChunks => _queuedChunks;
+@@ -99,6 +104,7 @@ class WearDeviceProvider extends ChangeNotifier {
    int get lastSyncAtMs => _lastSyncAtMs;
    String? get lastError => _lastError;
    ActiveRecordingDevice get activeDevice => _activeDevice;
@@ -1447,7 +1669,7 @@ index a0eb0c545a..090ded6d41 100644
    // Only suppress Omi when the watch is confirmed recording or actively holding Omi paused.
    bool get isSuppressingOmi => _pausedOmiForWear || (_isConnected && _isRecording);
  
-@@ -209,6 +213,12 @@ class WearDeviceProvider extends ChangeNotifier {
+@@ -209,6 +215,12 @@ class WearDeviceProvider extends ChangeNotifier {
            } else {
              notifyListeners();
            }
@@ -1460,7 +1682,43 @@ index a0eb0c545a..090ded6d41 100644
          } else if (type == 'config') {
            if (raw['uploadOnlyOnCharger'] is bool) {
              _uploadOnlyOnCharger = raw['uploadOnlyOnCharger'] as bool;
-@@ -534,6 +544,31 @@ class WearDeviceProvider extends ChangeNotifier {
+@@ -297,6 +309,9 @@ class WearDeviceProvider extends ChangeNotifier {
+         _watchName = nodeName;
+       }
+       _pendingInboxCount = (raw['pendingInboxCount'] as num?)?.toInt() ?? _pendingInboxCount;
++      if (raw['backgroundCallsEnabled'] is bool) {
++        _backgroundCallsEnabled = raw['backgroundCallsEnabled'] as bool;
++      }
+       final stateJson = raw['stateJson'] as String?;
+       if (stateJson != null && stateJson.isNotEmpty) {
+         applyWatchStateJson(stateJson, notify: false);
+@@ -524,6 +539,25 @@ class WearDeviceProvider extends ChangeNotifier {
+     }
+   }
+ 
++  Future<void> setBackgroundCallsEnabled(bool enabled) async {
++    _backgroundCallsEnabled = enabled;
++    notifyListeners();
++    if (!isSupported) return;
++    try {
++      final persisted = await _methodChannel.invokeMethod<bool>(
++            'setBackgroundCallsEnabled',
++            {'enabled': enabled},
++          ) ??
++          enabled;
++      if (persisted != _backgroundCallsEnabled) {
++        _backgroundCallsEnabled = persisted;
++        notifyListeners();
++      }
++    } catch (e) {
++      Logger.debug('[WearDeviceProvider] setBackgroundCallsEnabled error: $e');
++    }
++  }
++
+   Future<void> syncWatchNow() async {
+     if (!isSupported) return;
+     await syncAuthContext();
+@@ -534,6 +568,31 @@ class WearDeviceProvider extends ChangeNotifier {
      }
    }
  
@@ -1492,7 +1750,7 @@ index a0eb0c545a..090ded6d41 100644
    @override
    void dispose() {
      _externalAgentsProvider?.removeListener(_onExternalAgentsChanged);
-@@ -541,6 +576,7 @@ class WearDeviceProvider extends ChangeNotifier {
+@@ -541,6 +600,7 @@ class WearDeviceProvider extends ChangeNotifier {
      _authRefreshTimer?.cancel();
      _eventSub?.cancel();
      _authStateSub?.cancel();

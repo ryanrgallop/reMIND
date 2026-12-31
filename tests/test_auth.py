@@ -460,15 +460,19 @@ def test_register_login_verify_refresh_rotate_and_replay_revocation():
     assert refreshed['refresh_token'] != logged['refresh_token']
     assert sa.verify_access_token(refreshed['access_token'], environ=env, firestore_client=db) == uid
 
-    # Replaying the already-rotated refresh token fails AND revokes active tokens
+    # Retrying an already-rotated token within the 30s grace window succeeds (up to 2 retries)
+    # so cellular timeouts do not log the user out; exceeding the grace limit revokes that family.
+    sa.refresh_session(logged['refresh_token'], environ=env, firestore_client=db)
+    sa.refresh_session(logged['refresh_token'], environ=env, firestore_client=db)
     with pytest.raises(sa.InvalidRefreshTokenError):
         sa.refresh_session(logged['refresh_token'], environ=env, firestore_client=db)
 
-    with pytest.raises(firebase_auth.RevokedIdTokenError):
-        sa.verify_access_token(refreshed['access_token'], environ=env, firestore_client=db)
-
     with pytest.raises(sa.InvalidRefreshTokenError):
         sa.refresh_session(refreshed['refresh_token'], environ=env, firestore_client=db)
+
+    # Independent sessions (different token family) remain valid.
+    reg_rot = sa.refresh_session(reg['refresh_token'], environ=env, firestore_client=db)
+    assert sa.verify_access_token(reg_rot['access_token'], environ=env, firestore_client=db) == uid
 
 
 def test_tampered_expired_and_wrong_secret_tokens_fail_closed():
@@ -907,9 +911,11 @@ def test_integration_register_login_refresh_access_and_delete_account():
         assert refresh_3 != refresh_2
         assert client.get('/v1/users/profile', headers={'Authorization': f'Bearer {access_3}'}).status_code == 200
 
-        # Replaying old rotated refresh token fails with 401 and invalidates active tokens
+        # Within-grace retries succeed (max 2); 3rd replay fails with 401 and revokes that family
+        assert client.post('/v1/auth/refresh', json={'refresh_token': refresh_2}).status_code == 200
+        assert client.post('/v1/auth/refresh', json={'refresh_token': refresh_2}).status_code == 200
         assert client.post('/v1/auth/refresh', json={'refresh_token': refresh_2}).status_code == 401
-        assert client.get('/v1/users/profile', headers={'Authorization': f'Bearer {access_3}'}).status_code == 401
+        assert client.post('/v1/auth/refresh', json={'refresh_token': refresh_3}).status_code == 401
 
         # Re-login to obtain fresh token before deleting account
         r_login2 = client.post('/v1/auth/login', json={'email': email, 'password': password})
