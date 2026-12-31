@@ -78,10 +78,40 @@ class SpeechGate(assets: AssetManager) : Closeable {
         return maxProb
     }
 
+    fun voicedWindowCount(
+        pcm16Le: ByteArray,
+        lengthBytes: Int = pcm16Le.size,
+        threshold: Float = SPEECH_THRESHOLD,
+    ): Int? {
+        val ortSession = session
+        val ortEnv = env
+        if (ortSession == null || ortEnv == null) {
+            return null
+        }
+
+        var voicedWindows = 0
+        val sampleCount = lengthBytes / 2
+        for (i in 0 until sampleCount) {
+            val lo = pcm16Le[2 * i].toInt() and 0xFF
+            val hi = pcm16Le[2 * i + 1].toInt()
+            val sample = ((hi shl 8) or lo).toShort() / 32768f
+            windowBuf[filled++] = sample
+            if (filled == WINDOW_SAMPLES) {
+                val prob = scoreWindow(ortEnv, ortSession)
+                if (prob >= threshold) {
+                    voicedWindows++
+                }
+                System.arraycopy(windowBuf, WINDOW_SAMPLES - CONTEXT_SAMPLES, contextBuf, 0, CONTEXT_SAMPLES)
+                filled = 0
+            }
+        }
+        return voicedWindows
+    }
+
     fun hasVoice(pcm16Le: ByteArray, lengthBytes: Int = pcm16Le.size): Boolean {
-        val prob = speechProbability(pcm16Le, lengthBytes)
+        val voicedWindows = voicedWindowCount(pcm16Le, lengthBytes)
             ?: return hasVoiceRms(pcm16Le, lengthBytes)
-        return prob >= SPEECH_THRESHOLD
+        return voicedWindows >= MIN_VOICED_WINDOWS
     }
 
     private fun scoreWindow(ortEnv: OrtEnvironment, ortSession: OrtSession): Float {
@@ -164,7 +194,8 @@ class SpeechGate(assets: AssetManager) : Closeable {
         private const val CONTEXT_SAMPLES = 64
         private const val WINDOW_SAMPLES = 512
         private const val STATE_SIZE = 2 * 1 * 128
-        private const val SPEECH_THRESHOLD = 0.5f
+        private const val SPEECH_THRESHOLD = 0.6f
+        private const val MIN_VOICED_WINDOWS = 2
         private const val RMS_FALLBACK_THRESHOLD = 0.018
     }
 }

@@ -15,6 +15,7 @@ class PiecesStateMachine(
     private val leadMs: Long = LEAD_MS,
     private val quietMs: Long = QUIET_MS,
     private val longestMs: Long = LONGEST_MS,
+    private val minStartChunks: Int = MIN_START_CHUNKS,
 ) {
     sealed interface Action {
         data class Begin(val startedAtMs: Long, val leadChunks: List<ByteArray>) : Action
@@ -23,10 +24,12 @@ class PiecesStateMachine(
         data class Roll(val nextStartedAtMs: Long) : Action
     }
 
-    private val leadChunksCap = (leadMs / chunkMs).toInt().coerceAtLeast(1)
+    private val requiredStartChunks = minStartChunks.coerceAtLeast(1)
+    private val leadChunksCap = ((leadMs / chunkMs).toInt().coerceAtLeast(1)) + (requiredStartChunks - 1)
     private val lead = ArrayDeque<ByteArray>(leadChunksCap + 1)
     private var beganAtMs: Long? = null
     private var lastVoiceMs: Long = 0L
+    private var voicedStartStreak: Int = 0
 
     val isPieceOpen: Boolean
         get() = beganAtMs != null
@@ -35,6 +38,7 @@ class PiecesStateMachine(
         lead.clear()
         beganAtMs = null
         lastVoiceMs = 0L
+        voicedStartStreak = 0
     }
 
     fun onChunk(chunk: ByteArray, voiced: Boolean, nowMs: Long, vadEnabled: Boolean): Action? {
@@ -42,12 +46,24 @@ class PiecesStateMachine(
         val start = beganAtMs
         if (start == null) {
             if (!effectiveVoiced) {
+                voicedStartStreak = 0
                 lead.addLast(chunk)
                 while (lead.size > leadChunksCap) {
                     lead.removeFirst()
                 }
                 return null
             }
+            if (vadEnabled) {
+                voicedStartStreak++
+                if (voicedStartStreak < requiredStartChunks) {
+                    lead.addLast(chunk)
+                    while (lead.size > leadChunksCap) {
+                        lead.removeFirst()
+                    }
+                    return null
+                }
+            }
+            voicedStartStreak = 0
             lastVoiceMs = nowMs
             val leadSnapshot = lead.toList()
             lead.clear()
@@ -61,6 +77,7 @@ class PiecesStateMachine(
         }
         if (vadEnabled && nowMs - lastVoiceMs >= quietMs) {
             beganAtMs = null
+            voicedStartStreak = 0
             lead.clear()
             lead.addLast(chunk)
             return Action.End
@@ -80,5 +97,6 @@ class PiecesStateMachine(
         const val LEAD_MS = 1_000L
         const val QUIET_MS = 30_000L
         const val LONGEST_MS = 5 * 60 * 1_000L
+        const val MIN_START_CHUNKS = 2
     }
 }

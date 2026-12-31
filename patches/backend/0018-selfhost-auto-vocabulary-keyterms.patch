@@ -1,0 +1,133 @@
+diff --git a/backend/tests/unit/test_selfhost_auto_vocabulary.py b/backend/tests/unit/test_selfhost_auto_vocabulary.py
+new file mode 100644
+index 0000000000..05df1faa39
+--- /dev/null
++++ b/backend/tests/unit/test_selfhost_auto_vocabulary.py
+@@ -0,0 +1,44 @@
++"""Tests for selfhost auto-vocabulary merging in utils.dream_vocabulary.keyterms."""
++
++from __future__ import annotations
++
++import asyncio
++
++from utils import dream_vocabulary
++from utils.stt import vocabulary as stt_vocabulary
++
++
++def test_keyterms_returns_existing_when_both_flags_off(monkeypatch):
++    monkeypatch.delenv('DREAM_AGENT_VOCABULARY_STT', raising=False)
++    monkeypatch.delenv('SELFHOST_AUTO_VOCABULARY', raising=False)
++
++    def _boom(*args, **kwargs):
++        raise AssertionError('should not query vocabulary when disabled')
++
++    monkeypatch.setattr(stt_vocabulary, 'cached_terms', _boom)
++    assert asyncio.run(dream_vocabulary.keyterms('uid-1', ['Omi', 'Acme'])) == ['Omi', 'Acme']
++
++
++def test_keyterms_merges_auto_vocabulary_deduplicated_and_bounded(monkeypatch):
++    monkeypatch.delenv('DREAM_AGENT_VOCABULARY_STT', raising=False)
++    monkeypatch.setenv('SELFHOST_AUTO_VOCABULARY', 'true')
++
++    long_term = 'x' * 55
++    auto = ['omi', 'Jordan', 'Quellbrook', long_term, '  Jordan  '] + [f'Term{i}' for i in range(120)]
++    monkeypatch.setattr(stt_vocabulary, 'cached_terms', lambda uid: auto)
++
++    result = asyncio.run(dream_vocabulary.keyterms('uid-1', ['Omi', 'Manual']))
++    assert result[:4] == ['Omi', 'Manual', 'Jordan', 'Quellbrook']
++    assert long_term not in result
++    assert len(result) == 100
++
++
++def test_keyterms_degrades_to_existing_on_auto_vocabulary_error(monkeypatch):
++    monkeypatch.delenv('DREAM_AGENT_VOCABULARY_STT', raising=False)
++    monkeypatch.setenv('SELFHOST_AUTO_VOCABULARY', 'true')
++
++    def _fail(uid):
++        raise RuntimeError('db down')
++
++    monkeypatch.setattr(stt_vocabulary, 'cached_terms', _fail)
++    assert asyncio.run(dream_vocabulary.keyterms('uid-1', ['Omi'])) == ['Omi']
+diff --git a/backend/utils/dream_vocabulary.py b/backend/utils/dream_vocabulary.py
+index 00ef5343d9..201346a560 100644
+--- a/backend/utils/dream_vocabulary.py
++++ b/backend/utils/dream_vocabulary.py
+@@ -1,5 +1,6 @@
+ """Optional capture-time vocabulary, never a live-session dependency."""
+ 
++import asyncio
+ import os
+ 
+ from database import dream_store
+@@ -7,19 +8,57 @@ from utils.executors import db_executor, run_blocking
+ from utils.observability.fallback import record_fallback
+ 
+ 
++def _merge_terms(existing, extra):
++    out = []
++    seen = set()
++    for term in (*existing, *extra):
++        if not isinstance(term, str):
++            continue
++        cleaned = term.strip()
++        if not cleaned or len(cleaned) > 50:
++            continue
++        key = cleaned.casefold()
++        if key in seen:
++            continue
++        seen.add(key)
++        out.append(cleaned)
++        if len(out) >= 100:
++            break
++    return out
++
++
+ async def keyterms(uid, existing):
+-    if os.getenv('DREAM_AGENT_VOCABULARY_STT', 'false').lower() != 'true':
+-        return existing
+-    try:
+-        terms = await run_blocking(db_executor, dream_store.vocabulary, uid)
+-        result = list(dict.fromkeys([*existing, *[term['spelling'] for term in terms]]))
+-        return [term for term in result if isinstance(term, str) and len(term) <= 50][:100]
+-    except Exception:
+-        record_fallback(
+-            component='stt_live_session',
+-            from_mode='vocabulary',
+-            to_mode='existing_terms',
+-            reason='dependency_unavailable',
+-            outcome='degraded',
+-        )
++    base = list(existing or ())
++    extra = []
++    if os.getenv('DREAM_AGENT_VOCABULARY_STT', 'false').lower() == 'true':
++        try:
++            terms = await run_blocking(db_executor, dream_store.vocabulary, uid)
++            extra.extend(term['spelling'] for term in terms if isinstance(term, dict) and 'spelling' in term)
++        except Exception:
++            record_fallback(
++                component='stt_live_session',
++                from_mode='vocabulary',
++                to_mode='existing_terms',
++                reason='dependency_unavailable',
++                outcome='degraded',
++            )
++    if os.getenv('SELFHOST_AUTO_VOCABULARY', 'false').lower() == 'true' and uid:
++        try:
++            from utils.stt import vocabulary as stt_vocabulary
++
++            auto_terms = await asyncio.wait_for(
++                run_blocking(db_executor, stt_vocabulary.cached_terms, uid),
++                timeout=2.0,
++            )
++            extra.extend(auto_terms or ())
++        except Exception:
++            record_fallback(
++                component='stt_live_session',
++                from_mode='auto_vocabulary',
++                to_mode='existing_terms',
++                reason='dependency_unavailable',
++                outcome='degraded',
++            )
++    if not extra:
+         return existing
++    return _merge_terms(base, extra)
