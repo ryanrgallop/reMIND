@@ -1,0 +1,62 @@
+diff --git a/backend/tests/unit/test_selfhost_agents_hardening.py b/backend/tests/unit/test_selfhost_agents_hardening.py
+index cecfa828a5..2d3d7382ec 100644
+--- a/backend/tests/unit/test_selfhost_agents_hardening.py
++++ b/backend/tests/unit/test_selfhost_agents_hardening.py
+@@ -389,3 +389,44 @@ def test_sse_approval_request_validates_callback_url(monkeypatch: pytest.MonkeyP
+     )
+     assert enqueue_turn_approval_event('uid-1', ctx, bad_event) is None
+     assert approval_queue_db.list_approval_requests('uid-1', status='pending', firestore_client=db) == []
++
++
++def test_voice_message_parakeet_sets_interactive_surface_header(monkeypatch: pytest.MonkeyPatch):
++    from utils.stt import pre_recorded
++    from utils.stt.parakeet_request_metrics import parakeet_caller
++
++    captured_headers: dict[str, str] = {}
++
++    class _FakeResponse:
++        status_code = 200
++
++        def raise_for_status(self):
++            return None
++
++        def json(self):
++            return {'text': 'hello', 'segments': [{'start': 0.0, 'end': 1.0, 'text': 'hello'}]}
++
++    class _FakeClient:
++        def __init__(self, *, timeout=None, headers=None):
++            captured_headers.update(headers or {})
++
++        def __enter__(self):
++            return self
++
++        def __exit__(self, *args):
++            return False
++
++        def post(self, url, files=None, data=None):
++            assert url.endswith('/v1/transcribe')
++            return _FakeResponse()
++
++    monkeypatch.setenv('HOSTED_PARAKEET_API_URL', 'http://speech:8080')
++    monkeypatch.setattr(pre_recorded, 'require_provider_environment', lambda _svc: None)
++    monkeypatch.setattr(pre_recorded.httpx, 'Client', _FakeClient)
++    monkeypatch.setattr(pre_recorded, 'observe_sync_call', lambda _p, fn, *a, **kw: fn(*a, **kw))
++
++    with parakeet_caller('voice_message'):
++        words = pre_recorded.parakeet_prerecorded_from_bytes(b'RIFFfake', diarize=False)
++
++    assert words and words[0]['text'] == 'hello'
++    assert captured_headers.get('X-Omi-STT-Surface') == 'interactive'
+diff --git a/backend/utils/stt/pre_recorded.py b/backend/utils/stt/pre_recorded.py
+index cc7c4043cc..ed5201ae48 100644
+--- a/backend/utils/stt/pre_recorded.py
++++ b/backend/utils/stt/pre_recorded.py
+@@ -48,7 +48,7 @@ from utils.stt.modulate_batch import MODULATE_TIMEOUT as _MODULATE_TIMEOUT
+ from utils.stt.modulate_batch import modulate_budget_refusal as _modulate_budget_refusal
+ from utils.stt.modulate_batch import wav_duration_seconds as _wav_duration_seconds
+ from utils.stt.allowance_watch import observe_request
+-from utils.stt.parakeet_request_metrics import observe_parakeet_request
++from utils.stt.parakeet_request_metrics import current_parakeet_caller, observe_parakeet_request
+ from utils.stt.soniox_batch import SonioxBatchError, transcribe as soniox_transcribe
+ from utils.stt.brand_terms import normalize_brand_terms
+ from utils.stt.speaker_clustering import select_speaker_cluster
