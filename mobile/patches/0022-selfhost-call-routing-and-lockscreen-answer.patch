@@ -1,5 +1,5 @@
 diff --git a/app/android/app/src/main/kotlin/com/example/my_project/MainActivity.kt b/app/android/app/src/main/kotlin/com/example/my_project/MainActivity.kt
-index bc7b98debc..7f2c3b05e5 100644
+index bc7b98debc..f16a1e1879 100644
 --- a/app/android/app/src/main/kotlin/com/example/my_project/MainActivity.kt
 +++ b/app/android/app/src/main/kotlin/com/example/my_project/MainActivity.kt
 @@ -1,5 +1,6 @@
@@ -25,20 +25,10 @@ index bc7b98debc..7f2c3b05e5 100644
  
      override fun onCreate(savedInstanceState: Bundle?) {
          super.onCreate(savedInstanceState)
-@@ -46,6 +49,56 @@ class MainActivity: FlutterActivity() {
+@@ -46,6 +49,46 @@ class MainActivity: FlutterActivity() {
          handleIncomingAgentCallIntent(intent)
      }
  
-+    override fun onResume() {
-+        super.onResume()
-+        if (lockscreenCallActive) {
-+            val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
-+            if (km?.isKeyguardLocked == false) {
-+                clearLockscreenWindowFlags()
-+            }
-+        }
-+    }
-+
 +    private fun setLockscreenWindowFlags() {
 +        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
 +            setShowWhenLocked(true)
@@ -82,7 +72,7 @@ index bc7b98debc..7f2c3b05e5 100644
      private fun handleIncomingAgentCallIntent(intent: Intent?) {
          val ringJson = intent?.getStringExtra(com.friend.ios.wear.WearCodecBridge.EXTRA_INCOMING_RING_JSON)
              ?.trim()
-@@ -54,12 +107,21 @@ class MainActivity: FlutterActivity() {
+@@ -54,12 +97,21 @@ class MainActivity: FlutterActivity() {
          val ringId = intent?.getStringExtra(com.friend.ios.wear.WearCodecBridge.EXTRA_INCOMING_RING_ID)
              ?.trim()
              .orEmpty()
@@ -105,7 +95,7 @@ index bc7b98debc..7f2c3b05e5 100644
      }
  
      override fun configureFlutterEngine(@NonNull flutterEngine: FlutterEngine) {
-@@ -86,7 +148,9 @@ class MainActivity: FlutterActivity() {
+@@ -86,7 +138,9 @@ class MainActivity: FlutterActivity() {
          deviceCalendarPlugin = DeviceCalendarPlugin.register(flutterEngine, this)
  
          // Wear OS companion bridge (reMIND Wear)
@@ -116,6 +106,19 @@ index bc7b98debc..7f2c3b05e5 100644
  
          // Register Native BLE Pigeon APIs
          OmiBleManager.initialize(application)
+@@ -205,6 +259,12 @@ class MainActivity: FlutterActivity() {
+ 
+     override fun onResume() {
+         super.onResume()
++        if (lockscreenCallActive) {
++            val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
++            if (km?.isKeyguardLocked == false) {
++                clearLockscreenWindowFlags()
++            }
++        }
+         OmiBleManager.isAppForeground = true
+         OmiBleForegroundService.instance?.recordPermissionStates()
+     }
 diff --git a/app/android/app/src/main/kotlin/com/friend/ios/wear/IncomingAgentCallActivity.kt b/app/android/app/src/main/kotlin/com/friend/ios/wear/IncomingAgentCallActivity.kt
 index 694cddd507..774038dbc3 100644
 --- a/app/android/app/src/main/kotlin/com/friend/ios/wear/IncomingAgentCallActivity.kt
