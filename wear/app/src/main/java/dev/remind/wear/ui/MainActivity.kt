@@ -278,6 +278,7 @@ class MainActivity : ComponentActivity() {
         WearSyncManager.launchBroadcastState(applicationContext)
         WearSyncManager.launchDrain(applicationContext)
         if (showCodecScreen.value) {
+            WearCodecBridge.setCodecScreenOpen(true)
             WearCodecBridge.launchSyncAgents(applicationContext)
         }
     }

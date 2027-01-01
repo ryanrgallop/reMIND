@@ -249,6 +249,7 @@ object WearCodecBridge {
         rearmJob = null
         WearCodecRingNotifier.stopRinging(appContext)
         if (!fromAutoRearm) {
+            codecScreenOpen = true
             stopPlaybackAndCancelInternal(appContext, notifyPhone = true)
         } else {
             // Keep the passive recorder gate held across continuous turns so WearRecorderService
