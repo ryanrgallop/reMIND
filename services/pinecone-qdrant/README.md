@@ -1,4 +1,6 @@
-# pinecone-qdrant
+# pinecone-qdrant (Legacy / Retired)
+
+> **Replaced in the 5-container stack:** `docker-compose.yml` now uses PostgreSQL `pgvector` via the embedded adapter in [`services/scheduler/pgvector_pinecone.py`](../scheduler/pgvector_pinecone.py) inside `omi-backend` (`:8090`). This directory is retained only for reference and pre-cutover migration tooling (`scripts/migrate-qdrant-to-pgvector.py`).
 
 FastAPI REST adapter serving Pinecone's control-plane and data-plane API (`2025-04`) backed by Qdrant.
 

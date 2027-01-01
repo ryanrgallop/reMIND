@@ -9,6 +9,8 @@ Unified self-hosted speech service for `omi-selfhost` providing:
   - Local `pyannote/wespeaker-voxceleb-resnet34-LM` speaker embeddings + average-linkage AHC cosine clustering (`SPEAKER_0`, `SPEAKER_1`, ...).
 - **Spoken Language Gate** (`/v2/language`):
   - Local `openai/whisper-base` single-step language-token probability gate (`route: "parakeet" | "multilingual"`).
+- **Text-to-Speech (`TTS_ENABLED=true`)** (`/v1beta/models/<model>:streamGenerateContent`, `/v1/audio/speech`, `/voices`):
+  - Embeds `services/tts-kokoro` (`TTS_MODE=local` bundled `kokoro-onnx` INT8 on CPU or `TTS_MODE=external` forwarding to an OpenAI-compatible `/v1/audio/speech` server). See [services/tts-kokoro/README.md](../tts-kokoro/README.md).
 
 ## Roles
 
@@ -39,6 +41,8 @@ Set `SPEECH_ROLE` to run everything in one container (`all`, default) or isolate
 | `EMBEDDING_MODEL_ID` | `pyannote/wespeaker-voxceleb-resnet34-LM` | HuggingFace speaker embedding model |
 | `SPEAKER_EMBEDDING_EXTERNAL_URL` | `""` | Optional external embedding service URL |
 | `SPEAKER_AHC_THRESHOLD` | `0.55` | Cosine distance clustering threshold |
+| `TTS_ENABLED` | `true` (in Compose) | Register embedded Kokoro TTS routes on `:8080` |
+| `TTS_MODE` | `local` | `local` (bundled `kokoro-onnx`) or `external` (`TTS_EXTERNAL_URL`) |
 
 ## CUDA Build (Linux NVIDIA GPU)
 

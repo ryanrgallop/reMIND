@@ -67,7 +67,7 @@ All `GPU_*` variables are optional and can be set in `.env`:
 
 ## Pairing with a Local GPU LLM
 
-`omi-selfhost` keeps LLM inference bring-your-own so you can run Ollama, vLLM, or `llama.cpp` on the host (or a dedicated GPU) and point `llm-shim` at it via `.env`:
+`omi-selfhost` keeps LLM inference bring-your-own so you can run Ollama, vLLM, or `llama.cpp` on the host (or a dedicated GPU) and point `omi-backend`'s embedded `llm-shim` at it via `.env`:
 
 ```env
 LLM_BASE_URL=http://host.docker.internal:11434/v1

@@ -56,7 +56,7 @@ MLX_EMBED_MODEL=nomic-embed-text
 EMBED_DIMS=768
 ```
 
-Do not change `EMBED_DIMS` on an existing Qdrant volume without recreating the collection and re-embedding memories.
+Do not change `EMBED_DIMS` on an existing `PINECONE_INDEX_NAME` without switching `PINECONE_INDEX_NAME` or clearing `omi_vectors` rows for that index and re-embedding memories.
 
 ### 2. Start a Native Metal MLX STT Server
 
@@ -96,7 +96,7 @@ Then set `MLX_STT_MODEL` in `.env` to the MLX ASR model ID served by `mlx-audio`
 
 ### 3. Optional: Offload Kokoro TTS to Host Metal
 
-Bundled `tts-kokoro` (`kokoro-onnx` INT8 on ARM64 CPU) runs quickly inside Docker and requires no host TTS process. To instead forward synthesis to an OpenAI-compatible host `/v1/audio/speech` server (such as `mlx-audio` serving Kokoro on port `8081`), add to `.env`:
+Bundled Kokoro TTS inside `speech` (`kokoro-onnx` INT8 on ARM64 CPU) runs quickly inside Docker and requires no host TTS process. To instead forward synthesis to an OpenAI-compatible host `/v1/audio/speech` server (such as `mlx-audio` serving Kokoro on port `8081`), add to `.env`:
 
 ```env
 MLX_TTS_MODE=external

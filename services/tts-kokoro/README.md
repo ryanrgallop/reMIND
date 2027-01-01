@@ -1,6 +1,6 @@
 # tts-kokoro
 
-Gemini-shaped streaming TTS adapter for `omi-selfhost` backed by Kokoro.
+Gemini-shaped streaming TTS adapter for `omi-selfhost` backed by Kokoro. Runs embedded inside the unified `speech` container on port `8080` (`TTS_ENABLED=true`) in the default 5-container Compose stack.
 
 `omi-backend` (`backend/utils/tts.py`) posts GenerateContent requests to `OMI_GEMINI_TTS_URL` (`POST /v1beta/models/<model>:streamGenerateContent?alt=sse`), reads base64 24 kHz mono signed 16-bit PCM (`audio/L16;codec=pcm;rate=24000`) from SSE events, and incrementally transcodes it to MP3 with FFmpeg.
 

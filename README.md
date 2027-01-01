@@ -13,7 +13,7 @@ Self-hosted personal memory backend, Android client (**reMIND**), and Wear OS wa
 
 | Component | Path | Summary |
 | --- | --- | --- |
-| **Backend stack** | `backend/`, `docker-compose.yml`, `services/` | FastAPI backend, native email/password auth, Kor (Firestore on Postgres), Redis, Typesense, Qdrant, local signed audio storage, inline v3 audio merge, WeSpeaker/pyannote diarization, Kokoro TTS, and scheduler |
+| **Backend stack** | `backend/`, `docker-compose.yml`, `services/` | 5-container stack: FastAPI backend (`omi-backend` with native auth, embedded `llm-shim`, embedded `pgvector` adapter, local signed audio storage, inline v3 audio merge, and scheduler), Kor (Firestore on Postgres), Postgres 16 (`pgvector` + `pg_trgm` FTS), Redis, and unified `speech` (STT, WeSpeaker/pyannote diarization, Whisper LID, Kokoro TTS) |
 | **Android app (`reMIND`)** | `app/`, `mobile/`, `scripts/build-android.sh` | Self-hosted Android client with zero Firebase/telemetry SDKs, runtime server URL, native auth, built-in & external-agent Voice Mode (`AUTO`/`HOLD`), in-app Approvals sheet, Android Device Calendar sync, on-device Whisper STT, Omi BLE pendant support, and multi-device recording switcher |
 | **Wear OS companion** | `wear/`, `scripts/build-wear.sh` | Standalone Wear OS 3-6 watch recorder + Codec hands-free voice call UI (`AUTO`/`HOLD`) for built-in `reMIND` and external agents, full-screen callback ringing, and wrist approval cards ([docs/WEAR_OS.md](docs/WEAR_OS.md)) |
 | **MCP server** | `/v1/mcp`, [docs/MCP.md](docs/MCP.md) | Built-in Streamable HTTP MCP server with per-agent granular CRUD/speaker/triage scopes, permission presets, and `dry_run` previews |
@@ -123,7 +123,7 @@ Numbers below reflect steady/peak footprints measured on Apple Silicon unified m
 | **STT (transcription)** | `Qwen3-ASR-1.7B` (MLX host bridge) | **~6.1 GB / ~8.6 GB** | `parakeet-tdt-0.6b-v3` (MLX), `whisper-small` (CPU), or `whisper-large-v3-turbo` (GPU) | **~1.5–2.5 GB** |
 | **Embeddings** | `Qwen3-Embedding-8B` FP16 (MLX, idle-unloaded after 10 min) | **~0.4 GB idle / ~16 GB peak** | `nomic-embed-text`, `bge-base-en-v1.5`, or `Qwen3-Embedding-0.6B` / 4-bit quant | **~0.5–4 GB** |
 | **Speaker diarization** | External `pyannote/speaker-diarization-community-1` (MPS/CUDA) | **~1–2 GB** | Bundled WeSpeaker inside `speech` container (default) | **0 GB extra** |
-| **TTS (voice replies)** | Optional external neural TTS (e.g., Chatterbox Turbo) | **~1.5–2.5 GB** | Bundled `tts-kokoro` (`kokoro-v1.0.int8.onnx`, default) | **~0.2 GB** (included in core) |
+| **TTS (voice replies)** | Optional external neural TTS (e.g., Chatterbox Turbo) | **~1.5–2.5 GB** | Bundled Kokoro ONNX inside `speech` (`kokoro-v1.0.int8.onnx`, default) | **~0.2 GB** (included in core) |
 | **External agent hub (optional)** | Local multi-agent gateway + bridge | **~0.8 GB** | Direct OpenAI-compatible agent endpoint | **0 GB extra** |
 
 - **Practical minimum for a full local stack with a 27B–35B 4-bit LLM:** **48–64 GB unified RAM** with the lighter STT/embedding/TTS swaps (~6–9 GB non-LLM + ~22–28 GB LLM + ~6 GB OS), or **32 GB** if stepping down to a 14B 4-bit LLM (~6–9 GB non-LLM + ~10–12 GB LLM + ~6 GB OS).
@@ -139,7 +139,7 @@ cd reMIND
 ./scripts/init-env.sh
 ```
 
-`scripts/init-env.sh` writes `.env` (`0600`) with random secrets (`OMI_ENCRYPTION_SECRET`, `OMI_AUTH_JWT_SECRET`, `POSTGRES_PASSWORD`, `TYPESENSE_API_KEY`) and configures a provider preset (`--provider ollama` by default, or `vllm`, `openrouter`, `openai`, `cloud`, `mlx`). You can also mix and match local vs. hosted APIs independently per layer with `--llm`, `--embed`, `--stt`, `--tts`, and `--low-ram`. `omi-backend` fails closed on startup if placeholder (`change-me-*`) or short secrets remain.
+`scripts/init-env.sh` writes `.env` (`0600`) with random secrets (`OMI_ENCRYPTION_SECRET`, `OMI_AUTH_JWT_SECRET`, `POSTGRES_PASSWORD`) and configures a provider preset (`--provider ollama` by default, or `vllm`, `openrouter`, `openai`, `cloud`, `mlx`). You can also mix and match local vs. hosted APIs independently per layer with `--llm`, `--embed`, `--stt`, `--tts`, and `--low-ram`. `omi-backend` fails closed on startup if placeholder (`change-me-*`) or short secrets remain.
 
 For hosted-API and low-RAM VPS setups (no GPU required), see [docs/BYO_APIS.md](docs/BYO_APIS.md). For manual overrides, see [BYO Provider `.env` Examples](#byo-provider-env-examples).
 
@@ -182,7 +182,7 @@ python3 scripts/verify-stack.py --llm-mode mock --build
 COMPOSE_PROJECT_NAME=omi-selfhost python3 scripts/verify-stack.py --use-running
 ```
 
-`scripts/verify-stack.py` verifies live `/v4/listen` finalization, offline `/v2/sync-local-files` with Opus frames, speaker enrollment and 2-speaker diarization, Typesense + Qdrant search, Ask-Agent chat with PDF attachment + Kokoro TTS, and daily summary + full account storage purge.
+`scripts/verify-stack.py` verifies live `/v4/listen` finalization, offline `/v2/sync-local-files` with Opus frames, speaker enrollment and 2-speaker diarization, Postgres FTS + `pgvector` search, Ask-Agent chat with PDF attachment + Kokoro TTS, and daily summary + full account storage purge.
 
 4. **Set up HTTPS reverse proxy (for physical phones):**
 
@@ -220,7 +220,7 @@ See [mobile/README.md](mobile/README.md) for custom release keystores, GitHub Se
 
 ## BYO Provider `.env` Examples
 
-Every AI layer (chat LLM, embeddings, STT, TTS) can be run locally or pointed at a hosted OpenAI-compatible API independently. See [docs/BYO_APIS.md](docs/BYO_APIS.md) for full hosted-API and mix-and-match recipes (OpenAI, OpenRouter, Groq, low-RAM VPS). Do not change `EMBED_DIMS` on an existing Qdrant volume without recreating `qdrant_data` or switching `PINECONE_INDEX_NAME`.
+Every AI layer (chat LLM, embeddings, STT, TTS) can be run locally or pointed at a hosted OpenAI-compatible API independently. See [docs/BYO_APIS.md](docs/BYO_APIS.md) for full hosted-API and mix-and-match recipes (OpenAI, OpenRouter, Groq, low-RAM VPS). Do not change `EMBED_DIMS` on an existing `PINECONE_INDEX_NAME` without switching `PINECONE_INDEX_NAME` or clearing `omi_vectors` in Postgres and re-embedding.
 
 ### Ollama (Local or LAN)
 
@@ -317,7 +317,7 @@ See [docs/GPU.md](docs/GPU.md) for `cu126`/`cu128` flavor selection, multi-GPU p
 
 ## Backup, Restore & Upgrade
 
-- **Backup:** `./scripts/backup.sh --archive` creates a checksummed archive of Postgres (`pg_dump -Fc`), Qdrant snapshots, Typesense snapshots, Redis RDB, `omi_state`, and `llm_shim_files`.
+- **Backup:** `./scripts/backup.sh --archive` creates a checksummed archive of Postgres (`pg_dump -Fc`, covering Kor documents, `pgvector` embeddings, and FTS search indexes), Redis RDB, `omi_state`, and `llm_shim_files`.
 - **Restore:** `./scripts/restore.sh --verify-only <archive>` verifies integrity; `./scripts/restore.sh <archive>` restores onto a clean or existing stack.
 - **Restore drill:** `./scripts/restore-drill.sh` boots an isolated stack, seeds audio/memories/files, backs up, wipes volumes, restores, and compares outputs byte-for-byte.
 - **Upgrade:** `./scripts/upgrade.sh --pull` takes a pre-upgrade backup, pulls updated base images, rebuilds local services, and brings the stack up cleanly.
@@ -337,7 +337,7 @@ See [docs/OPERATIONS.md](docs/OPERATIONS.md) for the full operations runbook.
 
 - **`speech` reports unhealthy (`503`) on first boot:** `speech` downloads model weights into persistent volumes (`speech_hf_cache` and `kokoro_cache`) on first start. Inspect download progress with `docker compose logs -f speech`.
 - **`omi-backend` (embedded `llm-shim`) fails with `Connection refused` to `host.docker.internal`:** Verify the host LLM server is running and bound to an address reachable by Docker (`0.0.0.0` for Colima/Linux bridges, or `127.0.0.1` for Docker Desktop/OrbStack), and check host firewall rules.
-- **Qdrant vector dimension error after changing `EMBED_MODEL` or `EMBED_DIMS`:** Qdrant fixes collection vector dimensions at creation. Either switch `PINECONE_INDEX_NAME` to a new name or recreate the `qdrant_data` volume and re-embed.
+- **Vector dimension mismatch after changing `EMBED_MODEL` or `EMBED_DIMS`:** `pgvector` validates stored embeddings against `EMBED_DIMS` per `PINECONE_INDEX_NAME`. Either switch `PINECONE_INDEX_NAME` to a new name or delete existing rows for that index from `omi_vectors` in Postgres and re-embed.
 - **Port `8000` already in use:** Set `OMI_BACKEND_PORT=8010` in `.env` and update `OMI_LOCAL_STORAGE_PHONE_HOSTS` accordingly, or move co-located vLLM / oMLX servers to another port (such as `8800`).
 - **Docker build DNS failures on Colima:** Pass `--network=host` to manual `docker build` commands (`docker-compose.yml` and `scripts/build-android.sh` already set this).
 - **Android APK build OOM or slowness on macOS / `<8 GiB` Docker VMs:** The builder container targets `linux/amd64`. On Apple Silicon Macs, R8 minification under x86_64 emulation can OOM in a `6 GiB` Docker VM. Allocate at least `8 GiB` RAM to your Docker VM, run `.github/workflows/build-android.yml` on `ubuntu-latest`, or build natively with Flutter `3.44.5` (see [mobile/README.md](mobile/README.md)).
@@ -348,7 +348,7 @@ See [docs/OPERATIONS.md](docs/OPERATIONS.md) for the full operations runbook.
 
 | Capability | Status | Notes |
 | --- | --- | --- |
-| Core backend, Kor/Postgres, Redis, Typesense, Qdrant | Supported | Single `docker compose up -d --build --wait` stack with healthchecks and `scheduler` background loops |
+| Core 5-container stack (`omi-backend`, `speech`, `postgres` + `pgvector`/FTS, `kor`, `redis`) | Supported | Single `docker compose up -d --build --wait` stack with healthchecks and embedded scheduler loops |
 | Native auth, rate limiting, password reset | Supported | Email/password `/v1/auth/*` with JWT rotation, fail-closed secrets, `./scripts/init-env.sh`, `./scripts/reset-password.sh` |
 | Unlimited plan / paywall bypass | Supported | `OMI_SELFHOST_UNLIMITED=true` enabled by default (`Plan & Usage` shows active access with no paywall) |
 | Authenticated `/_local/storage`, inline audio merge & HTTPS proxy | Supported | Fail-closed signed URLs / Bearer JWTs, inline v3 conversation audio merge (no Cloud Tasks required), and `X-Forwarded-Proto` rewriting (`docs/REVERSE_PROXY.md`) |

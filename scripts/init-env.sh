@@ -8,7 +8,7 @@ usage() {
 Usage: scripts/init-env.sh [options]
 
 Generate a .env file from .env.example with cryptographically random secrets
-(OMI_ENCRYPTION_SECRET, OMI_AUTH_JWT_SECRET, POSTGRES_PASSWORD, TYPESENSE_API_KEY)
+(OMI_ENCRYPTION_SECRET, OMI_AUTH_JWT_SECRET, POSTGRES_PASSWORD)
 and a ready-to-use local, hybrid, or hosted-API provider configuration.
 
 Refuses to overwrite an existing .env file unless --force is passed.
@@ -326,7 +326,6 @@ replacements: dict[str, str] = {
     "OMI_ENCRYPTION_SECRET": secrets.token_hex(32),
     "OMI_AUTH_JWT_SECRET": secrets.token_hex(32),
     "POSTGRES_PASSWORD": secrets.token_hex(24),
-    "TYPESENSE_API_KEY": secrets.token_hex(24),
 }
 replacements.update(LLM_PROFILES[llm_choice])
 replacements.update(EMBED_PROFILES[embed_choice])

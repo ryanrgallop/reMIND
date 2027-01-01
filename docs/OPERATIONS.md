@@ -42,11 +42,7 @@ What each backup contains:
 omi-backup-<UTC>/
   manifest.json              # format_version, timestamp, project, counts, non-secret config
   SHA256SUMS                 # SHA-256 checksum of every artifact in the backup
-  postgres/kor.dump          # pg_dump -Fc (verified with pg_restore --list)
-  qdrant/collections.json    # collection list and point counts
-  qdrant/<name>.snapshot     # Qdrant native collection snapshot(s)
-  typesense/collections.json # collection list and document counts
-  typesense/snapshot.tar.gz  # Typesense /operations/snapshot atomic checkpoint
+  postgres/kor.dump          # pg_dump -Fc (Kor docs, pgvector omi_vectors, FTS omi_search_documents; verified with pg_restore --list)
   redis/dump.rdb             # redis-cli --rdb (verified with redis-check-rdb)
   volumes/omi_state.tar.gz   # /data/omi-state archive
   volumes/omi_state.sha256   # per-file SHA-256 inventory of /data/omi-state
@@ -93,9 +89,9 @@ What `scripts/restore.sh` does:
 1. Verifies `manifest.json` and every SHA-256 entry in `SHA256SUMS` before stopping any service.
 2. Stops writer and application services (`omi-backend`, `kor`).
 3. Drops and recreates the Postgres database, restores `postgres/kor.dump` via `pg_restore --exit-on-error`, and verifies the `documents`, `omi_vectors`, and `omi_search_documents` row counts.
-6. Validates `redis/dump.rdb`, converts it cleanly into an AOF directory (required because Redis runs with `--appendonly yes`), and starts Redis.
-7. Restores `omi_state` and `llm_shim_files` with `10001:10001` ownership and verifies every restored file byte-for-byte against `*.sha256`.
-8. Runs `docker compose up -d --wait`. On startup, `kor` idempotently checks and applies `firestore.indexes.json`.
+4. Validates `redis/dump.rdb`, converts it cleanly into an AOF directory (required because Redis runs with `--appendonly yes`), and starts Redis.
+5. Restores `omi_state` and `llm_shim_files` with `10001:10001` ownership and verifies every restored file byte-for-byte against `*.sha256`.
+6. Runs `docker compose up -d --wait`. On startup, `kor` idempotently checks and applies `firestore.indexes.json`.
 
 Pass `--no-start` if you want to inspect volumes before bringing application containers back online.
 
@@ -110,12 +106,12 @@ Run the self-contained restore drill periodically (and before major upgrades) to
 The drill:
 
 1. Boots an isolated Compose stack (`omi-drill-<id>` on an ephemeral loopback port) with the built-in mock LLM overlay.
-2. Seeds real data through live Omi endpoints: native user registration, speech profile WAV upload, offline Opus audio sync -> finalized conversation, Typesense indexing, memories + Qdrant vector embedding, an uploaded `llm-shim` file, and a Redis key.
-3. Records byte-level SHA-256 fingerprints of conversations, memories, Qdrant vectors/payloads, Typesense documents, `/data/omi-state/storage` audio files, `/data/files`, and Redis.
+2. Seeds real data through live Omi endpoints: native user registration, speech profile WAV upload, offline Opus audio sync -> finalized conversation, Postgres FTS indexing (`omi_search_documents`), memories + `pgvector` embeddings (`omi_vectors`), an uploaded `llm-shim` file, and a Redis key.
+3. Records byte-level SHA-256 fingerprints of conversations, memories, `omi_vectors` embeddings/metadata, `omi_search_documents` FTS rows, `/data/omi-state/storage` audio files, `/data/files`, and Redis.
 4. Runs `scripts/backup.sh --archive` and `scripts/restore.sh --verify-only`.
 5. Wipes all containers and volumes (`docker compose down -v`).
 6. Runs `scripts/restore.sh --yes` into clean empty volumes.
-7. Logs in with the original credentials and compares every conversation, memory, embedding, Typesense document, audio file, uploaded chat file, and Redis key byte-for-byte against the pre-backup snapshot, then cleans up the drill stack.
+7. Logs in with the original credentials and compares every conversation, memory, `pgvector` embedding, FTS search document, audio file, uploaded chat file, and Redis key byte-for-byte against the pre-backup snapshot, then cleans up the drill stack.
 
 Pass `--keep` to leave the restored drill stack running for manual inspection.
 
@@ -153,13 +149,13 @@ docker compose build
 
 ### Major-Version Engine Upgrade Notes
 
-- **PostgreSQL:** `docker-compose.yml` pins `postgres:16-alpine`. Because `scripts/backup.sh` uses logical `pg_dump -Fc`, upgrading to a future PostgreSQL major version is supported cleanly via `backup.sh` -> clean `postgres_data` volume -> `restore.sh`.
-- **Qdrant & Typesense:** Native snapshots are compatible across minor/patch releases within the same major series. Check upstream release notes before bumping major versions of `qdrant/qdrant` or `typesense/typesense`.
-- **Embeddings (`EMBED_DIMS`):** Do not change `EMBED_MODEL` or `EMBED_DIMS` on an existing Qdrant volume without recreating the collection and re-embedding memories.
+- **PostgreSQL (`pgvector` + `pg_trgm`):** `services/postgres/Dockerfile` builds `pgvector v0.8.0` on top of `postgres:16-alpine`. Because `scripts/backup.sh` uses logical `pg_dump -Fc`, upgrading to a future PostgreSQL major version is supported cleanly via `backup.sh` -> clean `postgres_data` volume -> `restore.sh` (which carries Kor documents, `omi_vectors`, and `omi_search_documents` together).
+- **Upgrading from pre-5-container Qdrant/Typesense stacks:** Run `scripts/migrate-qdrant-to-pgvector.py` and `scripts/migrate-typesense-to-pg-search.py` to copy existing Qdrant vectors and Typesense documents into Postgres `omi_vectors` and `omi_search_documents`.
+- **Embeddings (`EMBED_DIMS`):** Do not change `EMBED_MODEL` or `EMBED_DIMS` on an existing `PINECONE_INDEX_NAME` without switching `PINECONE_INDEX_NAME` or clearing `omi_vectors` rows for that index and re-embedding memories.
 
 ## Troubleshooting
 
 - **Restore fails with `SHA-256 mismatch`:** The backup archive was truncated or modified in transit. Re-transfer the backup and re-run `./scripts/restore.sh --verify-only <backup>`.
 - **Kor composite index errors after restore:** `kor` runs `kor index apply` and `kor index backfill` automatically on startup (`KOR_APPLY_INDEXES=true`). To force a full index backfill, restart `kor` once with `KOR_BACKFILL_FORCE=true`.
-- **Typesense collection missing after `--skip-typesense` backup:** `omi-backend`'s embedded scheduler recreates the `conversations` collection schema automatically on startup (`services/scheduler/typesense_bootstrap.py`).
+- **Postgres FTS search tables missing after manual DB reset:** `omi-backend`'s startup bootstrap (`backend/utils/conversations/pg_search.py` and `services/scheduler/pgvector_pinecone.py`) recreates `omi_search_collections`, `omi_search_documents`, and `omi_vectors` automatically on startup.
 - **Port already in use during `restore-drill.sh`:** The drill picks a free ephemeral port on `127.0.0.1` automatically; override with `OMI_BACKEND_PORT=<port>` if needed.

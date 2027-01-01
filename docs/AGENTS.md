@@ -343,14 +343,14 @@ Optional query or form parameters:
 - `detach_after_seconds`: seconds to wait for the first text `delta` before detaching the still-running turn to a background job that pre-synthesizes a `callback_ready` ring (`0` disables auto-detach; once text begins streaming, the reply finishes live instead of cutting off mid-sentence).
 - `thread_mode`, `chat_session_id`, `language`, `voice_id`, `response_format` (`mp3` or `wav`, default `mp3`), `encoding`, `sample_rate`, `channels`.
 
-The Flutter phone app also exposes a **Phone Voice Mode** sheet (waveform button in the Chat header when an external agent is active) with hands-free `AUTO` continuous calls, `HOLD` walkie-talkie mode, inline SSE MP3 playback, background detach, and an in-sheet callback banner.
+The Flutter phone app also exposes a **Phone Voice Mode** sheet (waveform button in the Chat header for both built-in `reMIND` and external agents) with hands-free `AUTO` continuous calls, `HOLD` walkie-talkie mode, inline SSE MP3 playback, background detach, and an in-sheet callback banner.
 
 ## 3-Step Per-Agent Voice (TTS) Resolution
 
 Whenever reMIND synthesizes spoken audio for an external agent reply (`backend/utils/external_agents/voice.py`), it walks three steps in order and reports the winning step in `tts_source` and `tts_voice_id`:
 
 1. **`adapter_native` (Adapter Pass-Through):** If `discovered.native_tts` is `true`, calls `POST /tts/speak` on the agent with the resolved `voice_id` (per-turn `voice_id` -> agent `voice_override_id` -> manifest `discovered.voice_id`). If the agent returns `204`/`404`/`501` or errors, reMIND logs a warning and falls through to Step 2.
-2. **`remind_agent_voice` (reMIND TTS with Agent Voice):** If an agent voice ID was resolved (`voice_override` / `voice_override_id` / `discovered.voice_id`), synthesizes via reMIND's configured TTS backend: external OpenAI-compatible `/v1/audio/speech` when `OMI_TTS_SPEECH_URL` (or `TTS_EXTERNAL_URL` with `TTS_MODE=external`) is set, otherwise local `tts-kokoro` (`OMI_GEMINI_TTS_URL`). If synthesis fails for that voice, falls through to Step 3.
+2. **`remind_agent_voice` (reMIND TTS with Agent Voice):** If an agent voice ID was resolved (`voice_override` / `voice_override_id` / `discovered.voice_id`), synthesizes via reMIND's configured TTS backend: external OpenAI-compatible `/v1/audio/speech` when `OMI_TTS_SPEECH_URL` (or `TTS_EXTERNAL_URL` with `TTS_MODE=external`) is set, otherwise bundled Kokoro TTS in `speech` (`OMI_GEMINI_TTS_URL`). If synthesis fails for that voice, falls through to Step 3.
 3. **`remind_default_voice` (reMIND Global Default):** Synthesizes via reMIND's TTS backend using the global default voice (`TTS_EXTERNAL_VOICE` for external speech endpoints, the user's saved assistant voice preference, or the built-in default Kokoro voice).
 
 ## Self-Testing with `scripts/mock-agent-server.py`

@@ -2,14 +2,14 @@
 
 Builds sideloadable Android phone APKs (`mobile/`) inside Docker with no local Flutter or Android SDK required, plus the companion Wear OS watch APK (`wear/`).
 
-## What the patch changes on upstream Omi (`app/`)
+## What `reMIND` (`app/`) ships
 
-- **Native self-hosted auth (`OMI_SELFHOST_AUTH=true`):** Replaces Firebase Auth sign-in/refresh/sign-out with email/password login, registration, in-app password change (`/v1/auth/change-password`), and single-owner rotating refresh tokens against `/v1/auth/*`, persisting tokens in `FlutterSecureStorage`.
+- **Native self-hosted auth (always enabled):** Replaces Firebase Auth sign-in/refresh/sign-out with email/password login, registration, in-app password change (`/v1/auth/change-password`), and single-owner rotating refresh tokens against `/v1/auth/*`, persisting tokens in `FlutterSecureStorage`. `Env.selfhosted` and `Env.selfhostedAuth` are hardcoded `true` in `app/lib/env/env.dart`.
 - **Runtime server URL & universal APK (`--api-url` optional):** Allows entering or switching the self-hosted server URL directly on the sign-in screen (with live `/v1/health` and `/v1/auth/mode` probe). Omit `--api-url` to build a universal APK, or pass `--api-url` to pre-fill a default server URL (embedded in `AndroidManifest.xml` as `com.friend.ios.omi_api_base_url`).
 - **Self-hosted Settings & `reMIND` identity:** Replaces Omi Cloud subscription/upgrade/referral rows with `Server`, `Agents`, `Approvals`, `MCP` scoped keys, and `Recording Devices` pages; adds native Android Device Calendar sync; removes Omi Cloud links/changelogs/creator-payouts/agent-relay clutter; ships the nocturnal outrun + Hermès palette (`Instrument Serif` + `JetBrains Mono`), labels the default `dev` flavor `reMIND` (customizable via `--app-name`), and includes the custom hex-constellation adaptive icon and Android 12+ splash screen.
 - **External Agents, Phone Voice Mode & In-App Approvals:** Adds the Ask-Agent home bar, chat agent switcher with isolated per-agent history, Phone Voice Mode (`AUTO` hands-free VAD / `HOLD` push-to-talk with inline MP3 playback), and the in-app `Approvals` sheet (Chat header pending pill + **Settings -> Approvals**) for `Allow once` / `Deny` decisions with expandable arguments, MCP dry-run previews, and optional notes.
 - **Wear OS companion bridge & multi-device switcher:** Connects to `wear/` over Wear OS DataLayer Bluetooth channels (`CHANNEL_EVENT`), relays Codec voice turns, portrait thumbnails, approvals, and proactive callback rings, coexists with an Omi BLE pendant with active-device exclusivity, labels active capture sources explicitly on Home, and hides Omi's suppressed paused card while Watch owns capture.
-- **External SDK isolation (`OMI_SELFHOSTED=true`):** Disables Firebase Analytics, Crashlytics, FCM push registration, PostHog, Intercom, Play Store review prompts, and store upgrade checks.
+- **Zero telemetry / cloud SDKs:** Firebase, Crashlytics, FCM, PostHog, Intercom, Upgrader, Google Sign-In, and Apple Sign-In SDKs are removed from `app/` (no runtime clone or patch replay).
 
 ## Build locally
 
@@ -51,4 +51,4 @@ The containerized Android SDK image targets `linux/amd64`. On Apple Silicon Macs
 
 1. **GitHub Actions (easiest):** Run `.github/workflows/build-android.yml` on `ubuntu-latest` (native `x86_64`, no local RAM pressure, builds both Phone and Wear OS APKs).
 2. **Docker VM with `>=8 GiB` RAM:** Allocate at least `8 GiB` RAM (and Rosetta enabled) to Docker Desktop, OrbStack, or a dedicated Colima profile.
-3. **Native Flutter build (~3-8 min):** With Flutter `3.44.5`, Java 21, and Android SDK `36` / NDK `28.2.13676358` installed locally, apply `mobile/patches/*.patch` and `mobile/patches/apply_home_auth.py` to pinned upstream commit `ffa1426a` and run `flutter build apk --release --flavor dev --target-platform android-arm64 --dart-define=OMI_SELFHOSTED=true --dart-define=OMI_SELFHOST_AUTH=true --dart-define=OMI_APP_PROFILE=local_dev --dart-define=OMI_API_BASE_URL=https://your-server.example/` directly on arm64.
+3. **Native Flutter build (~1-3 min):** With Flutter `3.44.5`, Java 21, and Android SDK `36` / NDK `28.2.13676358` installed locally, run `flutter build apk --release --flavor dev --target-platform android-arm64 --dart-define=OMI_APP_PROFILE=local_dev --dart-define=OMI_API_BASE_URL=https://your-server.example/` directly inside `app/` (no upstream clone or patch step needed).

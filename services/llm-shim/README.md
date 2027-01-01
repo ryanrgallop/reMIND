@@ -1,6 +1,6 @@
 # llm-shim
 
-OpenAI-compatible proxy for Bring-Your-Own LLM chat completions, BYO embeddings, and a local OpenAI Files API with document text extraction.
+OpenAI-compatible proxy for Bring-Your-Own LLM chat completions, BYO embeddings, and a local OpenAI Files API with document text extraction. Runs embedded inside `omi-backend` on port `8085` (`OMI_EMBED_LLM_SHIM=true`) in the default 5-container Compose stack.
 
 ## Endpoints
 

@@ -2,7 +2,7 @@
 
 You do not need a GPU or a high-RAM server to self-host **reMIND**.
 
-Your server always owns the stateful core: PostgreSQL (`kor`), Redis, Typesense, Qdrant, local signed audio storage (`/_local/storage`), and native user auth. The four AI inference layers are independently configurable in `.env`, so you can self-host all four locally, offload all four to hosted APIs on a 4 GB VPS, or mix and match per layer.
+Your server always owns the stateful core: PostgreSQL (`kor`, `pgvector` embeddings, and `pg_trgm` FTS search), Redis, local signed audio storage (`/_local/storage`), and native user auth. The four AI inference layers are independently configurable in `.env`, so you can self-host all four locally, offload all four to hosted APIs on a 4 GB VPS, or mix and match per layer.
 
 ## The Four Independent AI Layers
 
@@ -13,7 +13,7 @@ Your server always owns the stateful core: PostgreSQL (`kor`), Redis, Typesense,
 | **Speech-to-Text (STT)** | `STT_MODE`, `STT_EXTERNAL_URL`, `STT_EXTERNAL_API_KEY`, `STT_MODEL` | Bundled `faster-whisper` (`local` CPU/CUDA), host MLX (`parakeet-mlx` / `qwen3-asr`) | OpenAI (`whisper-1`, `gpt-4o-transcribe`), Groq (`whisper-large-v3-turbo`), Fireworks |
 | **Text-to-Speech (TTS)** | `TTS_MODE`, `TTS_EXTERNAL_URL`, `TTS_EXTERNAL_API_KEY`, `TTS_EXTERNAL_MODEL`, `TTS_EXTERNAL_VOICE` | Bundled `kokoro-onnx` (`local` CPU, ~350 MB RAM), host MLX Kokoro | OpenAI (`/v1/audio/speech`, `tts-1` / `gpt-4o-mini-tts`) |
 
-> **Qdrant vector dimensions (`EMBED_DIMS`):** Qdrant locks a collection's vector dimension on first boot (`768` for `nomic-embed-text`, `1536` for OpenAI `text-embedding-3-small`, `3072` for `Qwen3-Embedding-8B`). Pick your embedding provider before your first startup, or set a new `PINECONE_INDEX_NAME` / recreate `qdrant_data` if you change dimensions later.
+> **Vector dimensions (`EMBED_DIMS`):** `pgvector` validates stored embeddings against `EMBED_DIMS` per `PINECONE_INDEX_NAME` (`768` for `nomic-embed-text`, `1536` for OpenAI `text-embedding-3-small`, `3072` for `Qwen3-Embedding-8B`). Pick your embedding provider before your first startup, or set a new `PINECONE_INDEX_NAME` / clear `omi_vectors` rows for that index and re-embed if you change dimensions later.
 
 ## Common Hardware & Deployment Recipes
 
