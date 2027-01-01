@@ -18,7 +18,7 @@ BLOCKED = re.compile(
     r"-----BEGIN [A-Z ]*PRIVATE KEY-----|rwk_[A-Za-z0-9_-]{20,}|rwo_[A-Za-z0-9_-]{20,})",
 )
 
-SKIP_DIRS = {".git", ".venv", "node_modules", "__pycache__", ".pytest_cache", "data", "logs", "work"}
+SKIP_DIRS = {".git", ".venv", "node_modules", "__pycache__", ".pytest_cache", "data", "logs", "work", "build", ".gradle", ".dart_tool"}
 SKIP_FILES = {".git", "hygiene.sh", "LICENSE"}
 
 hits: list[tuple[str, str]] = []
