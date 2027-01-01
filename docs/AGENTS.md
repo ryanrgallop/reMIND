@@ -420,7 +420,7 @@ curl -fsS -X POST "http://127.0.0.1:8000/v1/external-agents/$AGENT_ID/voice-turn
 | `OMI_EXTERNAL_AGENTS_ALLOW_PRIVATE_NETS` | Auto (`true` only when `OMI_AUTH_SINGLE_USER=true`, `false` otherwise) | Permit external agents on RFC1918 LAN, tailnet, or `host.docker.internal` (cloud metadata including Azure WireServer, loopback, non-canonical numeric IP hosts, and internal Compose services stay blocked) |
 | `OMI_EXTERNAL_AGENTS_ALLOW_LOOPBACK` | `false` | Opt-in loopback access (mainly for local integration tests) |
 | `EXTERNAL_AGENT_VOICE_FRONTDESK_ENABLED` | `false` | Opt-in fast LLM classifier (`live` vs immediate `delegate`) for `/voice-turn` |
-| `EXTERNAL_AGENT_VOICE_DETACH_SECONDS` | `6.0` | Pre-first-token wait window before detaching a slow voice turn to a background `callback_ready` ring (refreshed per streaming delta once text begins) |
+| `EXTERNAL_AGENT_VOICE_DETACH_SECONDS` | `0` | Optional auto-detach timer in seconds before handing a slow voice turn off to a background `callback_ready` ring (`0` = manual detach button only; set `> 0` to auto-detach) |
 | `EXTERNAL_AGENT_DISCOVERY_TTL_SECONDS` | `60` | In-memory cache TTL for successful `GET /agent.json` manifests |
 | `EXTERNAL_AGENT_AVATAR_TTL_SECONDS` | `300` | In-memory cache TTL for proxied 240x240 PNG avatar thumbnails (HTTP redirects are not followed to prevent cross-origin SSRF/auth leakage) |
 | `EXTERNAL_AGENT_VOICE_AUDIO_TTL_SECONDS` | `300` | Disk-backed TTL for `/v1/external-agents/{agent_id}/voice-audio/{audio_id}` clips |

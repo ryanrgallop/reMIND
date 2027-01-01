@@ -71,7 +71,7 @@ index 13512118f1..25e93c09da 100644
              status=record.status,
              created_at=record.created_at,
 diff --git a/backend/routers/external_agents.py b/backend/routers/external_agents.py
-index 7b053f121a..0b67506d4b 100644
+index 7b053f121a..5f78065679 100644
 --- a/backend/routers/external_agents.py
 +++ b/backend/routers/external_agents.py
 @@ -971,6 +971,7 @@ async def _finalize_background_voice_job(
@@ -231,7 +231,34 @@ index 7b053f121a..0b67506d4b 100644
      async def _build_delegated_response(
          ack_text: str,
          *,
-@@ -1333,6 +1430,7 @@ async def external_agent_voice_turn_endpoint(
+@@ -1307,17 +1404,16 @@ async def external_agent_voice_turn_endpoint(
+ 
+     if wants_stream:
+         async def _voice_turn_sse():
+-            yield _sse_event(
+-                'transcript',
+-                {
+-                    'transcript': cleaned_transcript,
+-                    'agent_id': record.id,
+-                    'chat_session_id': ctx.chat_session.id,
+-                    'user_message_id': ctx.user_message.id,
+-                },
+-            )
+-
+             if decision.action == 'delegate':
++                yield _sse_event(
++                    'transcript',
++                    {
++                        'transcript': cleaned_transcript,
++                        'agent_id': record.id,
++                        'chat_session_id': ctx.chat_session.id,
++                        'user_message_id': ctx.user_message.id,
++                    },
++                )
+                 job_id = uuid.uuid4().hex[:16]
+                 ack_text = decision.text or DEFAULT_DELEGATE_ACK
+                 event_queue, producer_task = _start_voice_stream_producer(uid, ctx, adapter)
+@@ -1333,6 +1429,7 @@ async def external_agent_voice_turn_endpoint(
                          job_id=job_id,
                          event_queue=event_queue,
                          producer_task=producer_task,
@@ -239,7 +266,7 @@ index 7b053f121a..0b67506d4b 100644
                      )
                  )
                  result = await _build_delegated_response(
-@@ -1362,6 +1460,9 @@ async def external_agent_voice_turn_endpoint(
+@@ -1362,12 +1459,24 @@ async def external_agent_voice_turn_endpoint(
              event_queue, producer_task = _start_voice_stream_producer(uid, ctx, adapter)
              handed_off = False
              finished_stream = False
@@ -249,7 +276,22 @@ index 7b053f121a..0b67506d4b 100644
              first_delta_seen = False
              # Detach window applies while waiting for the first text delta (tool/cold-boot wait);
              # once text is actively streaming, let the spoken reply finish instead of cutting mid-sentence.
-@@ -1386,6 +1487,7 @@ async def external_agent_voice_turn_endpoint(
+             deadline = (time.monotonic() + detach_after_seconds) if detach_after_seconds > 0 else None
+ 
+             try:
++                yield _sse_event(
++                    'transcript',
++                    {
++                        'transcript': cleaned_transcript,
++                        'agent_id': record.id,
++                        'chat_session_id': ctx.chat_session.id,
++                        'user_message_id': ctx.user_message.id,
++                    },
++                )
+                 while True:
+                     if deadline is not None:
+                         remaining = deadline - time.monotonic()
+@@ -1386,6 +1495,7 @@ async def external_agent_voice_turn_endpoint(
                                      job_id=job_id,
                                      event_queue=event_queue,
                                      producer_task=producer_task,
@@ -257,7 +299,28 @@ index 7b053f121a..0b67506d4b 100644
                                      initial_accumulated=accumulated,
                                      initial_final_text=final_text,
                                      initial_thread_id=returned_thread_id,
-@@ -1466,6 +1568,10 @@ async def external_agent_voice_turn_endpoint(
+@@ -1412,11 +1522,18 @@ async def external_agent_voice_turn_endpoint(
+                             yield _sse_event('done', payload)
+                             return
+                         try:
+-                            kind, payload = await asyncio.wait_for(event_queue.get(), timeout=remaining)
++                            kind, payload = await asyncio.wait_for(event_queue.get(), timeout=min(remaining, 1.0))
+                         except asyncio.TimeoutError:
++                            if await request.is_disconnected():
++                                raise asyncio.CancelledError()
+                             continue
+                     else:
+-                        kind, payload = await event_queue.get()
++                        try:
++                            kind, payload = await asyncio.wait_for(event_queue.get(), timeout=1.0)
++                        except asyncio.TimeoutError:
++                            if await request.is_disconnected():
++                                raise asyncio.CancelledError()
++                            continue
+ 
+                     if kind == 'eof':
+                         finished_stream = True
+@@ -1466,6 +1583,10 @@ async def external_agent_voice_turn_endpoint(
                  reply_text = final_text if final_text is not None else ''.join(accumulated)
                  if not reply_text.strip():
                      raise ExternalAgentError('External agent returned an empty response.', code='empty_answer')
@@ -268,7 +331,7 @@ index 7b053f121a..0b67506d4b 100644
  
                  ai_message, resolved_thread_id = await run_blocking(
                      db_executor,
-@@ -1475,9 +1581,16 @@ async def external_agent_voice_turn_endpoint(
+@@ -1475,9 +1596,16 @@ async def external_agent_voice_turn_endpoint(
                      reply_text,
                      external_thread_id=returned_thread_id,
                  )
@@ -285,13 +348,14 @@ index 7b053f121a..0b67506d4b 100644
                  if audio_url is not None:
                      yield _sse_event(
                          'audio',
-@@ -1507,27 +1620,39 @@ async def external_agent_voice_turn_endpoint(
+@@ -1507,27 +1635,45 @@ async def external_agent_voice_turn_endpoint(
                      tts_error=tts_error,
                  )
                  yield _sse_event('done', result.model_dump(mode='json'))
-+                delivered_done = True
-             except asyncio.CancelledError:
+-            except asyncio.CancelledError:
 -                if not handed_off and not finished_stream:
++                delivered_done = True
++            except (asyncio.CancelledError, GeneratorExit):
 +                if not handed_off and not delivered_done:
                      handed_off = True
 -                    job_id = uuid.uuid4().hex[:16]
@@ -310,6 +374,13 @@ index 7b053f121a..0b67506d4b 100644
 -                            initial_accumulated=accumulated,
 -                            initial_final_text=final_text,
 -                            initial_thread_id=returned_thread_id,
+-                        )
++                    logger.info(
++                        'Voice-turn client disconnected; handing off to callback ring agent=%s source_device=%s finished_stream=%s',
++                        record.id,
++                        resolved_source_device,
++                        finished_stream,
+                     )
 +                    if not finished_stream:
 +                        job_id = uuid.uuid4().hex[:16]
 +                        _spawn_background_voice_task(
@@ -338,12 +409,11 @@ index 7b053f121a..0b67506d4b 100644
 +                                existing_ai_message=finalized_ai_message,
 +                                existing_speech=last_synthesized_speech[0],
 +                            )
-                         )
--                    )
++                        )
                  raise
              except Exception as exc:
                  yield _sse_event('error', {'error': 'external_agent_error', 'message': safe_error_for_chat(exc)})
-@@ -1550,6 +1675,7 @@ async def external_agent_voice_turn_endpoint(
+@@ -1550,6 +1696,7 @@ async def external_agent_voice_turn_endpoint(
                  job_id=job_id,
                  event_queue=event_queue,
                  producer_task=producer_task,
@@ -351,7 +421,7 @@ index 7b053f121a..0b67506d4b 100644
              )
          )
          return await _build_delegated_response(
-@@ -1583,6 +1709,7 @@ async def external_agent_voice_turn_endpoint(
+@@ -1583,6 +1730,7 @@ async def external_agent_voice_turn_endpoint(
                              job_id=job_id,
                              event_queue=event_queue_json,
                              producer_task=producer_task_json,
@@ -361,10 +431,10 @@ index 7b053f121a..0b67506d4b 100644
                              initial_thread_id=returned_thread_id_json,
 diff --git a/backend/tests/unit/test_selfhost_manual_detach_and_routing.py b/backend/tests/unit/test_selfhost_manual_detach_and_routing.py
 new file mode 100644
-index 0000000000..0e0969f52e
+index 0000000000..cba5be24c6
 --- /dev/null
 +++ b/backend/tests/unit/test_selfhost_manual_detach_and_routing.py
-@@ -0,0 +1,202 @@
+@@ -0,0 +1,301 @@
 +"""Tests for manual-by-default voice detach and device-aware callback ring routing."""
 +
 +from __future__ import annotations
@@ -566,6 +636,105 @@ index 0000000000..0e0969f52e
 +    assert kw['source_device'] == 'watch'
 +    assert kw['reply_text'] == 'All done!'
 +    assert kw['audio_url'] == '/v1/external-agents/agent-1/voice-audio/cb1'
++
++
++def test_generator_exit_on_yield_disconnect_still_creates_callback_ring(monkeypatch):
++    from types import SimpleNamespace
++    from routers import external_agents as router_mod
++
++    created_rings = []
++    spawned_tasks = []
++
++    record = SimpleNamespace(id='agent-1', name='Gaia', adapter='openai', voice_id='af_heart')
++    ctx = SimpleNamespace(
++        chat_session=SimpleNamespace(id='sess-1'),
++        user_message=SimpleNamespace(id='user-msg-1'),
++        stored_external_thread_id='thread-1',
++        history=[],
++    )
++
++    monkeypatch.setattr(router_mod.external_agents_db, 'get_external_agent', lambda uid, aid: record)
++    monkeypatch.setattr(router_mod, 'resolve_voice_message_language', lambda uid, lang: 'en')
++    monkeypatch.setattr(router_mod, 'transcribe_pcm_bytes', lambda *a, **kw: ('Check this', 'en'))
++    monkeypatch.setattr(router_mod, 'prepare_external_agent_turn', lambda *a, **kw: ctx)
++    monkeypatch.setattr(router_mod, 'create_external_agent_adapter', lambda *a, **kw: SimpleNamespace())
++
++    async def _discover(uid, rec):
++        return SimpleNamespace(default_voice=None)
++
++    monkeypatch.setattr(router_mod, 'discover_agent_metadata', _discover)
++
++    async def _stream_events(uid, ctx_arg, platform, adapter):
++        yield SimpleNamespace(type='status', text='Working...')
++        await asyncio.sleep(0.05)
++        yield SimpleNamespace(type='done', text='Finished in background', external_thread_id='thread-1')
++
++    monkeypatch.setattr(router_mod, 'stream_external_agent_turn_events', _stream_events)
++    monkeypatch.setattr(
++        router_mod,
++        'finalize_external_agent_turn',
++        lambda *a, **kw: (SimpleNamespace(id='ai-msg-2'), 'thread-1'),
++    )
++
++    async def _fake_tts(*a, **kw):
++        return SimpleNamespace(audio=b'ID3fake', content_type='audio/mpeg', source='kokoro', voice_id='af_heart')
++
++    monkeypatch.setattr(router_mod, 'synthesize_external_agent_speech', _fake_tts)
++    monkeypatch.setattr(
++        router_mod,
++        '_store_voice_audio',
++        lambda uid, aid, audio, ct, persistent_callback=False: f'/v1/external-agents/{aid}/voice-audio/cb2',
++    )
++    monkeypatch.setattr(
++        router_mod,
++        'create_and_notify_ring',
++        lambda uid, **kw: created_rings.append((uid, kw)),
++    )
++
++    real_spawn = router_mod._spawn_background_voice_task
++
++    def _track_spawn(coro):
++        t = real_spawn(coro)
++        spawned_tasks.append(t)
++        return t
++
++    monkeypatch.setattr(router_mod, '_spawn_background_voice_task', _track_spawn)
++
++    class _FakeRequest:
++        query_params = {'stream': 'true', 'source_device': 'watch'}
++        headers = {'content-type': 'audio/wav', 'accept': 'text/event-stream'}
++
++        async def body(self):
++            return b'RIFF' + b'\x00' * 100
++
++        async def is_disconnected(self):
++            # Simulate Starlette ASGI 2.4+ where send() fails on yield and closes the generator with GeneratorExit.
++            return False
++
++    async def _fake_decode(*a, **kw):
++        return b'\x00' * 3200, 16000, 1
++
++    monkeypatch.setattr(router_mod, '_decode_voice_turn_audio_to_pcm', _fake_decode)
++
++    async def _run():
++        resp = await router_mod.external_agent_voice_turn_endpoint('agent-1', _FakeRequest(), uid='uid-1')
++        gen = resp.body_iterator
++        # Read first frame (transcript), then close generator like Starlette does on ClientDisconnect (GeneratorExit).
++        first = await gen.__anext__()
++        assert 'transcript' in first
++        await gen.aclose()
++        if spawned_tasks:
++            await asyncio.gather(*spawned_tasks, return_exceptions=True)
++
++    asyncio.run(_run())
++    assert len(created_rings) == 1
++    uid, kw = created_rings[0]
++    assert uid == 'uid-1'
++    assert kw['reason'] == 'callback_ready'
++    assert kw['source_device'] == 'watch'
++    assert kw['reply_text'] == 'Finished in background'
++    assert kw['audio_url'] == '/v1/external-agents/agent-1/voice-audio/cb2'
++
 +
 diff --git a/backend/utils/approval_queue.py b/backend/utils/approval_queue.py
 index 9162010942..af8834f5ba 100644
