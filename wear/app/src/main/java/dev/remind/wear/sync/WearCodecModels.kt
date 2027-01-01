@@ -105,6 +105,7 @@ data class CodecTurnEvent(
     val statusText: String = "",
     val replyText: String = "",
     val hasAudio: Boolean = false,
+    val streamedAudioChunks: Int = 0,
     val delegated: Boolean = false,
     val jobId: String? = null,
     val ttsSource: String? = null,
@@ -112,6 +113,101 @@ data class CodecTurnEvent(
     val ttsError: String? = null,
     val error: String? = null,
 )
+
+sealed class ChunkQueueAction {
+    data class PlayNow(val file: java.io.File) : ChunkQueueAction()
+    data class Drop(val file: java.io.File) : ChunkQueueAction()
+    object Queued : ChunkQueueAction()
+    object WaitingForMore : ChunkQueueAction()
+    object AllFinished : ChunkQueueAction()
+    object Ignore : ChunkQueueAction()
+}
+
+/**
+ * Strict-order playback queue for sentence-streamed TTS audio chunks on the watch.
+ * Plays chunk 0 immediately upon arrival while later chunks are still transferring over BT.
+ */
+class CodecAudioChunkQueue {
+    private val lock = Any()
+    private var activeTurnId: String? = null
+    private var nextPlayIndex: Int = 0
+    private var isPlaying: Boolean = false
+    private var finalChunkIndex: Int? = null
+    private var expectedTotalChunks: Int? = null
+    private val buffered = java.util.TreeMap<Int, java.io.File>()
+
+    fun reset(newTurnId: String? = null): List<java.io.File> = synchronized(lock) {
+        val orphans = buffered.values.toList()
+        buffered.clear()
+        activeTurnId = newTurnId
+        nextPlayIndex = 0
+        isPlaying = false
+        finalChunkIndex = null
+        expectedTotalChunks = null
+        orphans
+    }
+
+    fun enqueue(turnId: String, chunkIndex: Int, isFinal: Boolean, file: java.io.File): ChunkQueueAction =
+        synchronized(lock) {
+            if (chunkIndex < 0) return ChunkQueueAction.Drop(file)
+            if (activeTurnId == null) {
+                activeTurnId = turnId
+            } else if (activeTurnId != turnId) {
+                return ChunkQueueAction.Drop(file)
+            }
+            if (chunkIndex < nextPlayIndex) {
+                return ChunkQueueAction.Drop(file)
+            }
+            if (isFinal) {
+                finalChunkIndex = chunkIndex
+            }
+            buffered.put(chunkIndex, file)?.let { prev ->
+                if (prev != file) prev.delete()
+            }
+            if (!isPlaying) {
+                val head = buffered.remove(nextPlayIndex)
+                if (head != null) {
+                    nextPlayIndex++
+                    isPlaying = true
+                    return ChunkQueueAction.PlayNow(head)
+                }
+            }
+            return ChunkQueueAction.Queued
+        }
+
+    fun onChunkCompleted(turnId: String): ChunkQueueAction = synchronized(lock) {
+        if (activeTurnId != turnId) return ChunkQueueAction.Ignore
+        isPlaying = false
+        val nextFile = buffered.remove(nextPlayIndex)
+        if (nextFile != null) {
+            nextPlayIndex++
+            isPlaying = true
+            return ChunkQueueAction.PlayNow(nextFile)
+        }
+        val reachedFinal = (finalChunkIndex != null && nextPlayIndex > finalChunkIndex!!) ||
+            (expectedTotalChunks != null && nextPlayIndex >= expectedTotalChunks!!)
+        if (reachedFinal) {
+            activeTurnId = null
+            return ChunkQueueAction.AllFinished
+        }
+        return ChunkQueueAction.WaitingForMore
+    }
+
+    fun onTurnDone(turnId: String, totalChunks: Int): ChunkQueueAction = synchronized(lock) {
+        if (totalChunks <= 0) return ChunkQueueAction.Ignore
+        if (activeTurnId == null) {
+            activeTurnId = turnId
+        } else if (activeTurnId != turnId) {
+            return ChunkQueueAction.Ignore
+        }
+        expectedTotalChunks = totalChunks
+        if (!isPlaying && nextPlayIndex >= totalChunks) {
+            activeTurnId = null
+            return ChunkQueueAction.AllFinished
+        }
+        return ChunkQueueAction.WaitingForMore
+    }
+}
 
 data class CodecUiState(
     val agents: List<CodecAgent> = emptyList(),
@@ -282,6 +378,7 @@ object CodecRosterParser {
                 statusText = obj.optCleanString("statusText"),
                 replyText = obj.optCleanString("replyText"),
                 hasAudio = obj.optBoolean("hasAudio", false),
+                streamedAudioChunks = obj.optInt("streamedAudioChunks", 0).coerceAtLeast(0),
                 delegated = obj.optBoolean("delegated", false),
                 jobId = obj.optCleanString("jobId").ifEmpty { null },
                 ttsSource = obj.optCleanString("ttsSource").ifEmpty { null },

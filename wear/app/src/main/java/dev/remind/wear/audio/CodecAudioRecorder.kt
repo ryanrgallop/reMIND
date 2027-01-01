@@ -37,7 +37,7 @@ enum class CodecVadDecision {
  */
 class CodecVadEndpointDetector(
     private val minSpeechMs: Long = 160L,
-    private val trailingSilenceMs: Long = 1_200L,
+    private val trailingSilenceMs: Long = 750L,
     private val noSpeechTimeoutMs: Long = 12_000L,
     private val minTotalDurationMs: Long = 600L,
     private val warmupIgnoreMs: Long = 150L,

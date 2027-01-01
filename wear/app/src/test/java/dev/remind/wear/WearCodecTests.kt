@@ -4,10 +4,12 @@ import dev.remind.wear.audio.CodecPcmUtils
 import dev.remind.wear.audio.CodecVadDecision
 import dev.remind.wear.audio.CodecVadEndpointDetector
 import dev.remind.wear.audio.PassiveRecordingGate
+import dev.remind.wear.sync.ChunkQueueAction
 import dev.remind.wear.sync.CodecAgent
 import dev.remind.wear.sync.CodecApprovalParser
 import dev.remind.wear.sync.CodecApprovalReducer
 import dev.remind.wear.sync.CodecApprovalResult
+import dev.remind.wear.sync.CodecAudioChunkQueue
 import dev.remind.wear.sync.CodecCaptionPaginator
 import dev.remind.wear.sync.CodecInputMode
 import dev.remind.wear.sync.CodecRingAlert
@@ -632,5 +634,72 @@ class WearCodecTests {
         val ringingState = CodecApprovalReducer.applyIncomingRing(CodecUiState(), ring)
         val afterEmptyApprovals = CodecApprovalReducer.applyPendingApprovals(ringingState, emptyList())
         assertEquals(ring.id, afterEmptyApprovals.activeRing?.id)
+    }
+
+    @Test
+    fun replyChunkPathParsingValidatesAllSegments() {
+        val c0 = WearCodecBridge.parseReplyChunkPath("/remind/codec/reply-chunk/turn_abc/0/0/mp3")
+        assertNotNull(c0)
+        assertEquals("turn_abc", c0!!.turnId)
+        assertEquals(0, c0.chunkIndex)
+        assertFalse(c0.isFinal)
+        assertEquals("mp3", c0.ext)
+
+        val cFinal = WearCodecBridge.parseReplyChunkPath("/remind/codec/reply-chunk/turn_abc/2/1/wav")
+        assertNotNull(cFinal)
+        assertEquals(2, cFinal!!.chunkIndex)
+        assertTrue(cFinal.isFinal)
+        assertEquals("wav", cFinal.ext)
+
+        assertNull(WearCodecBridge.parseReplyChunkPath("/remind/codec/reply-chunk/../0/0/mp3"))
+        assertNull(WearCodecBridge.parseReplyChunkPath("/remind/codec/reply-chunk/turn_abc/-1/0/mp3"))
+        assertNull(WearCodecBridge.parseReplyChunkPath("/remind/codec/reply-chunk/turn_abc/0/maybe/mp3"))
+        assertNull(WearCodecBridge.parseReplyChunkPath("/remind/codec/reply-chunk/turn_abc/0/1/exe"))
+    }
+
+    @Test
+    fun audioChunkQueueOrdersOutOfOrderChunksAndCompletesCleanly() {
+        val dir = Files.createTempDirectory("remind-chunk-queue").toFile()
+        try {
+            val f0 = File(dir, "c0.mp3").apply { writeBytes(byteArrayOf(1, 2)) }
+            val f1 = File(dir, "c1.mp3").apply { writeBytes(byteArrayOf(3, 4)) }
+            val f2 = File(dir, "c2.mp3").apply { writeBytes(byteArrayOf(5, 6)) }
+            val stale = File(dir, "stale.mp3").apply { writeBytes(byteArrayOf(9)) }
+
+            val queue = CodecAudioChunkQueue()
+            queue.reset("turn_1")
+
+            // Chunk 1 arriving before chunk 0 buffers instead of playing out of order.
+            assertEquals(ChunkQueueAction.Queued, queue.enqueue("turn_1", 1, false, f1))
+            // Chunk from another turn is dropped.
+            assertTrue(queue.enqueue("turn_other", 0, true, stale) is ChunkQueueAction.Drop)
+
+            // Chunk 0 arrives -> starts playing immediately.
+            val play0 = queue.enqueue("turn_1", 0, false, f0)
+            assertEquals(ChunkQueueAction.PlayNow(f0), play0)
+
+            // Chunk 0 finishes -> plays buffered chunk 1 immediately.
+            val play1 = queue.onChunkCompleted("turn_1")
+            assertEquals(ChunkQueueAction.PlayNow(f1), play1)
+
+            // Chunk 1 finishes before chunk 2 arrives -> waits for more.
+            assertEquals(ChunkQueueAction.WaitingForMore, queue.onChunkCompleted("turn_1"))
+
+            // Chunk 2 arrives marked final -> plays immediately.
+            val play2 = queue.enqueue("turn_1", 2, true, f2)
+            assertEquals(ChunkQueueAction.PlayNow(f2), play2)
+
+            // Chunk 2 finishes -> AllFinished!
+            assertEquals(ChunkQueueAction.AllFinished, queue.onChunkCompleted("turn_1"))
+
+            // Also verify onTurnDone closes cleanly if last chunk had isFinal=false.
+            val fOnly = File(dir, "only.mp3").apply { writeBytes(byteArrayOf(7)) }
+            queue.reset("turn_2")
+            assertEquals(ChunkQueueAction.PlayNow(fOnly), queue.enqueue("turn_2", 0, false, fOnly))
+            assertEquals(ChunkQueueAction.WaitingForMore, queue.onChunkCompleted("turn_2"))
+            assertEquals(ChunkQueueAction.AllFinished, queue.onTurnDone("turn_2", totalChunks = 1))
+        } finally {
+            dir.deleteRecursively()
+        }
     }
 }

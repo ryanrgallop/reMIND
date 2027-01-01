@@ -42,7 +42,9 @@ object WearCodecBridge {
     const val PATH_CODEC_TURN_EVENT = "/remind/codec/turn-event"
     const val PATH_CODEC_TURN_CANCEL = "/remind/codec/turn-cancel"
     const val PATH_CODEC_TURN_DETACH = "/remind/codec/turn-detach"
+    const val PATH_CODEC_WARM = "/remind/codec/warm"
     const val PATH_CODEC_REPLY_AUDIO_PREFIX = "/remind/codec/reply-audio/"
+    const val PATH_CODEC_REPLY_CHUNK_PREFIX = "/remind/codec/reply-chunk/"
     const val PATH_CODEC_APPROVALS_DATA = "/remind/codec/approvals"
     const val PATH_CODEC_RING = "/remind/codec/ring"
     const val PATH_CODEC_RING_ACK = "/remind/codec/ring-ack"
@@ -51,7 +53,9 @@ object WearCodecBridge {
     const val PATH_CODEC_APPROVAL_RESULT = "/remind/codec/approval-result"
 
     private const val TURN_TIMEOUT_MS = 90_000L
-    private const val AUTO_REARM_DELAY_MS = 350L
+    private const val CHUNK_WAIT_TIMEOUT_MS = 20_000L
+    private const val AUTO_REARM_DELAY_MS = 150L
+    private const val WARM_DEBOUNCE_MS = 45_000L
     private const val MAX_AVATAR_READ_BYTES = 512 * 1024
 
     data class ReplyAudioMeta(
@@ -59,13 +63,23 @@ object WearCodecBridge {
         val ext: String,
     )
 
+    data class ReplyChunkMeta(
+        val turnId: String,
+        val chunkIndex: Int,
+        val isFinal: Boolean,
+        val ext: String,
+    )
+
     private data class PendingReplyReceive(
-        val meta: ReplyAudioMeta,
+        val turnId: String,
+        val chunkMeta: ReplyChunkMeta?,
         val partFile: File,
     )
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val pendingReplies = ConcurrentHashMap<String, PendingReplyReceive>()
+    private val chunkQueue = CodecAudioChunkQueue()
+    private val lastWarmAtMs = ConcurrentHashMap<String, Long>()
     private val passiveGateHeld = AtomicBoolean(false)
 
     @Volatile
@@ -74,6 +88,8 @@ object WearCodecBridge {
     private var activePlayer: CodecAudioPlayer? = null
     @Volatile
     private var turnTimeoutJob: Job? = null
+    @Volatile
+    private var chunkWaitTimeoutJob: Job? = null
     @Volatile
     private var rearmJob: Job? = null
     @Volatile
@@ -124,6 +140,48 @@ object WearCodecBridge {
         if (!CodecRosterParser.isValidId(turnId)) return null
         if (ext != "mp3" && ext != "wav" && ext != "ogg") return null
         return ReplyAudioMeta(turnId = turnId, ext = ext)
+    }
+
+    fun parseReplyChunkPath(path: String): ReplyChunkMeta? {
+        if (!path.startsWith(PATH_CODEC_REPLY_CHUNK_PREFIX)) return null
+        val tail = path.removePrefix(PATH_CODEC_REPLY_CHUNK_PREFIX)
+        val parts = tail.split('/')
+        if (parts.size != 4) return null
+        val turnId = parts[0].trim()
+        val chunkIndex = parts[1].trim().toIntOrNull() ?: return null
+        val finalFlag = parts[2].trim()
+        val ext = parts[3].trim().lowercase()
+        if (!CodecRosterParser.isValidId(turnId)) return null
+        if (chunkIndex < 0 || chunkIndex > 999) return null
+        if (finalFlag != "0" && finalFlag != "1") return null
+        if (ext != "mp3" && ext != "wav" && ext != "ogg") return null
+        return ReplyChunkMeta(
+            turnId = turnId,
+            chunkIndex = chunkIndex,
+            isFinal = finalFlag == "1",
+            ext = ext,
+        )
+    }
+
+    fun launchWarmAgent(context: Context, agentId: String?) {
+        val cleanId = agentId?.trim().orEmpty()
+        if (cleanId.isEmpty() || !CodecRosterParser.isValidId(cleanId)) return
+        val now = System.currentTimeMillis()
+        val prev = lastWarmAtMs[cleanId] ?: 0L
+        if (now - prev < WARM_DEBOUNCE_MS) return
+        lastWarmAtMs[cleanId] = now
+        val appContext = context.applicationContext
+        scope.launch {
+            val phone = WearSyncManager.refreshPhoneConnection(appContext) ?: return@launch
+            val payload = JSONObject().put("agentId", cleanId).toString().toByteArray(Charsets.UTF_8)
+            try {
+                Wearable.getMessageClient(appContext)
+                    .sendMessage(phone.id, PATH_CODEC_WARM, payload)
+                    .await()
+            } catch (t: Throwable) {
+                Log.d(TAG, "Warm agent ping skipped ($cleanId): ${t.message}")
+            }
+        }
     }
 
     fun buildTurnAudioPath(turnId: String, agentId: String, ext: String): String =
@@ -263,6 +321,7 @@ object WearCodecBridge {
         val vadAutoStop = WearCodecStore.state.value.inputMode == CodecInputMode.HANDS_FREE_VAD
         continuousCallActive = vadAutoStop
         val turnId = "turn_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(8)}"
+        resetChunkQueue(turnId)
         pendingStartTurnId = turnId
 
         scope.launch {
@@ -365,6 +424,7 @@ object WearCodecBridge {
         val agentId = current.activeAgent?.id ?: current.selectedAgentId.orEmpty()
         turnTimeoutJob?.cancel()
         turnTimeoutJob = null
+        resetChunkQueue(null)
         activeRecorder?.cancel()
         activeRecorder = null
         activePlayer?.stop()
@@ -403,6 +463,7 @@ object WearCodecBridge {
         pendingStartTurnId = null
         turnTimeoutJob?.cancel()
         turnTimeoutJob = null
+        resetChunkQueue(null)
         activeRecorder?.cancel()
         activeRecorder = null
         activePlayer?.stop()
@@ -528,14 +589,29 @@ object WearCodecBridge {
                 if (!event.hasAudio) {
                     turnTimeoutJob?.cancel()
                     turnTimeoutJob = null
+                    resetChunkQueue(null)
                     releasePassiveGate()
-                } else if (WearCodecStore.state.value.activeTurnId == event.turnId) {
-                    startTurnTimeout(event.turnId)
+                } else {
+                    if (event.streamedAudioChunks > 0) {
+                        when (chunkQueue.onTurnDone(event.turnId, event.streamedAudioChunks)) {
+                            ChunkQueueAction.AllFinished -> {
+                                finishPlaybackAndRearm(context.applicationContext, event.turnId)
+                            }
+                            else -> {
+                                if (WearCodecStore.state.value.activeTurnId == event.turnId) {
+                                    startTurnTimeout(event.turnId)
+                                }
+                            }
+                        }
+                    } else if (WearCodecStore.state.value.activeTurnId == event.turnId) {
+                        startTurnTimeout(event.turnId)
+                    }
                 }
             }
             "error" -> {
                 turnTimeoutJob?.cancel()
                 turnTimeoutJob = null
+                resetChunkQueue(null)
                 releasePassiveGate()
             }
         }
@@ -670,17 +746,23 @@ object WearCodecBridge {
     }
 
     fun onReplyChannelOpened(context: Context, channel: ChannelClient.Channel): Boolean {
-        val meta = parseReplyAudioPath(channel.path) ?: return false
+        val chunkMeta = parseReplyChunkPath(channel.path)
+        val singleMeta = if (chunkMeta == null) parseReplyAudioPath(channel.path) else null
+        if (chunkMeta == null && singleMeta == null) return false
+
+        val turnId = chunkMeta?.turnId ?: singleMeta!!.turnId
+        val ext = chunkMeta?.ext ?: singleMeta!!.ext
         val appContext = context.applicationContext
         val dir = File(appContext.cacheDir, "codec_replies").apply { mkdirs() }
-        val partFile = File(dir, "${meta.turnId}.${System.nanoTime()}.${meta.ext}")
+        val suffix = chunkMeta?.let { "c${it.chunkIndex}" } ?: "full"
+        val partFile = File(dir, "${turnId}.${suffix}.${System.nanoTime()}.${ext}")
         val key = "${channel.nodeId}|${channel.path}"
-        pendingReplies.put(key, PendingReplyReceive(meta, partFile))?.partFile?.delete()
+        pendingReplies.put(key, PendingReplyReceive(turnId, chunkMeta, partFile))?.partFile?.delete()
 
         val channelClient = Wearable.getChannelClient(appContext)
         channelClient.receiveFile(channel, Uri.fromFile(partFile), false)
             .addOnFailureListener { e ->
-                Log.w(TAG, "receiveFile failed for reply ${meta.turnId}: ${e.message}")
+                Log.w(TAG, "receiveFile failed for reply $turnId: ${e.message}")
                 pendingReplies.remove(key)?.partFile?.delete()
                 partFile.delete()
                 channelClient.close(channel)
@@ -699,15 +781,35 @@ object WearCodecBridge {
             pending.partFile.length() <= 0L
         ) {
             pending.partFile.delete()
-            if (WearCodecStore.state.value.activeTurnId == pending.meta.turnId) {
+            if (pending.chunkMeta == null && WearCodecStore.state.value.activeTurnId == pending.turnId) {
                 turnTimeoutJob?.cancel()
                 releasePassiveGate()
-                WearCodecStore.onPlaybackFinished(pending.meta.turnId)
+                WearCodecStore.onPlaybackFinished(pending.turnId)
             }
             return true
         }
 
-        playReplyAudio(appContext, pending.meta.turnId, pending.partFile)
+        val cMeta = pending.chunkMeta
+        if (cMeta != null) {
+            val activeTurn = WearCodecStore.state.value.activeTurnId
+            val awaitingTurn = WearCodecStore.state.value.awaitingAudioTurnId
+            if (activeTurn != cMeta.turnId && awaitingTurn != cMeta.turnId) {
+                pending.partFile.delete()
+                return true
+            }
+            when (val action = chunkQueue.enqueue(cMeta.turnId, cMeta.chunkIndex, cMeta.isFinal, pending.partFile)) {
+                is ChunkQueueAction.PlayNow -> {
+                    chunkWaitTimeoutJob?.cancel()
+                    chunkWaitTimeoutJob = null
+                    playReplyChunk(appContext, cMeta.turnId, action.file)
+                }
+                is ChunkQueueAction.Drop -> action.file.delete()
+                else -> Unit
+            }
+            return true
+        }
+
+        playReplyAudio(appContext, pending.turnId, pending.partFile)
         return true
     }
 
@@ -716,6 +818,64 @@ object WearCodecBridge {
         val pending = pendingReplies.remove(key) ?: return false
         pending.partFile.delete()
         return true
+    }
+
+    private fun resetChunkQueue(newTurnId: String?) {
+        chunkWaitTimeoutJob?.cancel()
+        chunkWaitTimeoutJob = null
+        chunkQueue.reset(newTurnId).forEach { it.delete() }
+    }
+
+    private fun startChunkWaitTimeout(context: Context, turnId: String) {
+        chunkWaitTimeoutJob?.cancel()
+        chunkWaitTimeoutJob = scope.launch {
+            delay(CHUNK_WAIT_TIMEOUT_MS)
+            if (WearCodecStore.state.value.activeTurnId == turnId) {
+                Log.w(TAG, "Chunk wait timeout for turn=$turnId; finishing playback cleanly")
+                resetChunkQueue(null)
+                finishPlaybackAndRearm(context.applicationContext, turnId)
+            }
+        }
+    }
+
+    private fun playReplyChunk(context: Context, turnId: String, audioFile: File) {
+        if (!WearCodecStore.onPlaybackStarted(turnId)) {
+            audioFile.delete()
+            resetChunkQueue(null)
+            return
+        }
+        turnTimeoutJob?.cancel()
+        turnTimeoutJob = null
+        chunkWaitTimeoutJob?.cancel()
+        chunkWaitTimeoutJob = null
+
+        val player = activePlayer ?: CodecAudioPlayer(context.applicationContext).also { activePlayer = it }
+        var lastLevel = 0.2f
+        player.play(
+            audioFile = audioFile,
+            onAmplitude = { level -> lastLevel = level },
+            onProgress = { progress -> WearCodecStore.updatePlaybackFrame(lastLevel, progress) },
+            onCompleted = {
+                when (val next = chunkQueue.onChunkCompleted(turnId)) {
+                    is ChunkQueueAction.PlayNow -> {
+                        playReplyChunk(context.applicationContext, turnId, next.file)
+                    }
+                    ChunkQueueAction.AllFinished -> {
+                        finishPlaybackAndRearm(context.applicationContext, turnId)
+                    }
+                    ChunkQueueAction.WaitingForMore -> {
+                        startChunkWaitTimeout(context.applicationContext, turnId)
+                    }
+                    else -> Unit
+                }
+            },
+            onError = { err ->
+                resetChunkQueue(null)
+                continuousCallActive = false
+                releasePassiveGate()
+                WearCodecStore.onTurnError(turnId, err)
+            },
+        )
     }
 
     private fun playReplyAudio(context: Context, turnId: String, audioFile: File) {
@@ -733,39 +893,7 @@ object WearCodecBridge {
             onAmplitude = { level -> lastLevel = level },
             onProgress = { progress -> WearCodecStore.updatePlaybackFrame(lastLevel, progress) },
             onCompleted = {
-                val snap = WearCodecStore.state.value
-                val shouldRearm = codecScreenOpen &&
-                    continuousCallActive &&
-                    snap.inputMode == CodecInputMode.HANDS_FREE_VAD &&
-                    !snap.lastTurnDelegated &&
-                    snap.activeRing == null &&
-                    snap.activeApproval == null
-                Log.i(
-                    TAG,
-                    "Playback completed turn=$turnId shouldRearm=$shouldRearm open=$codecScreenOpen call=$continuousCallActive mode=${snap.inputMode} delegated=${snap.lastTurnDelegated}",
-                )
-                WearCodecStore.onPlaybackFinished(turnId)
-                if (shouldRearm) {
-                    rearmJob?.cancel()
-                    rearmJob = scope.launch {
-                        delay(AUTO_REARM_DELAY_MS)
-                        val cur = WearCodecStore.state.value
-                        if (codecScreenOpen &&
-                            continuousCallActive &&
-                            cur.turnState == CodecTurnState.IDLE &&
-                            cur.activeRing == null &&
-                            cur.activeApproval == null
-                        ) {
-                            Log.i(TAG, "Auto-rearming mic for next continuous call turn")
-                            startPushToTalk(context.applicationContext, fromAutoRearm = true)
-                        } else {
-                            releasePassiveGate()
-                        }
-                    }
-                } else {
-                    continuousCallActive = false
-                    releasePassiveGate()
-                }
+                finishPlaybackAndRearm(context.applicationContext, turnId)
             },
             onError = { err ->
                 continuousCallActive = false
@@ -773,6 +901,46 @@ object WearCodecBridge {
                 WearCodecStore.onTurnError(turnId, err)
             },
         )
+    }
+
+    private fun finishPlaybackAndRearm(context: Context, turnId: String) {
+        chunkWaitTimeoutJob?.cancel()
+        chunkWaitTimeoutJob = null
+        turnTimeoutJob?.cancel()
+        turnTimeoutJob = null
+        val snap = WearCodecStore.state.value
+        val shouldRearm = codecScreenOpen &&
+            continuousCallActive &&
+            snap.inputMode == CodecInputMode.HANDS_FREE_VAD &&
+            !snap.lastTurnDelegated &&
+            snap.activeRing == null &&
+            snap.activeApproval == null
+        Log.i(
+            TAG,
+            "Playback completed turn=$turnId shouldRearm=$shouldRearm open=$codecScreenOpen call=$continuousCallActive mode=${snap.inputMode} delegated=${snap.lastTurnDelegated}",
+        )
+        WearCodecStore.onPlaybackFinished(turnId)
+        if (shouldRearm) {
+            rearmJob?.cancel()
+            rearmJob = scope.launch {
+                delay(AUTO_REARM_DELAY_MS)
+                val cur = WearCodecStore.state.value
+                if (codecScreenOpen &&
+                    continuousCallActive &&
+                    cur.turnState == CodecTurnState.IDLE &&
+                    cur.activeRing == null &&
+                    cur.activeApproval == null
+                ) {
+                    Log.i(TAG, "Auto-rearming mic for next continuous call turn")
+                    startPushToTalk(context.applicationContext, fromAutoRearm = true)
+                } else {
+                    releasePassiveGate()
+                }
+            }
+        } else {
+            continuousCallActive = false
+            releasePassiveGate()
+        }
     }
 
     private fun acquirePassiveGate(): Boolean {

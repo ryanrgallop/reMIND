@@ -180,6 +180,12 @@ class MainActivity : ComponentActivity() {
                     WearCodecBridge.setCodecScreenOpen(codecOpen)
                 }
 
+                LaunchedEffect(codecOpen, codecState.activeAgent?.id) {
+                    if (codecOpen) {
+                        WearCodecBridge.launchWarmAgent(applicationContext, codecState.activeAgent?.id)
+                    }
+                }
+
                 if (codecOpen) {
                     CodecScreen(
                         state = codecState,
