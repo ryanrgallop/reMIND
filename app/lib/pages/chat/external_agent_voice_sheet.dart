@@ -255,7 +255,7 @@ class _ExternalAgentVoiceSheetState extends State<ExternalAgentVoiceSheet> {
   int _callbackPollTicks = 0;
   final Set<String> _seenRingIds = <String>{};
 
-  IMicRecorderService get _mic => widget.micOverride ?? ServiceManager.instance().mic;
+  IMicRecorderService get _mic => widget.micOverride ?? ServiceManager.instance().phoneMic;
 
   @override
   void initState() {
@@ -388,6 +388,15 @@ class _ExternalAgentVoiceSheetState extends State<ExternalAgentVoiceSheet> {
         onRecording: () {},
         onStop: () {},
         onInitializing: () {},
+        onStalled: () {
+          if (!mounted || _state != _VoiceSessionState.listening || _finishingCapture) return;
+          _mic.stop();
+          setState(() {
+            _callActive = false;
+            _state = _VoiceSessionState.error;
+            _errorText = 'Microphone stopped receiving audio. Tap Call to retry.';
+          });
+        },
       );
     } catch (e) {
       if (!mounted) return;
