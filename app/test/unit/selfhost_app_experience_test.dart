@@ -14,6 +14,7 @@ import 'package:omi/pages/settings/settings_search_index.dart';
 import 'package:omi/pages/settings/sign_out.dart';
 import 'package:omi/services/auth/selfhost_auth_service.dart';
 import 'package:omi/services/connectivity_service.dart';
+import 'package:omi/ui/selfhost/remind_brand.dart';
 import 'package:omi/ui/ui.dart';
 
 void main() {
@@ -240,5 +241,79 @@ void main() {
     expect(isRequiredAuthCheckForTesting('wss://remind.example.com:8444/v4/listen'), isTrue);
     expect(isRequiredAuthCheckForTesting('https://remind.example.com/v1/users/deletion-status'), isFalse);
     expect(isRequiredAuthCheckForTesting('https://evil.example.com:8444/v1/users/deletion-status'), isFalse);
+  });
+
+  testWidgets('Const reMIND header sheen and status pill repaint immediately on light/dark toggle', (tester) async {
+    Env.overrideApiBaseUrl('');
+    final navKey = GlobalKey<NavigatorState>();
+    final modeNotifier = ValueNotifier<ThemeMode>(ThemeMode.dark);
+    addTearDown(modeNotifier.dispose);
+
+    await tester.pumpWidget(
+      ValueListenableBuilder<ThemeMode>(
+        valueListenable: modeNotifier,
+        builder: (context, mode, _) {
+          final brightness = mode == ThemeMode.dark ? Brightness.dark : Brightness.light;
+          OmiColors.active = OmiColors.forBrightness(brightness);
+          return MaterialApp(
+            navigatorKey: navKey,
+            theme: buildOmiTheme(brightness: Brightness.light),
+            darkTheme: buildOmiTheme(brightness: Brightness.dark),
+            themeMode: mode,
+            builder: (context, child) => KeyedSubtree(key: ValueKey(brightness), child: child!),
+            home: const Scaffold(
+              body: Stack(
+                children: [
+                  Positioned(top: 0, left: 0, right: 0, height: 160, child: RemindTopSheen()),
+                  Positioned(top: 160, left: 0, right: 0, height: 120, child: RemindHorizonBackdrop(showGrid: false)),
+                  Center(
+                    child: RemindGradientFrame(
+                      child: Padding(
+                        padding: EdgeInsets.all(8),
+                        child: RemindServerStatusPill(),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          );
+        },
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    Color sheenTopColor() {
+      final box = tester.widgetList<DecoratedBox>(
+        find.descendant(of: find.byType(RemindTopSheen), matching: find.byType(DecoratedBox)),
+      ).first;
+      final gradient = (box.decoration as BoxDecoration).gradient! as LinearGradient;
+      return gradient.colors.first;
+    }
+
+    Color pillBackgroundColor() {
+      final container = tester.widget<Container>(
+        find.descendant(
+          of: find.byKey(const ValueKey('home_server_status_pill')),
+          matching: find.byType(Container),
+        ).first,
+      );
+      return (container.decoration! as BoxDecoration).color!;
+    }
+
+    expect(sheenTopColor(), const Color(0xFF281452));
+    expect(pillBackgroundColor(), OmiPalette.dark.surface1);
+
+    modeNotifier.value = ThemeMode.light;
+    await tester.pumpAndSettle();
+
+    expect(sheenTopColor(), const Color(0xFFE8DBF5));
+    expect(pillBackgroundColor(), OmiPalette.light.surface1);
+
+    modeNotifier.value = ThemeMode.dark;
+    await tester.pumpAndSettle();
+
+    expect(sheenTopColor(), const Color(0xFF281452));
+    expect(pillBackgroundColor(), OmiPalette.dark.surface1);
   });
 }

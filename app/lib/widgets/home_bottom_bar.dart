@@ -52,11 +52,6 @@ double homeChatBarOffset(BuildContext context) => homeBottomInset(context) + kHo
 /// floating chat bar, with a little air above it.
 double homeChatBarClearance(BuildContext context) => homeChatBarOffset(context) + kHomeChatBarHeight + 20;
 
-/// Interpolate the light fade through transparent page-coloured pixels. A zero-alpha black stop
-/// darkens intermediate gradient colours and shows up as a grey band against the light page.
-Color get _fadeStart =>
-    OmiColors.active == OmiPalette.light ? OmiColors.surface0.withValues(alpha: 0) : Colors.transparent;
-
 /// The backdrop behind Home's floating [Ask Omi | record] row: solid page colour from the screen
 /// edge up through the row, fading out above it, so list content never shows between the chat bar
 /// and the record button or around them. Paint only; a [Stack] child placed before the row.
@@ -65,6 +60,9 @@ class HomeChatBarBackdrop extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final brightness = Theme.of(context).brightness;
+    final surface0 = OmiColors.forBrightness(brightness).surface0;
+    final fadeStart = brightness == Brightness.light ? surface0.withValues(alpha: 0) : Colors.transparent;
     final solid = homeChatBarOffset(context) + kHomeChatBarHeight;
     final height = solid + kHomeBottomFadeHeight;
     return Positioned(
@@ -79,7 +77,7 @@ class HomeChatBarBackdrop extends StatelessWidget {
               begin: Alignment.topCenter,
               end: Alignment.bottomCenter,
               stops: [0.0, kHomeBottomFadeHeight / height, 1.0],
-              colors: [_fadeStart, OmiColors.surface0, OmiColors.surface0],
+              colors: [fadeStart, surface0, surface0],
             ),
           ),
         ),
@@ -96,6 +94,7 @@ class HomeAskAnythingButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    Theme.of(context);
     final agentsProvider = maybeWatchExternalAgents(context);
     agentsProvider?.scheduleEnsureLoaded();
     final activeAgent = agentsProvider?.activeAgent;

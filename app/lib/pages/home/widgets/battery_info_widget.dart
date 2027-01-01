@@ -57,6 +57,7 @@ class _BatteryInfoWidgetState extends State<BatteryInfoWidget> {
 
   @override
   Widget build(BuildContext context) {
+    final isLight = Theme.of(context).brightness == Brightness.light;
     return Selector<HomeProvider, bool>(
       selector: (context, state) => state.selectedIndex == 0,
       builder: (context, isMemoriesPage, child) {
@@ -192,7 +193,7 @@ class _BatteryInfoWidgetState extends State<BatteryInfoWidget> {
                     semanticLabel: l10n.phoneCallsWithOmi,
                     icon: Icon(
                       Icons.phone_in_talk_rounded,
-                      color: OmiColors.active == OmiPalette.light ? OmiColors.textPrimary : Colors.white,
+                      color: isLight ? OmiColors.textPrimary : Colors.white,
                       size: 16,
                     ),
                     onTap: () {
@@ -477,6 +478,7 @@ class _HomeRecordButtonState extends State<HomeRecordButton> {
 
   @override
   Widget build(BuildContext context) {
+    Theme.of(context);
     return Consumer<CaptureProvider>(
       builder: (context, captureProvider, _) {
         // The phone recording is this button's own (live or paused); anything else is idle here.

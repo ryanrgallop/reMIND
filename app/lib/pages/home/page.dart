@@ -891,6 +891,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver, Ticker
         child: Selector<HomeProvider, int>(
           selector: (_, homeProvider) => homeProvider.selectedIndex,
           builder: (context, selectedIndex, _) {
+            Theme.of(context);
             final onHome = selectedIndex == HomeProvider.homeTab;
             // D6: Android back on Tasks returns to Home before it leaves the app.
             return PopScope(

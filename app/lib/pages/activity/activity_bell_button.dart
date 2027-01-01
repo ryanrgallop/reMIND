@@ -31,6 +31,7 @@ class ActivityBellButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    Theme.of(context);
     final state = seen ?? ActivitySeen.instance;
     final store = pendingWork ?? PendingWorkStore.instance;
     final monitor = captureMonitor ?? CaptureWedgeMonitor.instance;

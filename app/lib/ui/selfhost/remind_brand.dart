@@ -142,7 +142,7 @@ class RemindGradientFrame extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final isLight = OmiColors.active == OmiPalette.light;
+    final isLight = Theme.of(context).brightness == Brightness.light;
     return Container(
       padding: EdgeInsets.all(strokeWidth),
       decoration: BoxDecoration(
@@ -171,7 +171,7 @@ class RemindHorizonBackdrop extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final isLight = OmiColors.active == OmiPalette.light;
+    final isLight = Theme.of(context).brightness == Brightness.light;
     return IgnorePointer(
       child: Stack(
         fit: StackFit.expand,
@@ -233,7 +233,7 @@ class RemindTopSheen extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final isLight = OmiColors.active == OmiPalette.light;
+    final isLight = Theme.of(context).brightness == Brightness.light;
     return IgnorePointer(
       child: Stack(
         fit: StackFit.expand,
@@ -361,12 +361,18 @@ class _RemindServerStatusPillState extends State<RemindServerStatusPill> {
 
   @override
   Widget build(BuildContext context) {
+    final brightness = Theme.of(context).brightness;
+    final isLight = brightness == Brightness.light;
+    final palette = OmiColors.forBrightness(brightness);
+    final cyber = isLight ? const Color(0xFF0C8AA6) : const Color(0xFF38E8FF);
+    final hermes = isLight ? const Color(0xFFD95920) : const Color(0xFFEA6A2A);
+    final gold = isLight ? const Color(0xFFC47A1E) : const Color(0xFFF2B866);
     final host = BackendUrlOverride.formatDisplayHost(Env.apiBaseUrl);
     final probe = _probe;
     final healthy = probe?.healthy ?? true;
     final dotColor = _probing
-        ? OmiColors.gold
-        : (host.isEmpty ? OmiColors.warning : (healthy ? OmiColors.cyber : OmiColors.danger));
+        ? gold
+        : (host.isEmpty ? palette.warning : (healthy ? cyber : palette.danger));
 
     return GestureDetector(
       key: const ValueKey('home_server_status_pill'),
@@ -378,7 +384,7 @@ class _RemindServerStatusPillState extends State<RemindServerStatusPill> {
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
         decoration: BoxDecoration(
-          color: OmiColors.surface1,
+          color: palette.surface1,
           borderRadius: OmiRadius.pillAll,
           border: Border.all(color: dotColor.withValues(alpha: 0.42)),
         ),
@@ -397,13 +403,13 @@ class _RemindServerStatusPillState extends State<RemindServerStatusPill> {
             const SizedBox(width: 6),
             Text(
               _shortHost(host),
-              style: OmiType.monoCaption.copyWith(color: OmiColors.textPrimary, letterSpacing: 0.3),
+              style: OmiType.monoCaption.copyWith(color: palette.textPrimary, letterSpacing: 0.3),
             ),
             if (probe != null && probe.healthy) ...[
               const SizedBox(width: 5),
               Text(
                 '${probe.latencyMs}ms',
-                style: OmiType.monoCaption.copyWith(color: OmiColors.hermes, letterSpacing: 0.2),
+                style: OmiType.monoCaption.copyWith(color: hermes, letterSpacing: 0.2),
               ),
             ],
           ],

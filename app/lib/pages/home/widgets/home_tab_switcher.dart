@@ -20,6 +20,7 @@ class HomeTabSwitcher extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    Theme.of(context);
     final selected = context.select<HomeProvider, int>((home) => home.selectedIndex);
     final l10n = context.l10n;
     return Padding(
