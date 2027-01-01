@@ -8,7 +8,7 @@ index 71bf40fe77..94a8dd4fdd 100644
      tts_error: Optional[str] = None
 +    streamed_audio_chunks: int = 0
 diff --git a/backend/routers/external_agents.py b/backend/routers/external_agents.py
-index 005769f3ab..17a8a0d255 100644
+index 005769f3ab..71cf2cfee6 100644
 --- a/backend/routers/external_agents.py
 +++ b/backend/routers/external_agents.py
 @@ -2,6 +2,7 @@ from __future__ import annotations
@@ -36,7 +36,7 @@ index 005769f3ab..17a8a0d255 100644
  _DEFAULT_DISCOVERY_ERROR_TTL_SECONDS = 10.0
  _DEFAULT_AVATAR_TTL_SECONDS = 300.0
  _DISCOVERY_TIMEOUT_SECONDS = 4.0
-@@ -1104,6 +1106,47 @@ async def _finalize_background_voice_job(
+@@ -1104,6 +1106,45 @@ async def _finalize_background_voice_job(
                  pass
  
  
@@ -56,11 +56,9 @@ index 005769f3ab..17a8a0d255 100644
 +        warm_url = f"{record.endpoint_url.rstrip('/')}/warm"
 +        headers: dict[str, str] = {'Content-Type': 'application/json'}
 +        try:
-+            auth_header = external_agents_db.decrypt_auth_header(uid, record.auth_header_encrypted)
-+            if auth_header:
-+                headers['Authorization'] = auth_header
++            headers.update(external_agents_db.get_decrypted_auth_headers(uid, record))
 +        except ExternalAgentCryptoError:
-+            auth_header = None
++            pass
 +        try:
 +            timeout = httpx.Timeout(connect=2.0, read=2.0, write=2.0, pool=2.0)
 +            async with make_safe_async_client(timeout) as client:
@@ -84,7 +82,7 @@ index 005769f3ab..17a8a0d255 100644
  @router.get('/v1/external-agents/{agent_id}/voice-audio/{audio_id}', tags=['external-agents'])
  async def get_external_agent_voice_audio_endpoint(
      agent_id: str,
-@@ -1141,6 +1184,7 @@ async def external_agent_voice_turn_endpoint(
+@@ -1141,6 +1182,7 @@ async def external_agent_voice_turn_endpoint(
      raw_thread_mode: Optional[str] = qp.get('thread_mode')
      voice_id: Optional[str] = qp.get('voice_id')
      raw_stream: Optional[str] = qp.get('stream')
@@ -92,7 +90,7 @@ index 005769f3ab..17a8a0d255 100644
      raw_include_audio: Optional[str] = qp.get('include_audio')
      raw_frontdesk: Optional[str] = qp.get('frontdesk')
      raw_detach_seconds: Optional[str] = qp.get('detach_after_seconds')
-@@ -1179,6 +1223,7 @@ async def external_agent_voice_turn_endpoint(
+@@ -1179,6 +1221,7 @@ async def external_agent_voice_turn_endpoint(
          raw_thread_mode = _form_str('thread_mode', raw_thread_mode)
          voice_id = _form_str('voice_id', voice_id)
          raw_stream = _form_str('stream', raw_stream)
@@ -100,7 +98,7 @@ index 005769f3ab..17a8a0d255 100644
          raw_include_audio = _form_str('include_audio', raw_include_audio)
          raw_frontdesk = _form_str('frontdesk', raw_frontdesk)
          raw_detach_seconds = _form_str('detach_after_seconds', raw_detach_seconds)
-@@ -1222,6 +1267,7 @@ async def external_agent_voice_turn_endpoint(
+@@ -1222,6 +1265,7 @@ async def external_agent_voice_turn_endpoint(
      resolved_source_device: Optional[str] = normalized_source or None
      accept_header = request.headers.get('accept', '').lower()
      wants_stream = _parse_bool_flag(raw_stream, default=('text/event-stream' in accept_header))
@@ -108,7 +106,7 @@ index 005769f3ab..17a8a0d255 100644
  
      pcm_bytes, pcm_sr, pcm_ch = await _decode_voice_turn_audio_to_pcm(
          audio_bytes,
-@@ -1479,6 +1525,12 @@ async def external_agent_voice_turn_endpoint(
+@@ -1479,6 +1523,12 @@ async def external_agent_voice_turn_endpoint(
              completed_reply_text: Optional[str] = None
              finalized_ai_message: Any = None
              first_delta_seen = False
@@ -121,7 +119,7 @@ index 005769f3ab..17a8a0d255 100644
              # Detach window applies while waiting for the first text delta (tool/cold-boot wait);
              # once text is actively streaming, let the spoken reply finish instead of cutting mid-sentence.
              deadline = (time.monotonic() + detach_after_seconds) if detach_after_seconds > 0 else None
-@@ -1486,6 +1538,79 @@ async def external_agent_voice_turn_endpoint(
+@@ -1486,6 +1536,79 @@ async def external_agent_voice_turn_endpoint(
              def _client_disconnected_now() -> bool:
                  return disconnect_task.done() and not disconnect_task.cancelled()
  
@@ -201,7 +199,7 @@ index 005769f3ab..17a8a0d255 100644
              try:
                  if _client_disconnected_now():
                      raise asyncio.CancelledError()
-@@ -1499,6 +1624,16 @@ async def external_agent_voice_turn_endpoint(
+@@ -1499,6 +1622,16 @@ async def external_agent_voice_turn_endpoint(
                      },
                  )
                  while True:
@@ -218,7 +216,7 @@ index 005769f3ab..17a8a0d255 100644
                      if _client_disconnected_now():
                          raise asyncio.CancelledError()
                      wait_timeout: Optional[float] = None
-@@ -1548,9 +1683,12 @@ async def external_agent_voice_turn_endpoint(
+@@ -1548,9 +1681,12 @@ async def external_agent_voice_turn_endpoint(
                          wait_timeout = remaining
  
                      queue_task: asyncio.Task[tuple[str, Any]] = asyncio.create_task(event_queue.get())
@@ -232,7 +230,7 @@ index 005769f3ab..17a8a0d255 100644
                              timeout=wait_timeout,
                              return_when=asyncio.FIRST_COMPLETED,
                          )
-@@ -1571,6 +1709,7 @@ async def external_agent_voice_turn_endpoint(
+@@ -1571,6 +1707,7 @@ async def external_agent_voice_turn_endpoint(
                              pass
                          if _client_disconnected_now():
                              raise asyncio.CancelledError()
@@ -240,7 +238,7 @@ index 005769f3ab..17a8a0d255 100644
                          continue
  
                      kind, payload = queue_task.result()
-@@ -1621,6 +1760,9 @@ async def external_agent_voice_turn_endpoint(
+@@ -1621,6 +1758,9 @@ async def external_agent_voice_turn_endpoint(
                          if deadline is not None:
                              deadline = time.monotonic() + max(30.0, detach_after_seconds * 4.0)
                          accumulated.append(event.text)
@@ -250,7 +248,7 @@ index 005769f3ab..17a8a0d255 100644
                          if _client_disconnected_now():
                              raise asyncio.CancelledError()
                          yield _sse_event('delta', {'text': event.text})
-@@ -1636,6 +1778,18 @@ async def external_agent_voice_turn_endpoint(
+@@ -1636,6 +1776,18 @@ async def external_agent_voice_turn_endpoint(
                  if _client_disconnected_now() or await request.is_disconnected():
                      raise asyncio.CancelledError()
  
@@ -269,7 +267,7 @@ index 005769f3ab..17a8a0d255 100644
                  ai_message, resolved_thread_id = await run_blocking(
                      db_executor,
                      finalize_external_agent_turn,
-@@ -1648,23 +1802,72 @@ async def external_agent_voice_turn_endpoint(
+@@ -1648,23 +1800,72 @@ async def external_agent_voice_turn_endpoint(
                  if _client_disconnected_now() or await request.is_disconnected():
                      raise asyncio.CancelledError()
  
@@ -357,7 +355,7 @@ index 005769f3ab..17a8a0d255 100644
                  result = ExternalAgentVoiceTurnResponse(
                      agent_id=record.id,
                      chat_session_id=ctx.chat_session.id,
-@@ -1681,6 +1884,7 @@ async def external_agent_voice_turn_endpoint(
+@@ -1681,6 +1882,7 @@ async def external_agent_voice_turn_endpoint(
                      tts_source=tts_source,
                      tts_voice_id=tts_voice,
                      tts_error=tts_error,
@@ -365,7 +363,7 @@ index 005769f3ab..17a8a0d255 100644
                  )
                  yield _sse_event('done', result.model_dump(mode='json'))
                  delivered_done = True
-@@ -1747,6 +1951,14 @@ async def external_agent_voice_turn_endpoint(
+@@ -1747,6 +1949,14 @@ async def external_agent_voice_turn_endpoint(
                      return
                  yield _sse_event('error', {'error': 'external_agent_error', 'message': safe_error_for_chat(exc)})
              finally:
@@ -380,147 +378,12 @@ index 005769f3ab..17a8a0d255 100644
                  if not disconnect_task.done():
                      disconnect_task.cancel()
                      try:
-diff --git a/backend/utils/external_agents/voice.py b/backend/utils/external_agents/voice.py
-index 3cf89e68a5..e6bf05caaf 100644
---- a/backend/utils/external_agents/voice.py
-+++ b/backend/utils/external_agents/voice.py
-@@ -6,6 +6,7 @@ from dataclasses import dataclass
- from io import BytesIO
- import logging
- import os
-+import re
- from typing import AsyncIterator, Callable, Optional
- import wave
- 
-@@ -388,3 +389,122 @@ async def synthesize_external_agent_speech(
-         source='remind_default_voice',
-         voice_id=default_voice,
-     )
-+
-+
-+_ABBREVIATIONS = frozenset(
-+    {
-+        'dr.',
-+        'mr.',
-+        'mrs.',
-+        'ms.',
-+        'prof.',
-+        'sr.',
-+        'jr.',
-+        'st.',
-+        'vs.',
-+        'etc.',
-+        'e.g.',
-+        'i.e.',
-+        'u.s.',
-+    }
-+)
-+_SENTENCE_ENDING_ABBREVIATIONS = frozenset({'a.m.', 'p.m.'})
-+_MD_LINK_RE = re.compile(r'\[([^\]]+)\]\([^)]+\)')
-+_MD_URL_RE = re.compile(r'https?://\S+')
-+_MD_FENCE_RE = re.compile(r'```[\s\S]*?```')
-+_MD_BULLET_RE = re.compile(r'(?m)^\s*(?:[-*•]|\d+\.)\s+')
-+_MD_HEADING_RE = re.compile(r'(?m)^\s*#{1,6}\s+')
-+_WS_RE = re.compile(r'\s+')
-+
-+
-+def sanitize_for_streaming_tts(text: str) -> str:
-+    cleaned = _MD_FENCE_RE.sub(' ', text or '')
-+    cleaned = _MD_LINK_RE.sub(r'\1', cleaned)
-+    cleaned = _MD_URL_RE.sub('', cleaned)
-+    cleaned = _MD_HEADING_RE.sub('', cleaned)
-+    cleaned = _MD_BULLET_RE.sub('', cleaned)
-+    cleaned = cleaned.replace('**', '').replace('__', '').replace('`', '')
-+    cleaned = _WS_RE.sub(' ', cleaned).strip()
-+    return cleaned
-+
-+
-+class SentenceStreamSplitter:
-+    """Incrementally extracts speakable sentences from streamed LLM deltas so TTS
-+    can synthesize chunk 0 while later sentences are still generating."""
-+
-+    def __init__(self, *, min_chars: int = 24, max_chars: int = 220) -> None:
-+        self._buf = ''
-+        self._min_chars = max(8, min_chars)
-+        self._max_chars = max(60, max_chars)
-+
-+    def push(self, delta: str) -> list[str]:
-+        if not delta:
-+            return []
-+        self._buf += delta
-+        out: list[str] = []
-+        while True:
-+            cut = self._find_split_index()
-+            if cut is None:
-+                break
-+            chunk = sanitize_for_streaming_tts(self._buf[:cut])
-+            self._buf = self._buf[cut:].lstrip()
-+            if chunk:
-+                out.append(chunk)
-+        return out
-+
-+    def flush(self) -> Optional[str]:
-+        chunk = sanitize_for_streaming_tts(self._buf)
-+        self._buf = ''
-+        return chunk or None
-+
-+    def _find_split_index(self) -> Optional[int]:
-+        buf = self._buf
-+        n = len(buf)
-+        if n < self._min_chars:
-+            return None
-+
-+        # Paragraph break is always a clean boundary.
-+        para = buf.find('\n\n')
-+        if para != -1 and para >= self._min_chars:
-+            return para + 2
-+
-+        for idx in range(self._min_chars - 1, n - 1):
-+            ch = buf[idx]
-+            if ch not in '.!?':
-+                continue
-+            nxt = buf[idx + 1]
-+            # Must be followed by whitespace (or closing quote/paren then whitespace).
-+            end_idx = idx + 1
-+            if nxt in '"\')]}' and end_idx + 1 < n and buf[end_idx + 1].isspace():
-+                end_idx += 1
-+            elif not nxt.isspace():
-+                continue
-+
-+            if ch == '.':
-+                # Skip decimal numbers like 10.5 or 3.14.
-+                if idx > 0 and buf[idx - 1].isdigit() and idx + 1 < n and buf[idx + 1].isdigit():
-+                    continue
-+                # Skip common abbreviations (Dr., a.m., e.g., etc.).
-+                word_start = idx
-+                while word_start > 0 and not buf[word_start - 1].isspace():
-+                    word_start -= 1
-+                token = buf[word_start : idx + 1].lower().lstrip('"\'([')
-+                if token in _ABBREVIATIONS or (len(token) == 2 and token[0].isalpha()):
-+                    continue
-+                if token in _SENTENCE_ENDING_ABBREVIATIONS:
-+                    rest = buf[end_idx:].lstrip()
-+                    if not rest or not rest[0].isupper():
-+                        continue
-+
-+            return end_idx
-+
-+        # Force a clause split on very long run-on sentences so audio starts promptly.
-+        if n >= self._max_chars:
-+            window = buf[: self._max_chars]
-+            for sep in ('; ', ': ', ', ', ' — ', ' - ', '\n', ' '):
-+                pos = window.rfind(sep)
-+                if pos >= self._min_chars:
-+                    return pos + len(sep)
-+            return self._max_chars
-+
-+        return None
 diff --git a/backend/tests/unit/test_selfhost_streaming_tts.py b/backend/tests/unit/test_selfhost_streaming_tts.py
 new file mode 100644
-index 0000000000..79a45783e1
+index 0000000000..c981656002
 --- /dev/null
 +++ b/backend/tests/unit/test_selfhost_streaming_tts.py
-@@ -0,0 +1,277 @@
+@@ -0,0 +1,299 @@
 +from __future__ import annotations
 +
 +import asyncio
@@ -782,19 +645,176 @@ index 0000000000..79a45783e1
 +    record = SimpleNamespace(
 +        id='agent-warm',
 +        name='Link',
-+        adapter='openai',
-+        endpoint_url='http://127.0.0.1:9999',
-+        auth_header_encrypted=None,
++        adapter='remind_agent',
++        endpoint_url='http://127.0.0.1:9999/bots/link',
++        auth_header_encrypted='enc',
 +        thread_mode='dedicated',
 +    )
 +    monkeypatch.setattr(router_mod.external_agents_db, 'get_external_agent', lambda uid, aid: record)
++    monkeypatch.setattr(
++        router_mod.external_agents_db,
++        'get_decrypted_auth_headers',
++        lambda uid, rec: {'Authorization': 'Bearer test-token'},
++    )
 +
 +    async def _discover(*a, **kw):
 +        return SimpleNamespace(source='manifest')
 +
 +    monkeypatch.setattr(router_mod, 'discover_agent_metadata', _discover)
 +
++    seen_headers: dict[str, str] = {}
++
++    class _FakeClient:
++        async def __aenter__(self):
++            return self
++
++        async def __aexit__(self, *a):
++            return False
++
++        async def post(self, url, json=None, headers=None):
++            seen_headers.update(headers or {})
++            return SimpleNamespace(status_code=200)
++
++    monkeypatch.setattr(router_mod, 'make_safe_async_client', lambda timeout: _FakeClient())
++
 +    res = asyncio.run(router_mod.warm_external_agent_endpoint('agent-warm', uid='uid-1'))
 +    assert res['ok'] is True
 +    assert res['agent_id'] == 'agent-warm'
 +    assert res['manifest_source'] == 'manifest'
++    assert res['bridge_warmed'] is True
++    assert seen_headers.get('Authorization') == 'Bearer test-token'
+diff --git a/backend/utils/external_agents/voice.py b/backend/utils/external_agents/voice.py
+index 3cf89e68a5..e6bf05caaf 100644
+--- a/backend/utils/external_agents/voice.py
++++ b/backend/utils/external_agents/voice.py
+@@ -6,6 +6,7 @@ from dataclasses import dataclass
+ from io import BytesIO
+ import logging
+ import os
++import re
+ from typing import AsyncIterator, Callable, Optional
+ import wave
+ 
+@@ -388,3 +389,122 @@ async def synthesize_external_agent_speech(
+         source='remind_default_voice',
+         voice_id=default_voice,
+     )
++
++
++_ABBREVIATIONS = frozenset(
++    {
++        'dr.',
++        'mr.',
++        'mrs.',
++        'ms.',
++        'prof.',
++        'sr.',
++        'jr.',
++        'st.',
++        'vs.',
++        'etc.',
++        'e.g.',
++        'i.e.',
++        'u.s.',
++    }
++)
++_SENTENCE_ENDING_ABBREVIATIONS = frozenset({'a.m.', 'p.m.'})
++_MD_LINK_RE = re.compile(r'\[([^\]]+)\]\([^)]+\)')
++_MD_URL_RE = re.compile(r'https?://\S+')
++_MD_FENCE_RE = re.compile(r'```[\s\S]*?```')
++_MD_BULLET_RE = re.compile(r'(?m)^\s*(?:[-*•]|\d+\.)\s+')
++_MD_HEADING_RE = re.compile(r'(?m)^\s*#{1,6}\s+')
++_WS_RE = re.compile(r'\s+')
++
++
++def sanitize_for_streaming_tts(text: str) -> str:
++    cleaned = _MD_FENCE_RE.sub(' ', text or '')
++    cleaned = _MD_LINK_RE.sub(r'\1', cleaned)
++    cleaned = _MD_URL_RE.sub('', cleaned)
++    cleaned = _MD_HEADING_RE.sub('', cleaned)
++    cleaned = _MD_BULLET_RE.sub('', cleaned)
++    cleaned = cleaned.replace('**', '').replace('__', '').replace('`', '')
++    cleaned = _WS_RE.sub(' ', cleaned).strip()
++    return cleaned
++
++
++class SentenceStreamSplitter:
++    """Incrementally extracts speakable sentences from streamed LLM deltas so TTS
++    can synthesize chunk 0 while later sentences are still generating."""
++
++    def __init__(self, *, min_chars: int = 24, max_chars: int = 220) -> None:
++        self._buf = ''
++        self._min_chars = max(8, min_chars)
++        self._max_chars = max(60, max_chars)
++
++    def push(self, delta: str) -> list[str]:
++        if not delta:
++            return []
++        self._buf += delta
++        out: list[str] = []
++        while True:
++            cut = self._find_split_index()
++            if cut is None:
++                break
++            chunk = sanitize_for_streaming_tts(self._buf[:cut])
++            self._buf = self._buf[cut:].lstrip()
++            if chunk:
++                out.append(chunk)
++        return out
++
++    def flush(self) -> Optional[str]:
++        chunk = sanitize_for_streaming_tts(self._buf)
++        self._buf = ''
++        return chunk or None
++
++    def _find_split_index(self) -> Optional[int]:
++        buf = self._buf
++        n = len(buf)
++        if n < self._min_chars:
++            return None
++
++        # Paragraph break is always a clean boundary.
++        para = buf.find('\n\n')
++        if para != -1 and para >= self._min_chars:
++            return para + 2
++
++        for idx in range(self._min_chars - 1, n - 1):
++            ch = buf[idx]
++            if ch not in '.!?':
++                continue
++            nxt = buf[idx + 1]
++            # Must be followed by whitespace (or closing quote/paren then whitespace).
++            end_idx = idx + 1
++            if nxt in '"\')]}' and end_idx + 1 < n and buf[end_idx + 1].isspace():
++                end_idx += 1
++            elif not nxt.isspace():
++                continue
++
++            if ch == '.':
++                # Skip decimal numbers like 10.5 or 3.14.
++                if idx > 0 and buf[idx - 1].isdigit() and idx + 1 < n and buf[idx + 1].isdigit():
++                    continue
++                # Skip common abbreviations (Dr., a.m., e.g., etc.).
++                word_start = idx
++                while word_start > 0 and not buf[word_start - 1].isspace():
++                    word_start -= 1
++                token = buf[word_start : idx + 1].lower().lstrip('"\'([')
++                if token in _ABBREVIATIONS or (len(token) == 2 and token[0].isalpha()):
++                    continue
++                if token in _SENTENCE_ENDING_ABBREVIATIONS:
++                    rest = buf[end_idx:].lstrip()
++                    if not rest or not rest[0].isupper():
++                        continue
++
++            return end_idx
++
++        # Force a clause split on very long run-on sentences so audio starts promptly.
++        if n >= self._max_chars:
++            window = buf[: self._max_chars]
++            for sep in ('; ', ': ', ', ', ' — ', ' - ', '\n', ' '):
++                pos = window.rfind(sep)
++                if pos >= self._min_chars:
++                    return pos + len(sep)
++            return self._max_chars
++
++        return None
