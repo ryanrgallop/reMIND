@@ -1,0 +1,539 @@
+diff --git a/app/android/app/src/main/kotlin/com/example/my_project/MainActivity.kt b/app/android/app/src/main/kotlin/com/example/my_project/MainActivity.kt
+index bc7b98debc..7f2c3b05e5 100644
+--- a/app/android/app/src/main/kotlin/com/example/my_project/MainActivity.kt
++++ b/app/android/app/src/main/kotlin/com/example/my_project/MainActivity.kt
+@@ -1,5 +1,6 @@
+ package com.friend.ios
+ 
++import android.app.KeyguardManager
+ import android.content.Intent
+ import android.content.IntentFilter
+ import android.content.Context
+@@ -7,6 +8,7 @@ import android.os.Build
+ import android.os.BatteryManager
+ import android.os.PowerManager
+ import android.os.SystemClock
++import android.view.WindowManager
+ import com.friend.ios.ble.BleHostApiImpl
+ import com.friend.ios.phonecalls.PhoneCallsPlugin
+ import com.friend.ios.ble.OmiBleForegroundService
+@@ -34,6 +36,7 @@ class MainActivity: FlutterActivity() {
+     private val NATIVE_BLE_TRANSCRIPT_CHANNEL = "com.friend.ios/native_ble_transcript"
+     private var bleHostApiImpl: BleHostApiImpl? = null
+     private var deviceCalendarPlugin: DeviceCalendarPlugin? = null
++    private var lockscreenCallActive: Boolean = false
+ 
+     override fun onCreate(savedInstanceState: Bundle?) {
+         super.onCreate(savedInstanceState)
+@@ -46,6 +49,56 @@ class MainActivity: FlutterActivity() {
+         handleIncomingAgentCallIntent(intent)
+     }
+ 
++    override fun onResume() {
++        super.onResume()
++        if (lockscreenCallActive) {
++            val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
++            if (km?.isKeyguardLocked == false) {
++                clearLockscreenWindowFlags()
++            }
++        }
++    }
++
++    private fun setLockscreenWindowFlags() {
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
++            setShowWhenLocked(true)
++            setTurnScreenOn(true)
++        } else {
++            @Suppress("DEPRECATION")
++            window.addFlags(
++                WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
++                    WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON,
++            )
++        }
++        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
++    }
++
++    private fun clearLockscreenWindowFlags() {
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
++            setShowWhenLocked(false)
++            setTurnScreenOn(false)
++        } else {
++            @Suppress("DEPRECATION")
++            window.clearFlags(
++                WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
++                    WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON,
++            )
++        }
++        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
++    }
++
++    private fun endLockscreenCall() {
++        val wasLockscreen = lockscreenCallActive
++        lockscreenCallActive = false
++        clearLockscreenWindowFlags()
++        if (wasLockscreen) {
++            val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
++            if (km?.isKeyguardLocked == true) {
++                moveTaskToBack(true)
++            }
++        }
++    }
++
+     private fun handleIncomingAgentCallIntent(intent: Intent?) {
+         val ringJson = intent?.getStringExtra(com.friend.ios.wear.WearCodecBridge.EXTRA_INCOMING_RING_JSON)
+             ?.trim()
+@@ -54,12 +107,21 @@ class MainActivity: FlutterActivity() {
+         val ringId = intent?.getStringExtra(com.friend.ios.wear.WearCodecBridge.EXTRA_INCOMING_RING_ID)
+             ?.trim()
+             .orEmpty()
++        val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
++        val isLockscreenCall =
++            (intent?.getBooleanExtra(com.friend.ios.wear.WearCodecBridge.EXTRA_LOCKSCREEN_CALL, false) == true) ||
++                (km?.isKeyguardLocked == true)
++        if (isLockscreenCall) {
++            lockscreenCallActive = true
++            setLockscreenWindowFlags()
++        }
+         if (ringId.isNotEmpty()) {
+             com.friend.ios.wear.WearCodecBridge.cancelIncomingPhoneRingNotification(this, ringId)
+         }
+         intent?.removeExtra(com.friend.ios.wear.WearCodecBridge.EXTRA_INCOMING_RING_JSON)
+         intent?.removeExtra(com.friend.ios.wear.WearCodecBridge.EXTRA_INCOMING_RING_ID)
+-        com.friend.ios.wear.WearCompanionPlugin.deliverIncomingRing(ringJson)
++        intent?.removeExtra(com.friend.ios.wear.WearCodecBridge.EXTRA_LOCKSCREEN_CALL)
++        com.friend.ios.wear.WearCompanionPlugin.deliverIncomingRing(ringJson, lockscreenCall = isLockscreenCall)
+     }
+ 
+     override fun configureFlutterEngine(@NonNull flutterEngine: FlutterEngine) {
+@@ -86,7 +148,9 @@ class MainActivity: FlutterActivity() {
+         deviceCalendarPlugin = DeviceCalendarPlugin.register(flutterEngine, this)
+ 
+         // Wear OS companion bridge (reMIND Wear)
+-        com.friend.ios.wear.WearCompanionPlugin.register(flutterEngine, this)
++        com.friend.ios.wear.WearCompanionPlugin.register(flutterEngine, this) {
++            runOnUiThread { endLockscreenCall() }
++        }
+ 
+         // Register Native BLE Pigeon APIs
+         OmiBleManager.initialize(application)
+diff --git a/app/android/app/src/main/kotlin/com/friend/ios/wear/IncomingAgentCallActivity.kt b/app/android/app/src/main/kotlin/com/friend/ios/wear/IncomingAgentCallActivity.kt
+index 694cddd507..774038dbc3 100644
+--- a/app/android/app/src/main/kotlin/com/friend/ios/wear/IncomingAgentCallActivity.kt
++++ b/app/android/app/src/main/kotlin/com/friend/ios/wear/IncomingAgentCallActivity.kt
+@@ -169,7 +169,7 @@ class IncomingAgentCallActivity : Activity() {
+ 
+         if (isLocked) {
+             val lockedHint = TextView(this).apply {
+-                text = "Unlock to answer"
++                text = "Tap Answer to talk"
+                 setTextColor(Color.parseColor("#CBD5E1"))
+                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+                 gravity = Gravity.CENTER
+@@ -322,44 +322,19 @@ class IncomingAgentCallActivity : Activity() {
+         mainHandler.removeCallbacks(timeoutRunnable)
+         stopRinging()
+         WearCodecBridge.cancelIncomingPhoneRingNotification(this, ringId, dismissActivity = false)
+-        Log.i(TAG, "Answer tapped for ring=$ringId")
+-
+         val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && km != null && km.isKeyguardLocked) {
+-            statusBadge?.text = "UNLOCK TO CONNECT"
+-            statusBadge?.setTextColor(Color.parseColor("#22C55E"))
+-            primaryButton?.text = "Connecting..."
+-            km.requestDismissKeyguard(
+-                this,
+-                object : KeyguardManager.KeyguardDismissCallback() {
+-                    override fun onDismissSucceeded() {
+-                        openMainVoiceSheet()
+-                    }
+-
+-                    override fun onDismissCancelled() {
+-                        answering = false
+-                        statusBadge?.text = "TAP ANSWER TO CONNECT"
+-                        primaryButton?.text = "Answer"
+-                    }
+-
+-                    override fun onDismissError() {
+-                        openMainVoiceSheet()
+-                    }
+-                },
+-            )
+-            return
+-        }
+-
+-        openMainVoiceSheet()
++        val fromLockscreen = km?.isKeyguardLocked == true
++        Log.i(TAG, "Answer tapped for ring=$ringId fromLockscreen=$fromLockscreen")
++        openMainVoiceSheet(fromLockscreen = fromLockscreen)
+     }
+ 
+-    private fun openMainVoiceSheet() {
++    private fun openMainVoiceSheet(fromLockscreen: Boolean) {
+         if (finishedCall) return
+         finishedCall = true
+         stopRinging()
+         // Pre-stage the ring in WearCompanionPlugin so even if MainActivity's Intent
+         // races with Activity/FlutterEngine recreation, Flutter always receives it.
+-        WearCompanionPlugin.deliverIncomingRing(ringJson)
++        WearCompanionPlugin.deliverIncomingRing(ringJson, lockscreenCall = fromLockscreen)
+         val launch = Intent(this, com.friend.ios.MainActivity::class.java).apply {
+             addFlags(
+                 Intent.FLAG_ACTIVITY_NEW_TASK or
+@@ -368,6 +343,7 @@ class IncomingAgentCallActivity : Activity() {
+             )
+             putExtra(WearCodecBridge.EXTRA_INCOMING_RING_JSON, ringJson)
+             putExtra(WearCodecBridge.EXTRA_INCOMING_RING_ID, ringId)
++            putExtra(WearCodecBridge.EXTRA_LOCKSCREEN_CALL, fromLockscreen)
+         }
+         startActivity(launch)
+         finish()
+diff --git a/app/android/app/src/main/kotlin/com/friend/ios/wear/WearCodecBridge.kt b/app/android/app/src/main/kotlin/com/friend/ios/wear/WearCodecBridge.kt
+index a4b020f1d7..1a20cb15bb 100644
+--- a/app/android/app/src/main/kotlin/com/friend/ios/wear/WearCodecBridge.kt
++++ b/app/android/app/src/main/kotlin/com/friend/ios/wear/WearCodecBridge.kt
+@@ -53,6 +53,7 @@ object WearCodecBridge {
+     private val INCOMING_CALL_VIBRATION_MS = longArrayOf(0L, 280L, 180L, 280L, 420L, 280L)
+     const val EXTRA_INCOMING_RING_JSON = "com.friend.ios.wear.EXTRA_INCOMING_RING_JSON"
+     const val EXTRA_INCOMING_RING_ID = "com.friend.ios.wear.EXTRA_INCOMING_RING_ID"
++    const val EXTRA_LOCKSCREEN_CALL = "com.friend.ios.wear.EXTRA_LOCKSCREEN_CALL"
+     private const val CALLBACK_POLL_INTERVAL_SECONDS = 4L
+     private const val CALLBACK_POLL_MAX_TICKS = 45
+     private const val MAX_AVATAR_BYTES = 512 * 1024
+@@ -483,6 +484,7 @@ object WearCodecBridge {
+             val messageId = ring.optString("message_id", "").trim()
+             val replyText = ring.optString("reply_text", "").trim()
+             val priority = ring.optString("priority", "normal").trim()
++            val sourceDevice = ring.optString("source_device", "").trim().lowercase()
+ 
+             if (audioUrl.isNotEmpty() || replyText.isNotEmpty()) {
+                 putRingMeta(
+@@ -499,6 +501,47 @@ object WearCodecBridge {
+             if (isRingSeen(seenPrefs, ringId, nowMs)) continue
+ 
+             val isCallLike = reason == "callback_ready" || priority == "urgent"
++            val isWatchOriginated = sourceDevice == "watch"
++            val isPhoneOriginated = sourceDevice == "phone"
++
++            fun dispatchToWatch(nodeId: String): Boolean {
++                val payload = JSONObject()
++                    .put("id", ringId)
++                    .put("agentId", agentId)
++                    .put("agentName", agentName)
++                    .put("reason", reason)
++                    .put("title", title)
++                    .put("message", message)
++                    .put("approvalId", ring.optString("approval_id", ""))
++                    .put("audioUrl", audioUrl)
++                    .put("audioContentType", audioContentType)
++                    .put("chatSessionId", chatSessionId)
++                    .put("messageId", messageId)
++                    .put("replyText", replyText)
++                    .put("priority", priority)
++                    .put("sourceDevice", sourceDevice)
++                    .put("createdAtMs", nowMs)
++                    .toString()
++                    .toByteArray(Charsets.UTF_8)
++                return try {
++                    Tasks.await(msgClient.sendMessage(nodeId, WearBridgeStore.PATH_CODEC_RING, payload), 10, TimeUnit.SECONDS)
++                    Log.i(TAG, "Dispatched Codec ring $ringId (reason=$reason, source=$sourceDevice) to watch node $nodeId")
++                    true
++                } catch (t: Throwable) {
++                    Log.w(TAG, "Failed sending Codec ring $ringId to watch: ${t.message}")
++                    false
++                }
++            }
++
++            if (isWatchOriginated && watchNodeId != null) {
++                stopCallbackPolling(agentId)
++                if (dispatchToWatch(watchNodeId)) {
++                    markRingSeen(seenPrefs, ringId, nowMs)
++                    continue
++                }
++                // Watch delivery failed; fall back to phone so the user still gets the callback.
++            }
++
+             if (isCallLike || reason == "completed_work" || reason == "alert") {
+                 stopCallbackPolling(agentId)
+                 postIncomingPhoneCallNotification(
+@@ -510,7 +553,7 @@ object WearCodecBridge {
+                     title = title,
+                     message = replyText.ifEmpty { message },
+                     isCallLike = isCallLike,
+-                    watchConnected = watchNodeId != null,
++                    watchConnected = watchNodeId != null && !isPhoneOriginated,
+                 )
+             } else if (reason == "approval_pending") {
+                 postCallbackPhoneNotification(
+@@ -522,34 +565,13 @@ object WearCodecBridge {
+                 )
+             }
+ 
+-            if (watchNodeId == null) {
++            if (watchNodeId == null || isPhoneOriginated || isWatchOriginated) {
+                 markRingSeen(seenPrefs, ringId, nowMs)
+                 continue
+             }
+ 
+-            val payload = JSONObject()
+-                .put("id", ringId)
+-                .put("agentId", agentId)
+-                .put("agentName", agentName)
+-                .put("reason", reason)
+-                .put("title", title)
+-                .put("message", message)
+-                .put("approvalId", ring.optString("approval_id", ""))
+-                .put("audioUrl", audioUrl)
+-                .put("audioContentType", audioContentType)
+-                .put("chatSessionId", chatSessionId)
+-                .put("messageId", messageId)
+-                .put("replyText", replyText)
+-                .put("priority", priority)
+-                .put("createdAtMs", nowMs)
+-                .toString()
+-                .toByteArray(Charsets.UTF_8)
+-            try {
+-                Tasks.await(msgClient.sendMessage(watchNodeId, WearBridgeStore.PATH_CODEC_RING, payload), 10, TimeUnit.SECONDS)
+-                Log.i(TAG, "Dispatched Codec ring $ringId (reason=$reason) to watch node $watchNodeId")
++            if (dispatchToWatch(watchNodeId)) {
+                 markRingSeen(seenPrefs, ringId, nowMs)
+-            } catch (t: Throwable) {
+-                Log.w(TAG, "Failed sending Codec ring $ringId to watch: ${t.message}")
+             }
+         }
+     }
+@@ -1066,7 +1088,7 @@ object WearCodecBridge {
+             .addFormDataPart("file", "${meta.turnId}.${meta.ext}", audioFile.asRequestBody(mediaType))
+             .build()
+         val url = "${auth.baseUrl}v1/external-agents/${meta.agentId}/voice-turn" +
+-            "?stream=true&include_audio=true&response_format=mp3"
++            "?stream=true&include_audio=true&response_format=mp3&source_device=watch"
+         val req = Request.Builder()
+             .url(url)
+             .header("Authorization", "Bearer ${auth.accessToken}")
+diff --git a/app/android/app/src/main/kotlin/com/friend/ios/wear/WearCompanionPlugin.kt b/app/android/app/src/main/kotlin/com/friend/ios/wear/WearCompanionPlugin.kt
+index b9f481dd61..8e4e1fe30a 100644
+--- a/app/android/app/src/main/kotlin/com/friend/ios/wear/WearCompanionPlugin.kt
++++ b/app/android/app/src/main/kotlin/com/friend/ios/wear/WearCompanionPlugin.kt
+@@ -14,6 +14,7 @@ import org.json.JSONObject
+ 
+ class WearCompanionPlugin private constructor(
+     private val context: Context,
++    private val onEndLockscreenCall: (() -> Unit)? = null,
+ ) : MethodChannel.MethodCallHandler, EventChannel.StreamHandler {
+ 
+     private val mainHandler = Handler(Looper.getMainLooper())
+@@ -90,6 +91,10 @@ class WearCompanionPlugin private constructor(
+             "consumePendingIncomingRing" -> {
+                 result.success(takePendingIncomingRingJson())
+             }
++            "endLockscreenCall" -> {
++                onEndLockscreenCall?.invoke()
++                result.success(true)
++            }
+             "getBackgroundCallsEnabled" -> {
+                 result.success(WearBridgeStore.isBackgroundCallsEnabled(context))
+             }
+@@ -189,15 +194,20 @@ class WearCompanionPlugin private constructor(
+         @Volatile
+         private var pendingIncomingRingJson: String? = null
+ 
+-        fun deliverIncomingRing(ringJson: String) {
++        fun deliverIncomingRing(ringJson: String, lockscreenCall: Boolean = false) {
+             val trimmed = ringJson.trim()
+             if (trimmed.isEmpty()) return
+-            pendingIncomingRingJson = trimmed
+-            Log.i(TAG, "Staging incoming ring for Flutter delivery")
++            val payload = if (lockscreenCall) {
++                runCatching { JSONObject(trimmed).put("_lockscreen_call", true).toString() }.getOrDefault(trimmed)
++            } else {
++                trimmed
++            }
++            pendingIncomingRingJson = payload
++            Log.i(TAG, "Staging incoming ring for Flutter delivery (lockscreenCall=$lockscreenCall)")
+             WearBridgeStore.emitEvent(
+                 mapOf(
+                     "type" to "incoming_ring",
+-                    "ringJson" to trimmed,
++                    "ringJson" to payload,
+                 ),
+             )
+         }
+@@ -208,8 +218,12 @@ class WearCompanionPlugin private constructor(
+             return current
+         }
+ 
+-        fun register(flutterEngine: FlutterEngine, context: Context): WearCompanionPlugin {
+-            val plugin = WearCompanionPlugin(context.applicationContext)
++        fun register(
++            flutterEngine: FlutterEngine,
++            context: Context,
++            onEndLockscreenCall: (() -> Unit)? = null,
++        ): WearCompanionPlugin {
++            val plugin = WearCompanionPlugin(context.applicationContext, onEndLockscreenCall)
+             val messenger = flutterEngine.dartExecutor.binaryMessenger
+             MethodChannel(messenger, METHOD_CHANNEL).setMethodCallHandler(plugin)
+             EventChannel(messenger, EVENT_CHANNEL).setStreamHandler(plugin)
+diff --git a/app/lib/backend/http/api/external_agents.dart b/app/lib/backend/http/api/external_agents.dart
+index 0d48635710..87c5c50f80 100644
+--- a/app/lib/backend/http/api/external_agents.dart
++++ b/app/lib/backend/http/api/external_agents.dart
+@@ -135,6 +135,7 @@ class ExternalAgentsApi {
+       'stream': 'true',
+       'include_audio': 'true',
+       'response_format': 'mp3',
++      'source_device': 'phone',
+       if (chatSessionId != null && chatSessionId.trim().isNotEmpty) 'chat_session_id': chatSessionId.trim(),
+     };
+     final uri = Uri.parse('$_baseUrl/$encodedId/voice-turn').replace(queryParameters: params);
+diff --git a/app/lib/backend/schema/external_agent.dart b/app/lib/backend/schema/external_agent.dart
+index 3af4bd84a4..b78ba6ea53 100644
+--- a/app/lib/backend/schema/external_agent.dart
++++ b/app/lib/backend/schema/external_agent.dart
+@@ -451,6 +451,8 @@ class ExternalAgentRing {
+     this.chatSessionId,
+     this.messageId,
+     this.replyText,
++    this.sourceDevice,
++    this.lockscreenCall = false,
+   });
+ 
+   final String id;
+@@ -464,6 +466,8 @@ class ExternalAgentRing {
+   final String? chatSessionId;
+   final String? messageId;
+   final String? replyText;
++  final String? sourceDevice;
++  final bool lockscreenCall;
+ 
+   bool get isCallbackReady => reason == 'callback_ready';
+ 
+@@ -480,6 +484,8 @@ class ExternalAgentRing {
+       chatSessionId: _nonEmptyString(json['chat_session_id']),
+       messageId: _nonEmptyString(json['message_id']),
+       replyText: _nonEmptyString(json['reply_text']),
++      sourceDevice: _nonEmptyString(json['source_device']),
++      lockscreenCall: json['_lockscreen_call'] == true,
+     );
+   }
+ }
+diff --git a/app/lib/core/app_shell.dart b/app/lib/core/app_shell.dart
+index 112687c7ca..6a37d6cfcb 100644
+--- a/app/lib/core/app_shell.dart
++++ b/app/lib/core/app_shell.dart
+@@ -109,13 +109,25 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
+           );
+       final navContext = globalNavigatorKey.currentContext ?? context;
+       if (!navContext.mounted) return;
+-      await showExternalAgentVoiceSheet(
+-        navContext,
+-        agent: agent,
+-        messageProvider: context.read<MessageProvider>(),
+-        initialIncomingRing: ring,
+-      );
++      if (ring.lockscreenCall) {
++        await showExternalAgentVoiceFullScreenCall(
++          navContext,
++          agent: agent,
++          messageProvider: context.read<MessageProvider>(),
++          initialIncomingRing: ring,
++        );
++      } else {
++        await showExternalAgentVoiceSheet(
++          navContext,
++          agent: agent,
++          messageProvider: context.read<MessageProvider>(),
++          initialIncomingRing: ring,
++        );
++      }
+     } finally {
++      if (ring.lockscreenCall && mounted) {
++        unawaited(context.read<WearDeviceProvider>().endLockscreenCall());
++      }
+       if (_activeHandledRingId == ring.id) {
+         _activeHandledRingId = null;
+       }
+diff --git a/app/lib/pages/chat/external_agent_voice_sheet.dart b/app/lib/pages/chat/external_agent_voice_sheet.dart
+index b0a8bcf4de..3807aac293 100644
+--- a/app/lib/pages/chat/external_agent_voice_sheet.dart
++++ b/app/lib/pages/chat/external_agent_voice_sheet.dart
+@@ -143,6 +143,36 @@ Future<void> showExternalAgentVoiceSheet(
+   );
+ }
+ 
++/// Opaque full-screen call route used when answering over the lock screen so no
++/// underlying app content (chats, memories, settings) is exposed while locked.
++Future<void> showExternalAgentVoiceFullScreenCall(
++  BuildContext context, {
++  required ExternalAgent agent,
++  MessageProvider? messageProvider,
++  ExternalAgentRing? initialIncomingRing,
++}) async {
++  await Navigator.of(context, rootNavigator: true).push<void>(
++    MaterialPageRoute<void>(
++      fullscreenDialog: true,
++      builder: (_) => Scaffold(
++        backgroundColor: const Color(0xFF0B0F17),
++        body: SafeArea(
++          child: Center(
++            child: SingleChildScrollView(
++              child: ExternalAgentVoiceSheet(
++                agent: agent,
++                messageProvider: messageProvider,
++                initialIncomingRing: initialIncomingRing,
++                autoStartOnOpen: initialIncomingRing == null,
++              ),
++            ),
++          ),
++        ),
++      ),
++    ),
++  );
++}
++
+ class ExternalAgentVoiceSheet extends StatefulWidget {
+   const ExternalAgentVoiceSheet({
+     super.key,
+@@ -290,7 +320,9 @@ class _ExternalAgentVoiceSheetState extends State<ExternalAgentVoiceSheet> {
+     _currentListenWasAutoRearm = fromAutoRearm;
+     _lastTurnDelegated = false;
+     _callActive = _inputMode == PhoneVoiceInputMode.handsFreeVad;
+-    _vad = _inputMode == PhoneVoiceInputMode.handsFreeVad ? PhoneVoiceVadDetector() : null;
++    _vad = _inputMode == PhoneVoiceInputMode.handsFreeVad
++        ? PhoneVoiceVadDetector(noSpeechTimeoutMs: fromAutoRearm ? 12000 : 8000)
++        : null;
+     OmiHaptics.selection();
+ 
+     if (!mounted) return;
+@@ -349,7 +381,11 @@ class _ExternalAgentVoiceSheetState extends State<ExternalAgentVoiceSheet> {
+       if (decision == PhoneVoiceVadDecision.autoSend) {
+         unawaited(_finishListeningAndSend());
+       } else if (decision == PhoneVoiceVadDecision.noSpeechTimeout) {
+-        unawaited(_cancelListening(message: _currentListenWasAutoRearm ? '' : 'No speech detected'));
++        unawaited(
++          _cancelListening(
++            message: _currentListenWasAutoRearm ? 'Listening paused · tap Call to continue' : 'No speech detected',
++          ),
++        );
+       }
+     } else if (mounted) {
+       setState(() {
+diff --git a/app/lib/providers/wear_device_provider.dart b/app/lib/providers/wear_device_provider.dart
+index 4387b1e5ca..5d7f75ac59 100644
+--- a/app/lib/providers/wear_device_provider.dart
++++ b/app/lib/providers/wear_device_provider.dart
+@@ -593,6 +593,15 @@ class WearDeviceProvider extends ChangeNotifier {
+     }
+   }
+ 
++  Future<void> endLockscreenCall() async {
++    if (!isSupported) return;
++    try {
++      await _methodChannel.invokeMethod<bool>('endLockscreenCall');
++    } catch (e) {
++      Logger.debug('[WearDeviceProvider] endLockscreenCall error: $e');
++    }
++  }
++
+   @override
+   void dispose() {
+     _externalAgentsProvider?.removeListener(_onExternalAgentsChanged);

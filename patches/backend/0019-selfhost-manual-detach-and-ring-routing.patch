@@ -1,0 +1,311 @@
+diff --git a/backend/database/approval_queue.py b/backend/database/approval_queue.py
+index 99fcbba88d..72c4d7eade 100644
+--- a/backend/database/approval_queue.py
++++ b/backend/database/approval_queue.py
+@@ -126,6 +126,7 @@ def _doc_to_ring(uid: str, doc_id: str, data: dict[str, Any]) -> AgentRingRecord
+         chat_session_id=data.get('chat_session_id'),
+         message_id=data.get('message_id'),
+         reply_text=data.get('reply_text'),
++        source_device=data.get('source_device') if data.get('source_device') in ('watch', 'phone') else None,
+         priority=data.get('priority', 'normal'),
+         status=data.get('status', 'pending'),
+         created_at=_coerce_datetime(data.get('created_at')),
+@@ -360,6 +361,7 @@ def create_agent_ring(
+     chat_session_id: Optional[str] = None,
+     message_id: Optional[str] = None,
+     reply_text: Optional[str] = None,
++    source_device: Optional[str] = None,
+     priority: AgentRingPriority = 'normal',
+     ttl_seconds: int = DEFAULT_RING_TTL_SECONDS,
+     now: Optional[datetime] = None,
+@@ -388,6 +390,7 @@ def create_agent_ring(
+         ),
+         message_id=message_id.strip()[:120] if isinstance(message_id, str) and message_id.strip() else None,
+         reply_text=reply_text.strip()[:600] if isinstance(reply_text, str) and reply_text.strip() else None,
++        source_device=source_device if source_device in ('watch', 'phone') else None,
+         priority=priority,
+         status='pending',
+         created_at=created_at,
+diff --git a/backend/models/approval_queue.py b/backend/models/approval_queue.py
+index 13512118f1..25e93c09da 100644
+--- a/backend/models/approval_queue.py
++++ b/backend/models/approval_queue.py
+@@ -18,6 +18,7 @@ ApprovalSurface = Literal['watch', 'phone', 'api']
+ AgentRingReason = Literal['completed_work', 'approval_pending', 'alert', 'callback_ready']
+ AgentRingPriority = Literal['normal', 'urgent']
+ AgentRingStatus = Literal['pending', 'acked', 'dismissed', 'expired']
++AgentRingSourceDevice = Literal['watch', 'phone']
+ 
+ DEFAULT_APPROVAL_TTL_SECONDS = 900
+ MIN_APPROVAL_TTL_SECONDS = 30
+@@ -193,6 +194,7 @@ class AgentRingCreate(BaseModel):
+     chat_session_id: Optional[str] = None
+     message_id: Optional[str] = None
+     reply_text: Optional[str] = None
++    source_device: Optional[AgentRingSourceDevice] = None
+     speak: bool = False
+     voice_id: Optional[str] = None
+     response_format: Literal['mp3', 'wav'] = 'mp3'
+@@ -260,6 +262,7 @@ class AgentRingRecord(BaseModel):
+     chat_session_id: Optional[str] = None
+     message_id: Optional[str] = None
+     reply_text: Optional[str] = None
++    source_device: Optional[AgentRingSourceDevice] = None
+     priority: AgentRingPriority = 'normal'
+     status: AgentRingStatus = 'pending'
+     created_at: datetime
+@@ -280,6 +283,7 @@ class AgentRingResponse(BaseModel):
+     chat_session_id: Optional[str] = None
+     message_id: Optional[str] = None
+     reply_text: Optional[str] = None
++    source_device: Optional[AgentRingSourceDevice] = None
+     priority: AgentRingPriority
+     status: AgentRingStatus
+     created_at: datetime
+@@ -301,6 +305,7 @@ class AgentRingResponse(BaseModel):
+             chat_session_id=record.chat_session_id,
+             message_id=record.message_id,
+             reply_text=record.reply_text,
++            source_device=record.source_device,
+             priority=record.priority,
+             status=record.status,
+             created_at=record.created_at,
+diff --git a/backend/routers/external_agents.py b/backend/routers/external_agents.py
+index 7b053f121a..cb55ac57a4 100644
+--- a/backend/routers/external_agents.py
++++ b/backend/routers/external_agents.py
+@@ -971,6 +971,7 @@ async def _finalize_background_voice_job(
+     job_id: str,
+     event_queue: asyncio.Queue[tuple[str, Any]],
+     producer_task: asyncio.Task[Any],
++    source_device: Optional[str] = None,
+     initial_accumulated: Optional[list[str]] = None,
+     initial_final_text: Optional[str] = None,
+     initial_thread_id: Optional[str] = None,
+@@ -1052,6 +1053,7 @@ async def _finalize_background_voice_job(
+                 chat_session_id=ctx.chat_session.id,
+                 message_id=ai_message.id,
+                 reply_text=reply_text[:600],
++                source_device=source_device,
+                 priority='normal',
+                 ttl_seconds=1800,
+             ),
+@@ -1072,6 +1074,7 @@ async def _finalize_background_voice_job(
+                     title=f"{record.name} couldn't finish",
+                     message=err_msg[:400],
+                     chat_session_id=ctx.chat_session.id,
++                    source_device=source_device,
+                     priority='normal',
+                     ttl_seconds=900,
+                 ),
+@@ -1126,6 +1129,7 @@ async def external_agent_voice_turn_endpoint(
+     raw_include_audio: Optional[str] = qp.get('include_audio')
+     raw_frontdesk: Optional[str] = qp.get('frontdesk')
+     raw_detach_seconds: Optional[str] = qp.get('detach_after_seconds')
++    raw_source_device: Optional[str] = qp.get('source_device')
+     encoding: Optional[str] = qp.get('encoding')
+     raw_sample_rate: Optional[str] = qp.get('sample_rate')
+     raw_channels: Optional[str] = qp.get('channels')
+@@ -1163,6 +1167,7 @@ async def external_agent_voice_turn_endpoint(
+         raw_include_audio = _form_str('include_audio', raw_include_audio)
+         raw_frontdesk = _form_str('frontdesk', raw_frontdesk)
+         raw_detach_seconds = _form_str('detach_after_seconds', raw_detach_seconds)
++        raw_source_device = _form_str('source_device', raw_source_device)
+         encoding = _form_str('encoding', encoding)
+         raw_sample_rate = _form_str('sample_rate', raw_sample_rate)
+         raw_channels = _form_str('channels', raw_channels)
+@@ -1195,6 +1200,11 @@ async def external_agent_voice_turn_endpoint(
+     detach_after_seconds = resolve_detach_seconds(
+         _parse_optional_float_param(raw_detach_seconds, minimum=0.0, maximum=120.0, name='detach_after_seconds')
+     )
++    normalized_source = (raw_source_device or '').strip().lower()
++    if normalized_source not in ('watch', 'phone'):
++        device_model = (request.headers.get('x-omi-device-model') or '').strip().lower()
++        normalized_source = 'watch' if 'wear' in device_model else ''
++    resolved_source_device: Optional[str] = normalized_source or None
+     accept_header = request.headers.get('accept', '').lower()
+     wants_stream = _parse_bool_flag(raw_stream, default=('text/event-stream' in accept_header))
+ 
+@@ -1333,6 +1343,7 @@ async def external_agent_voice_turn_endpoint(
+                         job_id=job_id,
+                         event_queue=event_queue,
+                         producer_task=producer_task,
++                        source_device=resolved_source_device,
+                     )
+                 )
+                 result = await _build_delegated_response(
+@@ -1386,6 +1397,7 @@ async def external_agent_voice_turn_endpoint(
+                                     job_id=job_id,
+                                     event_queue=event_queue,
+                                     producer_task=producer_task,
++                                    source_device=resolved_source_device,
+                                     initial_accumulated=accumulated,
+                                     initial_final_text=final_text,
+                                     initial_thread_id=returned_thread_id,
+@@ -1523,6 +1535,7 @@ async def external_agent_voice_turn_endpoint(
+                             job_id=job_id,
+                             event_queue=event_queue,
+                             producer_task=producer_task,
++                            source_device=resolved_source_device,
+                             initial_accumulated=accumulated,
+                             initial_final_text=final_text,
+                             initial_thread_id=returned_thread_id,
+@@ -1550,6 +1563,7 @@ async def external_agent_voice_turn_endpoint(
+                 job_id=job_id,
+                 event_queue=event_queue,
+                 producer_task=producer_task,
++                source_device=resolved_source_device,
+             )
+         )
+         return await _build_delegated_response(
+@@ -1583,6 +1597,7 @@ async def external_agent_voice_turn_endpoint(
+                             job_id=job_id,
+                             event_queue=event_queue_json,
+                             producer_task=producer_task_json,
++                            source_device=resolved_source_device,
+                             initial_accumulated=accumulated_json,
+                             initial_final_text=final_text_json,
+                             initial_thread_id=returned_thread_id_json,
+diff --git a/backend/tests/unit/test_selfhost_manual_detach_and_routing.py b/backend/tests/unit/test_selfhost_manual_detach_and_routing.py
+new file mode 100644
+index 0000000000..ded033d0db
+--- /dev/null
++++ b/backend/tests/unit/test_selfhost_manual_detach_and_routing.py
+@@ -0,0 +1,104 @@
++"""Tests for manual-by-default voice detach and device-aware callback ring routing."""
++
++from __future__ import annotations
++
++import asyncio
++
++from database import approval_queue as approval_queue_db
++from models.approval_queue import AgentRingResponse
++from utils.external_agents.voice_frontdesk import resolve_detach_seconds
++
++
++def test_resolve_detach_seconds_defaults_to_manual_off(monkeypatch):
++    monkeypatch.delenv('EXTERNAL_AGENT_VOICE_DETACH_SECONDS', raising=False)
++    assert resolve_detach_seconds() == 0.0
++    assert resolve_detach_seconds(15.0) == 15.0
++    monkeypatch.setenv('EXTERNAL_AGENT_VOICE_DETACH_SECONDS', '20')
++    assert resolve_detach_seconds() == 20.0
++    assert resolve_detach_seconds(0.0) == 0.0
++
++
++def test_agent_ring_persists_and_serializes_source_device():
++    class _FakeDoc:
++        def __init__(self, store, doc_id):
++            self._store = store
++            self._id = doc_id
++
++        def set(self, data, merge=False):
++            if merge and self._id in self._store:
++                self._store[self._id].update(data)
++            else:
++                self._store[self._id] = dict(data)
++
++    class _FakeCollection:
++        def __init__(self):
++            self.docs = {}
++
++        def document(self, doc_id):
++            return _FakeDoc(self.docs, doc_id)
++
++        def stream(self):
++            for doc_id, data in self.docs.items():
++                yield type('Snap', (), {'id': doc_id, 'to_dict': lambda self, d=data: dict(d)})()
++
++    class _FakeUserDoc:
++        def __init__(self, col):
++            self._col = col
++
++        def collection(self, name):
++            return self._col
++
++    class _FakeUsersCol:
++        def __init__(self, col):
++            self._col = col
++
++        def document(self, uid):
++            return _FakeUserDoc(self._col)
++
++    class _FakeDB:
++        def __init__(self):
++            self.col = _FakeCollection()
++
++        def collection(self, name):
++            return _FakeUsersCol(self.col)
++
++    db = _FakeDB()
++    ring_watch = approval_queue_db.create_agent_ring(
++        'uid-1',
++        agent_id='agent-1',
++        agent_name='Gaia',
++        reason='callback_ready',
++        title='Gaia is ready',
++        message='Done',
++        source_device='watch',
++        firestore_client=db,
++    )
++    ring_phone = approval_queue_db.create_agent_ring(
++        'uid-1',
++        agent_id='agent-1',
++        agent_name='Gaia',
++        reason='callback_ready',
++        title='Gaia is ready',
++        message='Done',
++        source_device='phone',
++        firestore_client=db,
++    )
++    ring_invalid = approval_queue_db.create_agent_ring(
++        'uid-1',
++        agent_id='agent-1',
++        agent_name='Gaia',
++        reason='completed_work',
++        title='Proactive',
++        message='Heads up',
++        source_device='tablet',
++        firestore_client=db,
++    )
++    assert ring_watch.source_device == 'watch'
++    assert ring_phone.source_device == 'phone'
++    assert ring_invalid.source_device is None
++
++    listed = approval_queue_db.list_agent_rings('uid-1', firestore_client=db)
++    by_id = {r.id: AgentRingResponse.from_record(r) for r in listed}
++    assert by_id[ring_watch.id].source_device == 'watch'
++    assert by_id[ring_phone.id].source_device == 'phone'
++    assert by_id[ring_invalid.id].source_device is None
+diff --git a/backend/utils/approval_queue.py b/backend/utils/approval_queue.py
+index 9162010942..af8834f5ba 100644
+--- a/backend/utils/approval_queue.py
++++ b/backend/utils/approval_queue.py
+@@ -220,6 +220,7 @@ def create_and_notify_ring(
+     chat_session_id: Optional[str] = None,
+     message_id: Optional[str] = None,
+     reply_text: Optional[str] = None,
++    source_device: Optional[str] = None,
+     priority: AgentRingPriority = 'normal',
+     ttl_seconds: int = DEFAULT_RING_TTL_SECONDS,
+     firestore_client: Any = None,
+@@ -237,6 +238,7 @@ def create_and_notify_ring(
+         chat_session_id=chat_session_id,
+         message_id=message_id,
+         reply_text=reply_text,
++        source_device=source_device,
+         priority=priority,
+         ttl_seconds=ttl_seconds,
+         firestore_client=firestore_client,
+diff --git a/backend/utils/external_agents/voice_frontdesk.py b/backend/utils/external_agents/voice_frontdesk.py
+index 645ac78f36..dcd059c6e7 100644
+--- a/backend/utils/external_agents/voice_frontdesk.py
++++ b/backend/utils/external_agents/voice_frontdesk.py
+@@ -15,7 +15,7 @@ logger = logging.getLogger(__name__)
+ FrontdeskAction = Literal['live', 'delegate']
+ 
+ DEFAULT_FRONTDESK_TIMEOUT_SECONDS = 4.0
+-DEFAULT_VOICE_DETACH_SECONDS = 6.0
++DEFAULT_VOICE_DETACH_SECONDS = 0.0
+ DEFAULT_DELEGATE_ACK = "Got it — give me a minute to work on that, and I'll call you back when it's ready."
+ DEFAULT_TIMEOUT_DETACH_ACK = "Still checking that for you — I'll ring you as soon as it's ready."
+ 
