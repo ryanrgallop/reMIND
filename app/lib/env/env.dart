@@ -6,8 +6,8 @@ import 'environment_profile.dart';
 
 abstract class Env {
   static const productionApiBaseUrl = 'https://api.omi.me/';
-  static const selfhosted = bool.fromEnvironment('OMI_SELFHOSTED');
-  static const selfhostedAuth = bool.fromEnvironment('OMI_SELFHOST_AUTH', defaultValue: selfhosted);
+  static const selfhosted = true;
+  static const selfhostedAuth = true;
   static const _apiBaseUrlFromDefine = String.fromEnvironment('OMI_API_BASE_URL');
   static const firebaseAuthEmulatorHost = String.fromEnvironment(
     'OMI_FIREBASE_AUTH_EMULATOR_HOST',
