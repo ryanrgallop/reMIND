@@ -65,7 +65,7 @@ RUN mkdir -p "${ANDROID_SDK_ROOT}/cmdline-tools" && \
 COPY app/ /src/omi/app/
 
 WORKDIR /src/omi/app
-RUN flutter pub get
+RUN flutter pub get && flutter gen-l10n
 
 # Android SDK's bundled ninja 1.10.2 sporadically segfaults under QEMU x86_64 emulation;
 # use Ubuntu's distro ninja binary instead.

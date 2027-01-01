@@ -228,6 +228,9 @@ fi
 
 echo "==> Resolving Flutter packages and writing envied bindings"
 flutter pub get --offline || flutter pub get
+if [[ ! -f lib/l10n/app_localizations.dart ]]; then
+  flutter gen-l10n
+fi
 API_URL="$API_URL" python3 - <<'PY'
 import json
 import os
