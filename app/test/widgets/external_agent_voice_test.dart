@@ -461,7 +461,7 @@ void main() {
     // Release chunk 0 -> chunk 1 plays -> AUTO mic re-arms after chunk 1 completes.
     finishChunk0.complete();
     await tester.pump();
-    await tester.pump(const Duration(milliseconds: 250));
+    await tester.pump(const Duration(milliseconds: 400));
 
     expect(playedChunks, [10, 20]);
     expect(find.text('First sentence. Second sentence.'), findsOneWidget);

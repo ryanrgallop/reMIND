@@ -711,11 +711,15 @@ class _ExternalAgentVoiceSheetState extends State<ExternalAgentVoiceSheet> {
         final player = _audioPlayer ??= AudioPlayer();
         try {
           await player.setFilePath(file.path);
+          await player.seek(Duration.zero);
           await player.play();
-        } finally {
+          await Future<void>.delayed(const Duration(milliseconds: 220));
+        } catch (_) {
           try {
             await player.stop();
           } catch (_) {}
+          rethrow;
+        } finally {
           if (await file.exists()) {
             unawaited(file.delete());
           }
@@ -752,7 +756,7 @@ class _ExternalAgentVoiceSheetState extends State<ExternalAgentVoiceSheet> {
       return;
     }
     _rearmTimer?.cancel();
-    _rearmTimer = Timer(const Duration(milliseconds: 150), () {
+    _rearmTimer = Timer(const Duration(milliseconds: 350), () {
       if (mounted &&
           _callActive &&
           _state == _VoiceSessionState.idle &&
@@ -867,11 +871,15 @@ class _ExternalAgentVoiceSheetState extends State<ExternalAgentVoiceSheet> {
         final player = _audioPlayer ??= AudioPlayer();
         try {
           await player.setFilePath(file.path);
+          await player.seek(Duration.zero);
           await player.play();
-        } finally {
+          await Future<void>.delayed(const Duration(milliseconds: 220));
+        } catch (_) {
           try {
             await player.stop();
           } catch (_) {}
+          rethrow;
+        } finally {
           if (await file.exists()) {
             unawaited(file.delete());
           }

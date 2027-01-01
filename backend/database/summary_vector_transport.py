@@ -27,7 +27,22 @@ class SummaryVectorIndex:
                 # 7.3.0 rejects the retired openapi_config constructor keyword.
                 # This is a new private controller, never the shared one.
                 controller._openapi_config = config
-                async with controller.IndexAsyncio(host=self.index._config.host) as client:
+                host = self.index._config.host
+                try:
+                    async_index = controller.IndexAsyncio(host=host)
+                except ValueError:
+                    # Pinecone 7.3.0's check_realistic_host() rejects single-label Docker
+                    # service hostnames (e.g. http://omi-backend:8090) that lack a dot.
+                    from pinecone.db_data import _IndexAsyncio
+                    from pinecone.utils import normalize_host
+
+                    async_index = _IndexAsyncio(
+                        host=normalize_host(host),
+                        api_key=self.index._config.api_key,
+                        openapi_config=config,
+                        source_tag=controller.config.source_tag,
+                    )
+                async with async_index as client:
                     # Pinned 7.3.0 has no public redirect option. This handle is
                     # private to one summary request; redirects must not add IO.
                     transport: Any = client._api_client.rest_client._retry_client
