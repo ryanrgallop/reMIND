@@ -71,10 +71,32 @@ index 13512118f1..25e93c09da 100644
              status=record.status,
              created_at=record.created_at,
 diff --git a/backend/routers/external_agents.py b/backend/routers/external_agents.py
-index 7b053f121a..5f78065679 100644
+index 7b053f121a..005769f3ab 100644
 --- a/backend/routers/external_agents.py
 +++ b/backend/routers/external_agents.py
-@@ -971,6 +971,7 @@ async def _finalize_background_voice_job(
+@@ -959,6 +959,21 @@ def _start_voice_stream_producer(
+     return event_queue, _spawn_background_voice_task(_pump())
+ 
+ 
++async def _watch_client_disconnect(request: Request) -> None:
++    # Starlette's BaseHTTPMiddleware breaks request.is_disconnected() by cancelling its
++    # receive before the task-group checkpoint can deliver http.disconnect. Awaiting
++    # request.receive() directly after the upload is drained observes real disconnects
++    # through BaseHTTPMiddleware.
++    receive = getattr(request, 'receive', None)
++    if callable(receive):
++        while True:
++            msg = await receive()
++            if isinstance(msg, dict) and msg.get('type') == 'http.disconnect':
++                return
++    while not await request.is_disconnected():
++        await asyncio.sleep(0.25)
++
++
+ async def _finalize_background_voice_job(
+     uid: str,
+     record: ExternalAgentRecord,
+@@ -971,6 +986,7 @@ async def _finalize_background_voice_job(
      job_id: str,
      event_queue: asyncio.Queue[tuple[str, Any]],
      producer_task: asyncio.Task[Any],
@@ -82,7 +104,7 @@ index 7b053f121a..5f78065679 100644
      initial_accumulated: Optional[list[str]] = None,
      initial_final_text: Optional[str] = None,
      initial_thread_id: Optional[str] = None,
-@@ -1052,6 +1053,7 @@ async def _finalize_background_voice_job(
+@@ -1052,6 +1068,7 @@ async def _finalize_background_voice_job(
                  chat_session_id=ctx.chat_session.id,
                  message_id=ai_message.id,
                  reply_text=reply_text[:600],
@@ -90,7 +112,7 @@ index 7b053f121a..5f78065679 100644
                  priority='normal',
                  ttl_seconds=1800,
              ),
-@@ -1072,6 +1074,7 @@ async def _finalize_background_voice_job(
+@@ -1072,6 +1089,7 @@ async def _finalize_background_voice_job(
                      title=f"{record.name} couldn't finish",
                      message=err_msg[:400],
                      chat_session_id=ctx.chat_session.id,
@@ -98,7 +120,7 @@ index 7b053f121a..5f78065679 100644
                      priority='normal',
                      ttl_seconds=900,
                  ),
-@@ -1126,6 +1129,7 @@ async def external_agent_voice_turn_endpoint(
+@@ -1126,6 +1144,7 @@ async def external_agent_voice_turn_endpoint(
      raw_include_audio: Optional[str] = qp.get('include_audio')
      raw_frontdesk: Optional[str] = qp.get('frontdesk')
      raw_detach_seconds: Optional[str] = qp.get('detach_after_seconds')
@@ -106,7 +128,7 @@ index 7b053f121a..5f78065679 100644
      encoding: Optional[str] = qp.get('encoding')
      raw_sample_rate: Optional[str] = qp.get('sample_rate')
      raw_channels: Optional[str] = qp.get('channels')
-@@ -1163,6 +1167,7 @@ async def external_agent_voice_turn_endpoint(
+@@ -1163,6 +1182,7 @@ async def external_agent_voice_turn_endpoint(
          raw_include_audio = _form_str('include_audio', raw_include_audio)
          raw_frontdesk = _form_str('frontdesk', raw_frontdesk)
          raw_detach_seconds = _form_str('detach_after_seconds', raw_detach_seconds)
@@ -114,7 +136,7 @@ index 7b053f121a..5f78065679 100644
          encoding = _form_str('encoding', encoding)
          raw_sample_rate = _form_str('sample_rate', raw_sample_rate)
          raw_channels = _form_str('channels', raw_channels)
-@@ -1195,6 +1200,11 @@ async def external_agent_voice_turn_endpoint(
+@@ -1195,6 +1215,11 @@ async def external_agent_voice_turn_endpoint(
      detach_after_seconds = resolve_detach_seconds(
          _parse_optional_float_param(raw_detach_seconds, minimum=0.0, maximum=120.0, name='detach_after_seconds')
      )
@@ -126,7 +148,7 @@ index 7b053f121a..5f78065679 100644
      accept_header = request.headers.get('accept', '').lower()
      wants_stream = _parse_bool_flag(raw_stream, default=('text/event-stream' in accept_header))
  
-@@ -1255,6 +1265,8 @@ async def external_agent_voice_turn_endpoint(
+@@ -1255,6 +1280,8 @@ async def external_agent_voice_turn_endpoint(
              recent_messages=recent_history,
          )
  
@@ -135,7 +157,7 @@ index 7b053f121a..5f78065679 100644
      async def _synthesize_reply_audio(
          reply_text: str,
      ) -> tuple[Optional[str], Optional[str], Optional[str], Optional[str], Optional[str], Optional[str]]:
-@@ -1275,10 +1287,95 @@ async def external_agent_voice_turn_endpoint(
+@@ -1275,10 +1302,95 @@ async def external_agent_voice_turn_endpoint(
              logger.warning('Voice-turn TTS failed for agent=%s uid=%s: %s', record.id, uid, err_msg)
              return None, None, None, None, None, err_msg
  
@@ -231,7 +253,7 @@ index 7b053f121a..5f78065679 100644
      async def _build_delegated_response(
          ack_text: str,
          *,
-@@ -1307,17 +1404,16 @@ async def external_agent_voice_turn_endpoint(
+@@ -1307,17 +1419,16 @@ async def external_agent_voice_turn_endpoint(
  
      if wants_stream:
          async def _voice_turn_sse():
@@ -258,7 +280,7 @@ index 7b053f121a..5f78065679 100644
                  job_id = uuid.uuid4().hex[:16]
                  ack_text = decision.text or DEFAULT_DELEGATE_ACK
                  event_queue, producer_task = _start_voice_stream_producer(uid, ctx, adapter)
-@@ -1333,6 +1429,7 @@ async def external_agent_voice_turn_endpoint(
+@@ -1333,6 +1444,7 @@ async def external_agent_voice_turn_endpoint(
                          job_id=job_id,
                          event_queue=event_queue,
                          producer_task=producer_task,
@@ -266,8 +288,11 @@ index 7b053f121a..5f78065679 100644
                      )
                  )
                  result = await _build_delegated_response(
-@@ -1362,12 +1459,24 @@ async def external_agent_voice_turn_endpoint(
+@@ -1360,15 +1472,36 @@ async def external_agent_voice_turn_endpoint(
+             final_text: Optional[str] = None
+             returned_thread_id: Optional[str] = None
              event_queue, producer_task = _start_voice_stream_producer(uid, ctx, adapter)
++            disconnect_task: asyncio.Task[None] = asyncio.create_task(_watch_client_disconnect(request))
              handed_off = False
              finished_stream = False
 +            delivered_done = False
@@ -278,7 +303,12 @@ index 7b053f121a..5f78065679 100644
              # once text is actively streaming, let the spoken reply finish instead of cutting mid-sentence.
              deadline = (time.monotonic() + detach_after_seconds) if detach_after_seconds > 0 else None
  
++            def _client_disconnected_now() -> bool:
++                return disconnect_task.done() and not disconnect_task.cancelled()
++
              try:
++                if _client_disconnected_now():
++                    raise asyncio.CancelledError()
 +                yield _sse_event(
 +                    'transcript',
 +                    {
@@ -289,9 +319,13 @@ index 7b053f121a..5f78065679 100644
 +                    },
 +                )
                  while True:
++                    if _client_disconnected_now():
++                        raise asyncio.CancelledError()
++                    wait_timeout: Optional[float] = None
                      if deadline is not None:
                          remaining = deadline - time.monotonic()
-@@ -1386,6 +1495,7 @@ async def external_agent_voice_turn_endpoint(
+                         if remaining <= 0:
+@@ -1386,6 +1519,7 @@ async def external_agent_voice_turn_endpoint(
                                      job_id=job_id,
                                      event_queue=event_queue,
                                      producer_task=producer_task,
@@ -299,56 +333,107 @@ index 7b053f121a..5f78065679 100644
                                      initial_accumulated=accumulated,
                                      initial_final_text=final_text,
                                      initial_thread_id=returned_thread_id,
-@@ -1412,11 +1522,18 @@ async def external_agent_voice_turn_endpoint(
+@@ -1411,12 +1545,35 @@ async def external_agent_voice_turn_endpoint(
+                             yield _sse_event('delegated', payload)
                              yield _sse_event('done', payload)
                              return
++                        wait_timeout = remaining
++
++                    queue_task: asyncio.Task[tuple[str, Any]] = asyncio.create_task(event_queue.get())
++                    try:
++                        done, _ = await asyncio.wait(
++                            {queue_task, disconnect_task},
++                            timeout=wait_timeout,
++                            return_when=asyncio.FIRST_COMPLETED,
++                        )
++                    except BaseException:
++                        if not queue_task.done():
++                            queue_task.cancel()
++                            try:
++                                await queue_task
++                            except BaseException:
++                                pass
++                        raise
++
++                    if queue_task not in done:
++                        queue_task.cancel()
                          try:
 -                            kind, payload = await asyncio.wait_for(event_queue.get(), timeout=remaining)
-+                            kind, payload = await asyncio.wait_for(event_queue.get(), timeout=min(remaining, 1.0))
-                         except asyncio.TimeoutError:
-+                            if await request.is_disconnected():
-+                                raise asyncio.CancelledError()
-                             continue
-                     else:
+-                        except asyncio.TimeoutError:
+-                            continue
+-                    else:
 -                        kind, payload = await event_queue.get()
-+                        try:
-+                            kind, payload = await asyncio.wait_for(event_queue.get(), timeout=1.0)
-+                        except asyncio.TimeoutError:
-+                            if await request.is_disconnected():
-+                                raise asyncio.CancelledError()
-+                            continue
++                            await queue_task
++                        except BaseException:
++                            pass
++                        if _client_disconnected_now():
++                            raise asyncio.CancelledError()
++                        continue
++
++                    kind, payload = queue_task.result()
  
                      if kind == 'eof':
                          finished_stream = True
-@@ -1466,6 +1583,10 @@ async def external_agent_voice_turn_endpoint(
+@@ -1427,8 +1584,12 @@ async def external_agent_voice_turn_endpoint(
+ 
+                     event = payload
+                     if event.type == 'status' and event.text:
++                        if _client_disconnected_now():
++                            raise asyncio.CancelledError()
+                         yield _sse_event('status', {'text': event.text})
+                     elif event.type == 'tool':
++                        if _client_disconnected_now():
++                            raise asyncio.CancelledError()
+                         yield _sse_event(
+                             'tool',
+                             {
+@@ -1439,6 +1600,8 @@ async def external_agent_voice_turn_endpoint(
+                         )
+                     elif event.type == 'approval_request':
+                         appr_record = await run_blocking(db_executor, enqueue_turn_approval_event, uid, ctx, event)
++                        if _client_disconnected_now():
++                            raise asyncio.CancelledError()
+                         if appr_record is not None:
+                             yield _sse_event(
+                                 'approval_request',
+@@ -1458,6 +1621,8 @@ async def external_agent_voice_turn_endpoint(
+                         if deadline is not None:
+                             deadline = time.monotonic() + max(30.0, detach_after_seconds * 4.0)
+                         accumulated.append(event.text)
++                        if _client_disconnected_now():
++                            raise asyncio.CancelledError()
+                         yield _sse_event('delta', {'text': event.text})
+                     elif event.type == 'done':
+                         final_text = event.text if event.text is not None else ''.join(accumulated)
+@@ -1466,6 +1631,10 @@ async def external_agent_voice_turn_endpoint(
                  reply_text = final_text if final_text is not None else ''.join(accumulated)
                  if not reply_text.strip():
                      raise ExternalAgentError('External agent returned an empty response.', code='empty_answer')
 +                completed_reply_text = reply_text.strip()
 +
-+                if await request.is_disconnected():
++                if _client_disconnected_now() or await request.is_disconnected():
 +                    raise asyncio.CancelledError()
  
                  ai_message, resolved_thread_id = await run_blocking(
                      db_executor,
-@@ -1475,9 +1596,16 @@ async def external_agent_voice_turn_endpoint(
+@@ -1475,9 +1644,16 @@ async def external_agent_voice_turn_endpoint(
                      reply_text,
                      external_thread_id=returned_thread_id,
                  )
 +                finalized_ai_message = ai_message
-+                if await request.is_disconnected():
++                if _client_disconnected_now() or await request.is_disconnected():
 +                    raise asyncio.CancelledError()
 +
                  audio_url, audio_b64, audio_ct, tts_source, tts_voice, tts_error = await _synthesize_reply_audio(
                      reply_text
                  )
-+                if await request.is_disconnected():
++                if _client_disconnected_now() or await request.is_disconnected():
 +                    raise asyncio.CancelledError()
 +
                  if audio_url is not None:
                      yield _sse_event(
                          'audio',
-@@ -1507,27 +1635,45 @@ async def external_agent_voice_turn_endpoint(
+@@ -1507,30 +1683,76 @@ async def external_agent_voice_turn_endpoint(
                      tts_error=tts_error,
                  )
                  yield _sse_event('done', result.model_dump(mode='json'))
@@ -412,8 +497,39 @@ index 7b053f121a..5f78065679 100644
 +                        )
                  raise
              except Exception as exc:
++                if not handed_off and (_client_disconnected_now() or await request.is_disconnected()):
++                    handed_off = True
++                    err_msg = safe_error_for_chat(exc)
++                    _spawn_background_voice_task(
++                        run_blocking(
++                            db_executor,
++                            lambda: create_and_notify_ring(
++                                uid,
++                                agent_id=record.id,
++                                agent_name=record.name,
++                                reason='alert',
++                                title=f"{record.name} couldn't finish",
++                                message=err_msg[:400],
++                                chat_session_id=ctx.chat_session.id,
++                                source_device=resolved_source_device,
++                                priority='normal',
++                                ttl_seconds=900,
++                            ),
++                        )
++                    )
++                    return
                  yield _sse_event('error', {'error': 'external_agent_error', 'message': safe_error_for_chat(exc)})
-@@ -1550,6 +1696,7 @@ async def external_agent_voice_turn_endpoint(
++            finally:
++                if not disconnect_task.done():
++                    disconnect_task.cancel()
++                    try:
++                        await disconnect_task
++                    except BaseException:
++                        pass
+ 
+         return StreamingResponse(_voice_turn_sse(), media_type='text/event-stream')
+ 
+@@ -1550,6 +1772,7 @@ async def external_agent_voice_turn_endpoint(
                  job_id=job_id,
                  event_queue=event_queue,
                  producer_task=producer_task,
@@ -421,7 +537,7 @@ index 7b053f121a..5f78065679 100644
              )
          )
          return await _build_delegated_response(
-@@ -1583,6 +1730,7 @@ async def external_agent_voice_turn_endpoint(
+@@ -1583,6 +1806,7 @@ async def external_agent_voice_turn_endpoint(
                              job_id=job_id,
                              event_queue=event_queue_json,
                              producer_task=producer_task_json,
@@ -429,12 +545,45 @@ index 7b053f121a..5f78065679 100644
                              initial_accumulated=accumulated_json,
                              initial_final_text=final_text_json,
                              initial_thread_id=returned_thread_id_json,
+diff --git a/backend/utils/approval_queue.py b/backend/utils/approval_queue.py
+index 9162010942..af8834f5ba 100644
+--- a/backend/utils/approval_queue.py
++++ b/backend/utils/approval_queue.py
+@@ -220,6 +220,7 @@ def create_and_notify_ring(
+     chat_session_id: Optional[str] = None,
+     message_id: Optional[str] = None,
+     reply_text: Optional[str] = None,
++    source_device: Optional[str] = None,
+     priority: AgentRingPriority = 'normal',
+     ttl_seconds: int = DEFAULT_RING_TTL_SECONDS,
+     firestore_client: Any = None,
+@@ -237,6 +238,7 @@ def create_and_notify_ring(
+         chat_session_id=chat_session_id,
+         message_id=message_id,
+         reply_text=reply_text,
++        source_device=source_device,
+         priority=priority,
+         ttl_seconds=ttl_seconds,
+         firestore_client=firestore_client,
+diff --git a/backend/utils/external_agents/voice_frontdesk.py b/backend/utils/external_agents/voice_frontdesk.py
+index 645ac78f36..dcd059c6e7 100644
+--- a/backend/utils/external_agents/voice_frontdesk.py
++++ b/backend/utils/external_agents/voice_frontdesk.py
+@@ -15,7 +15,7 @@ logger = logging.getLogger(__name__)
+ FrontdeskAction = Literal['live', 'delegate']
+ 
+ DEFAULT_FRONTDESK_TIMEOUT_SECONDS = 4.0
+-DEFAULT_VOICE_DETACH_SECONDS = 6.0
++DEFAULT_VOICE_DETACH_SECONDS = 0.0
+ DEFAULT_DELEGATE_ACK = "Got it — give me a minute to work on that, and I'll call you back when it's ready."
+ DEFAULT_TIMEOUT_DETACH_ACK = "Still checking that for you — I'll ring you as soon as it's ready."
+ 
 diff --git a/backend/tests/unit/test_selfhost_manual_detach_and_routing.py b/backend/tests/unit/test_selfhost_manual_detach_and_routing.py
 new file mode 100644
-index 0000000000..cba5be24c6
+index 0000000000..c8839f954b
 --- /dev/null
 +++ b/backend/tests/unit/test_selfhost_manual_detach_and_routing.py
-@@ -0,0 +1,301 @@
+@@ -0,0 +1,438 @@
 +"""Tests for manual-by-default voice detach and device-aware callback ring routing."""
 +
 +from __future__ import annotations
@@ -736,36 +885,140 @@ index 0000000000..cba5be24c6
 +    assert kw['audio_url'] == '/v1/external-agents/agent-1/voice-audio/cb2'
 +
 +
-diff --git a/backend/utils/approval_queue.py b/backend/utils/approval_queue.py
-index 9162010942..af8834f5ba 100644
---- a/backend/utils/approval_queue.py
-+++ b/backend/utils/approval_queue.py
-@@ -220,6 +220,7 @@ def create_and_notify_ring(
-     chat_session_id: Optional[str] = None,
-     message_id: Optional[str] = None,
-     reply_text: Optional[str] = None,
-+    source_device: Optional[str] = None,
-     priority: AgentRingPriority = 'normal',
-     ttl_seconds: int = DEFAULT_RING_TTL_SECONDS,
-     firestore_client: Any = None,
-@@ -237,6 +238,7 @@ def create_and_notify_ring(
-         chat_session_id=chat_session_id,
-         message_id=message_id,
-         reply_text=reply_text,
-+        source_device=source_device,
-         priority=priority,
-         ttl_seconds=ttl_seconds,
-         firestore_client=firestore_client,
-diff --git a/backend/utils/external_agents/voice_frontdesk.py b/backend/utils/external_agents/voice_frontdesk.py
-index 645ac78f36..dcd059c6e7 100644
---- a/backend/utils/external_agents/voice_frontdesk.py
-+++ b/backend/utils/external_agents/voice_frontdesk.py
-@@ -15,7 +15,7 @@ logger = logging.getLogger(__name__)
- FrontdeskAction = Literal['live', 'delegate']
- 
- DEFAULT_FRONTDESK_TIMEOUT_SECONDS = 4.0
--DEFAULT_VOICE_DETACH_SECONDS = 6.0
-+DEFAULT_VOICE_DETACH_SECONDS = 0.0
- DEFAULT_DELEGATE_ACK = "Got it — give me a minute to work on that, and I'll call you back when it's ready."
- DEFAULT_TIMEOUT_DETACH_ACK = "Still checking that for you — I'll ring you as soon as it's ready."
- 
++def test_socket_disconnect_behind_base_http_middleware_triggers_callback_ring(monkeypatch):
++    import socket
++    import uvicorn
++    from fastapi import FastAPI
++    from starlette.middleware.base import BaseHTTPMiddleware
++    from types import SimpleNamespace
++    import routers.external_agents as router_mod
++
++    monkeypatch.setenv('EXTERNAL_AGENT_VOICE_DETACH_SECONDS', '0')
++    monkeypatch.setenv('EXTERNAL_AGENT_VOICE_FRONTDESK_ENABLED', 'false')
++
++    record = SimpleNamespace(
++        id='agent-bhm',
++        name='Gaia',
++        adapter='remind',
++        voice_id='v1',
++    )
++    ctx = SimpleNamespace(
++        chat_session=SimpleNamespace(id='sess-bhm'),
++        user_message=SimpleNamespace(id='umsg-bhm'),
++        stored_external_thread_id=None,
++        history=[],
++    )
++
++    monkeypatch.setattr(router_mod.external_agents_db, 'get_external_agent', lambda uid, aid: record)
++    monkeypatch.setattr(router_mod, 'create_external_agent_adapter', lambda *a, **kw: SimpleNamespace())
++
++    async def _fake_discover(*a, **kw):
++        return SimpleNamespace(default_voice=None)
++
++    monkeypatch.setattr(router_mod, 'discover_agent_metadata', _fake_discover)
++    monkeypatch.setattr(router_mod, 'resolve_voice_message_language', lambda uid, lang: 'en')
++    monkeypatch.setattr(router_mod, 'transcribe_pcm_bytes', lambda *a, **kw: ('Check calendar', 'en'))
++    monkeypatch.setattr(router_mod, 'prepare_external_agent_turn', lambda *a, **kw: ctx)
++    monkeypatch.setattr(
++        router_mod,
++        'finalize_external_agent_turn',
++        lambda uid, c, text, external_thread_id=None: (SimpleNamespace(id='aimsg-bhm'), 'thread-bhm'),
++    )
++
++    async def _fake_decode(*a, **kw):
++        return b'\x00' * 3200, 16000, 1
++
++    monkeypatch.setattr(router_mod, '_decode_voice_turn_audio_to_pcm', _fake_decode)
++
++    agent_can_finish = asyncio.Event()
++
++    async def _slow_stream(*a, **kw):
++        await agent_can_finish.wait()
++        yield SimpleNamespace(type='delta', text='Calendar checked in background')
++        yield SimpleNamespace(type='done', text='Calendar checked in background', external_thread_id='thread-bhm')
++
++    monkeypatch.setattr(router_mod, 'stream_external_agent_turn_events', _slow_stream)
++
++    async def _fake_tts(*a, **kw):
++        return SimpleNamespace(audio=b'ID3-bhm', content_type='audio/mpeg', source='kokoro', voice_id='af_bella')
++
++    monkeypatch.setattr(router_mod, 'synthesize_external_agent_speech', _fake_tts)
++    monkeypatch.setattr(router_mod, '_store_voice_audio', lambda *a, **kw: '/v1/external-agents/agent-bhm/voice-audio/bhm1')
++
++    created_rings: list[tuple[str, dict]] = []
++    ring_created_event = asyncio.Event()
++
++    def _capture_ring(uid, **kw):
++        created_rings.append((uid, kw))
++        ring_created_event.set()
++        return SimpleNamespace(id='ring-bhm')
++
++    monkeypatch.setattr(router_mod, 'create_and_notify_ring', _capture_ring)
++
++    app = FastAPI()
++
++    class _DummyBHM(BaseHTTPMiddleware):
++        async def dispatch(self, request, call_next):
++            return await call_next(request)
++
++    app.add_middleware(_DummyBHM)
++    app.add_middleware(_DummyBHM)
++    app.dependency_overrides[router_mod.get_current_user_id] = lambda: 'uid-bhm'
++    app.include_router(router_mod.router)
++
++    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
++    sock.bind(('127.0.0.1', 0))
++    port = sock.getsockname()[1]
++    sock.close()
++
++    async def _run():
++        config = uvicorn.Config(app, host='127.0.0.1', port=port, log_level='warning')
++        server = uvicorn.Server(config)
++        srv_task = asyncio.create_task(server.serve())
++        try:
++            for _ in range(50):
++                if server.started:
++                    break
++                await asyncio.sleep(0.05)
++
++            reader, writer = await asyncio.open_connection('127.0.0.1', port)
++            payload = b'RIFF' + b'\x00' * 100
++            req = (
++                f'POST /v1/external-agents/agent-bhm/voice-turn?stream=true&source_device=watch HTTP/1.1\r\n'
++                f'Host: 127.0.0.1:{port}\r\n'
++                f'Content-Type: audio/wav\r\n'
++                f'Accept: text/event-stream\r\n'
++                f'Content-Length: {len(payload)}\r\n\r\n'
++            ).encode() + payload
++            writer.write(req)
++            await writer.drain()
++
++            buf = b''
++            while b'event: transcript' not in buf:
++                chunk = await asyncio.wait_for(reader.read(4096), timeout=3.0)
++                assert chunk, 'stream closed before transcript event'
++                buf += chunk
++
++            # Client taps RING ME -> closes socket while agent is still thinking.
++            writer.close()
++            await writer.wait_closed()
++            await asyncio.sleep(0.2)
++
++            # Now let the slow agent finish in the background.
++            agent_can_finish.set()
++            await asyncio.wait_for(ring_created_event.wait(), timeout=3.0)
++        finally:
++            server.should_exit = True
++            await srv_task
++
++    asyncio.run(_run())
++    assert len(created_rings) == 1
++    uid, kw = created_rings[0]
++    assert uid == 'uid-bhm'
++    assert kw['reason'] == 'callback_ready'
++    assert kw['source_device'] == 'watch'
++    assert kw['reply_text'] == 'Calendar checked in background'
++    assert kw['audio_url'] == '/v1/external-agents/agent-bhm/voice-audio/bhm1'
++
++
++
