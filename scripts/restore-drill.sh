@@ -177,7 +177,7 @@ import audio_synth  # noqa: E402
 
 BACKEND_URL = "http://omi-backend:8080"
 TTS_URL = "http://speech:8080"
-QDRANT_URL = "http://qdrant:6333"
+PINECONE_URL = "http://omi-backend:8090"
 TYPESENSE_URL = "http://typesense:8108"
 LLM_SHIM_URL = "http://omi-backend:8085"
 PINECONE_INDEX = os.getenv("PINECONE_INDEX_NAME", "omi-local")
@@ -201,16 +201,16 @@ def _trigger_memory_maintenance(uid: str) -> None:
     sched_mod.run_memory_maintenance_once([uid])
 
 
-def _qdrant_uid_count(uid: str) -> int:
+def _vector_uid_count(uid: str) -> int:
     r = httpx.post(
-        f"{QDRANT_URL}/collections/{PINECONE_INDEX}/points/count",
-        json={"exact": True, "filter": {"must": [{"key": "md.uid", "match": {"value": uid}}]}},
+        f"{PINECONE_URL}/describe_index_stats",
+        json={"filter": {"uid": {"$eq": uid}}},
         timeout=30.0,
     )
     if r.status_code == 404:
         return 0
     r.raise_for_status()
-    return int((r.json().get("result") or {}).get("count") or 0)
+    return int(r.json().get("totalVectorCount") or 0)
 
 
 def _poll_conversation(client: httpx.Client, headers: Dict[str, str], cid: str, timeout_s: float = 180.0) -> Dict[str, Any]:
@@ -345,11 +345,11 @@ def cmd_seed(args: argparse.Namespace) -> None:
         q_count = 0
         while time.monotonic() < deadline:
             _trigger_memory_maintenance(uid)
-            q_count = _qdrant_uid_count(uid)
+            q_count = _vector_uid_count(uid)
             if q_count >= len(facts):
                 break
             time.sleep(2.0)
-        assert q_count >= len(facts), f"Expected >= {len(facts)} Qdrant vectors, got {q_count}"
+        assert q_count >= len(facts), f"Expected >= {len(facts)} pgvector embeddings, got {q_count}"
 
         # 4. Upload a real document to llm-shim Files API (exercises llm_shim_files volume)
         doc_bytes = b"Restore drill engineering handbook: verify every byte after clean-volume recovery.\n"
@@ -380,24 +380,41 @@ def cmd_seed(args: argparse.Namespace) -> None:
     )
 
 
-def _scroll_all_qdrant_points(collection: str) -> List[Dict[str, Any]]:
-    points: List[Dict[str, Any]] = []
-    offset: Any = None
-    while True:
-        body: Dict[str, Any] = {"limit": 256, "with_payload": True, "with_vector": True}
-        if offset is not None:
-            body["offset"] = offset
-        r = httpx.post(f"{QDRANT_URL}/collections/{collection}/points/scroll", json=body, timeout=60.0)
-        r.raise_for_status()
-        res = r.json().get("result") or {}
-        batch = res.get("points") or []
-        for p in batch:
-            points.append({"id": p["id"], "payload": p.get("payload"), "vector": p.get("vector")})
-        offset = res.get("next_page_offset")
-        if offset is None or not batch:
-            break
-    points.sort(key=lambda x: str(x["id"]))
-    return points
+def _dump_all_vectors() -> Tuple[Dict[str, List[Dict[str, Any]]], int]:
+    r_stats = httpx.post(f"{PINECONE_URL}/describe_index_stats", json={}, timeout=30.0)
+    r_stats.raise_for_status()
+    namespaces = sorted((r_stats.json().get("namespaces") or {}).keys())
+    dump: Dict[str, List[Dict[str, Any]]] = {}
+    total = 0
+    for ns in namespaces:
+        ids: List[str] = []
+        token = ""
+        while True:
+            params: Dict[str, Any] = {"namespace": ns, "limit": 200}
+            if token:
+                params["paginationToken"] = token
+            rl = httpx.get(f"{PINECONE_URL}/vectors/list", params=params, timeout=30.0)
+            rl.raise_for_status()
+            body = rl.json()
+            ids.extend(v["id"] for v in (body.get("vectors") or []) if v.get("id"))
+            token = ((body.get("pagination") or {}).get("next")) or ""
+            if not token:
+                break
+        pts: List[Dict[str, Any]] = []
+        for i in range(0, len(ids), 100):
+            batch = ids[i : i + 100]
+            rf = httpx.get(
+                f"{PINECONE_URL}/vectors/fetch",
+                params=[("namespace", ns), *[("ids", vid) for vid in batch]],
+                timeout=30.0,
+            )
+            rf.raise_for_status()
+            for vid, rec in sorted((rf.json().get("vectors") or {}).items()):
+                pts.append({"id": vid, "metadata": rec.get("metadata"), "values": rec.get("values")})
+        pts.sort(key=lambda x: str(x["id"]))
+        dump[ns] = pts
+        total += len(pts)
+    return dump, total
 
 
 def _snapshot_storage_files(root: Path) -> Dict[str, Dict[str, Any]]:
@@ -473,17 +490,9 @@ def cmd_snapshot(args: argparse.Namespace) -> None:
             f"Speech profile missing: {r_sp.status_code} {r_sp.text[:200]}"
         )
 
-    # Direct Qdrant full collection + vector + payload dump
-    r_qcols = httpx.get(f"{QDRANT_URL}/collections", timeout=30.0)
-    r_qcols.raise_for_status()
-    q_names = sorted(c["name"] for c in (r_qcols.json().get("result") or {}).get("collections") or [])
-    qdrant_dump: Dict[str, List[Dict[str, Any]]] = {}
-    qdrant_point_count = 0
-    for name in q_names:
-        pts = _scroll_all_qdrant_points(name)
-        qdrant_dump[name] = pts
-        qdrant_point_count += len(pts)
-    assert qdrant_point_count >= 2, f"Expected >= 2 Qdrant points, got {qdrant_point_count}"
+    # Direct pgvector full namespace + vector + metadata dump
+    vector_dump, vector_point_count = _dump_all_vectors()
+    assert vector_point_count >= 2, f"Expected >= 2 pgvector embeddings, got {vector_point_count}"
 
     # Direct Typesense full collections + exported documents dump
     ts_headers = {"X-TYPESENSE-API-KEY": TYPESENSE_API_KEY}
@@ -523,9 +532,9 @@ def cmd_snapshot(args: argparse.Namespace) -> None:
         "memories_sha256": _sha256_json(mems),
         "memories_ids": [m["id"] for m in mems],
         "search_hit_ids": search_hit_ids,
-        "qdrant_collections": q_names,
-        "qdrant_points_count": qdrant_point_count,
-        "qdrant_sha256": _sha256_json(qdrant_dump),
+        "vector_namespaces": sorted(vector_dump.keys()),
+        "vector_points_count": vector_point_count,
+        "vector_sha256": _sha256_json(vector_dump),
         "typesense_collections": sorted(ts_dump.keys()),
         "typesense_docs_count": ts_doc_count,
         "typesense_sha256": _sha256_json(ts_dump),
@@ -578,7 +587,7 @@ run_in_stack() {
     -e TYPESENSE_HOST_PORT=8108 \
     -e TYPESENSE_PROTOCOL=http \
     -e PINECONE_API_KEY=local \
-    -e PINECONE_CONTROLLER_HOST=http://pinecone-qdrant:8090 \
+    -e PINECONE_CONTROLLER_HOST=http://omi-backend:8090 \
     -e OPENAI_BASE_URL=http://omi-backend:8085/v1 \
     -e OPENAI_API_KEY=local \
     -e OMI_LLM_GATEWAY_URL=http://omi-backend:8085 \
@@ -667,8 +676,8 @@ checks = [
     ("conversations_sha256", before["conversations_sha256"], after["conversations_sha256"]),
     ("memories_count", before["memories_count"], after["memories_count"]),
     ("memories_sha256", before["memories_sha256"], after["memories_sha256"]),
-    ("qdrant_points_count", before["qdrant_points_count"], after["qdrant_points_count"]),
-    ("qdrant_sha256", before["qdrant_sha256"], after["qdrant_sha256"]),
+    ("vector_points_count", before["vector_points_count"], after["vector_points_count"]),
+    ("vector_sha256", before["vector_sha256"], after["vector_sha256"]),
     ("typesense_docs_count", before["typesense_docs_count"], after["typesense_docs_count"]),
     ("typesense_sha256", before["typesense_sha256"], after["typesense_sha256"]),
     ("search_hit_ids", before["search_hit_ids"], after["search_hit_ids"]),
@@ -696,7 +705,7 @@ if failures:
 print(
     f"\nRESTORE DRILL PASSED ({len(checks)}/{len(checks)} checks identical byte-for-byte: "
     f"{after['conversations_count']} conversation(s), {after['memories_count']} memories, "
-    f"{after['qdrant_points_count']} Qdrant vectors, {after['typesense_docs_count']} Typesense docs, "
+    f"{after['vector_points_count']} pgvector embeddings, {after['typesense_docs_count']} Typesense docs, "
     f"{after['storage_files_count']} storage/audio files, 1 uploaded chat file, Redis RDB->AOF)."
 )
 PY

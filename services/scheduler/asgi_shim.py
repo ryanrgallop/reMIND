@@ -36,13 +36,7 @@ import selfhost_dream  # noqa: E402
 
 selfhost_dream.install_backend_hooks()
 
-from main import app  # noqa: E402,F401
-
-if os.getenv("OMI_EMBED_PUSHER", "true").strip().lower() not in {"0", "false", "no", "off"}:
-    from routers import pusher as _pusher_router  # noqa: E402
-
-    app.include_router(_pusher_router.router)
-
+_llm_shim_server = None
 if os.getenv("OMI_EMBED_LLM_SHIM", "false").strip().lower() in {"1", "true", "on", "yes"}:
     import sys  # noqa: E402
     import threading  # noqa: E402
@@ -53,21 +47,42 @@ if os.getenv("OMI_EMBED_LLM_SHIM", "false").strip().lower() in {"1", "true", "on
     from app.config import Config as _ShimConfig  # noqa: E402
     from app.shim import create_server as _create_llm_shim_server  # noqa: E402
 
-    _llm_shim_server = None
+    _llm_shim_server = _create_llm_shim_server(_ShimConfig.from_env())
+    threading.Thread(target=_llm_shim_server.serve_forever, name="embedded-llm-shim", daemon=True).start()
 
-    @app.on_event("startup")  # type: ignore[reportDeprecated]
-    async def _start_embedded_llm_shim() -> None:
-        global _llm_shim_server
-        cfg = _ShimConfig.from_env()
-        srv = _create_llm_shim_server(cfg)
-        _llm_shim_server = srv
-        threading.Thread(target=srv.serve_forever, name="embedded-llm-shim", daemon=True).start()
+_pgvector_server = None
+if os.getenv("OMI_EMBED_PGVECTOR", "false").strip().lower() in {"1", "true", "on", "yes"}:
+    import threading  # noqa: E402
+    import pgvector_pinecone as _pgvector_pinecone  # noqa: E402
+
+    _pgvector_server = _pgvector_pinecone.create_server()
+    threading.Thread(target=_pgvector_server.serve_forever, name="embedded-pgvector", daemon=True).start()
+
+from main import app  # noqa: E402,F401
+
+if os.getenv("OMI_EMBED_PUSHER", "true").strip().lower() not in {"0", "false", "no", "off"}:
+    from routers import pusher as _pusher_router  # noqa: E402
+
+    app.include_router(_pusher_router.router)
+
+if _llm_shim_server is not None:
 
     @app.on_event("shutdown")  # type: ignore[reportDeprecated]
     async def _stop_embedded_llm_shim() -> None:
         global _llm_shim_server
         srv = _llm_shim_server
         _llm_shim_server = None
+        if srv is not None:
+            srv.shutdown()
+            srv.server_close()
+
+if _pgvector_server is not None:
+
+    @app.on_event("shutdown")  # type: ignore[reportDeprecated]
+    async def _stop_embedded_pgvector() -> None:
+        global _pgvector_server
+        srv = _pgvector_server
+        _pgvector_server = None
         if srv is not None:
             srv.shutdown()
             srv.server_close()

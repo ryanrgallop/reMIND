@@ -25,7 +25,7 @@ x-omi-common-env: &omi-common-env
   TYPESENSE_API_KEY: ${TYPESENSE_API_KEY:-change-me-typesense-key}
   PINECONE_API_KEY: local
   PINECONE_INDEX_NAME: ${PINECONE_INDEX_NAME:-omi-local}
-  PINECONE_CONTROLLER_HOST: http://pinecone-qdrant:8090
+  PINECONE_CONTROLLER_HOST: http://omi-backend:8090
   OPENAI_BASE_URL: http://omi-backend:8085/v1
   OPENAI_API_KEY: ${LLM_API_KEY:-local}
   OMI_LLM_GATEWAY_URL: http://omi-backend:8085
@@ -146,7 +146,10 @@ x-omi-common-env: &omi-common-env
 
 services:
   postgres:
-    image: postgres:16-alpine
+    build:
+      context: ./services/postgres
+      network: host
+    image: omi-selfhost-postgres:local
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-omi}
@@ -222,59 +225,6 @@ services:
       timeout: 3s
       start_period: 10s
       retries: 20
-
-  qdrant:
-    image: qdrant/qdrant:v1.13.4
-    restart: unless-stopped
-    ulimits:
-      nofile:
-        soft: 65536
-        hard: 65536
-    environment:
-      QDRANT__TELEMETRY_DISABLED: "true"
-    volumes:
-      - qdrant_data:/qdrant/storage
-    healthcheck:
-      test:
-        [
-          "CMD",
-          "bash",
-          "-c",
-          "exec 3<>/dev/tcp/127.0.0.1/6333 && printf 'GET /readyz HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n' >&3 && grep -q '200 OK' <&3",
-        ]
-      interval: 5s
-      timeout: 3s
-      start_period: 10s
-      retries: 20
-
-  pinecone-qdrant:
-    build:
-      context: ./services/pinecone-qdrant
-      network: host
-    image: omi-selfhost-pinecone-qdrant:local
-    restart: unless-stopped
-    environment:
-      PINECONE_HOST: 0.0.0.0
-      PINECONE_PORT: "8090"
-      QDRANT_URL: http://qdrant:6333
-      EMBED_DIMS: ${EMBED_DIMS:-768}
-      PINECONE_INDEX_NAME: ${PINECONE_INDEX_NAME:-omi-local}
-      PINECONE_PUBLIC_URL: http://pinecone-qdrant:8090
-    depends_on:
-      qdrant:
-        condition: service_healthy
-    healthcheck:
-      test:
-        [
-          "CMD",
-          "python3",
-          "-c",
-          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/health', timeout=2)",
-        ]
-      interval: 5s
-      timeout: 3s
-      start_period: 5s
-      retries: 12
 
   speech:
     build:
@@ -360,6 +310,11 @@ services:
       OMI_EMBED_PUSHER: "true"
       OMI_EMBED_SCHEDULER: "true"
       OMI_EMBED_LLM_SHIM: "true"
+      OMI_EMBED_PGVECTOR: "true"
+      PGVECTOR_DSN: postgres://${POSTGRES_USER:-omi}:${POSTGRES_PASSWORD:-change-me-postgres-password}@postgres:5432/${POSTGRES_DB:-omi}?sslmode=disable
+      PINECONE_HOST: 0.0.0.0
+      PINECONE_PORT: "8090"
+      PINECONE_PUBLIC_URL: http://omi-backend:8090
       SHIM_HOST: 0.0.0.0
       SHIM_PORT: "8085"
       LLM_BASE_URL: ${LLM_BASE_URL:-http://host.docker.internal:11434/v1}
@@ -406,18 +361,18 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on:
+      postgres:
+        condition: service_healthy
       kor:
         condition: service_healthy
       redis:
         condition: service_healthy
       typesense:
         condition: service_healthy
-      pinecone-qdrant:
-        condition: service_healthy
       speech:
         condition: service_healthy
     healthcheck:
-      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/v1/health >/dev/null && curl -fsS http://127.0.0.1:8085/health >/dev/null || exit 1"]
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/v1/health >/dev/null && curl -fsS http://127.0.0.1:8085/health >/dev/null && curl -fsS http://127.0.0.1:8090/health >/dev/null || exit 1"]
       interval: 5s
       timeout: 3s
       start_period: 30s
@@ -469,7 +424,6 @@ volumes:
   postgres_data:
   redis_data:
   typesense_data:
-  qdrant_data:
   llm_shim_files:
   kokoro_cache:
   speech_hf_cache:

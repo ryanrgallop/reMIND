@@ -6,14 +6,13 @@ Technical reference for the `reMIND` service topology, internal contracts, stora
 
 ```mermaid
 flowchart TD
-  Client["Client / Mobile App"] -->|"HTTP & WS :8000"| Backend["omi-backend (API + pusher + finalizer + scheduler + llm-shim :8085)"]
+  Client["Client / Mobile App"] -->|"HTTP & WS :8000"| Backend["omi-backend (API + pusher + finalizer + scheduler + llm-shim :8085 + pgvector :8090)"]
 
   Backend -->|"gRPC :6565"| Kor["kor"]
-  Kor -->|"pgx / SQL :5432"| Postgres["postgres:16"]
+  Kor -->|"pgx / SQL :5432"| Postgres["postgres:16 + pgvector"]
+  Backend -->|"pgvector SQL :5432"| Postgres
   Backend -->|":6379"| Redis["redis:7"]
   Backend -->|"HTTP :8108"| Typesense["typesense:27.1"]
-  Backend -->|"HTTP :8090"| PineconeQdrant["pinecone-qdrant"]
-  PineconeQdrant -->|"HTTP :6333"| Qdrant["qdrant:v1.13.4"]
 
   Backend -->|"OpenAI /v1"| UpstreamLLM["BYO Chat & Embeddings API"]
 
@@ -22,9 +21,9 @@ flowchart TD
 
 ## Service Contracts
 
-- **`omi-backend` (`omi-selfhost-runtime:local`):** Unified backend runtime launched via `/opt/scheduler/entrypoint.py` (which fixes `/data/omi-state` and `/data/files` ownership and drops privileges to uid/gid `10001` before `exec`ing `uvicorn asgi_shim:app`). Serves REST APIs, native authentication (`/v1/auth/*`), authenticated local object storage (`/_local/storage`), the live audio pusher WebSocket (`/v1/trigger/listen`), loopback Cloud Tasks queues (`sync-jobs`, `conversation-finalization`, `audio-merge`), Typesense/Kor startup bootstrap, embedded periodic scheduler loops, and the embedded `llm-shim` OpenAI/embeddings + `/v1/files` document extraction adapter on `:8085`. See [services/scheduler/README.md](../services/scheduler/README.md) and [services/llm-shim/README.md](../services/llm-shim/README.md).
+- **`omi-backend` (`omi-selfhost-runtime:local`):** Unified backend runtime launched via `/opt/scheduler/entrypoint.py` (which fixes `/data/omi-state` and `/data/files` ownership and drops privileges to uid/gid `10001` before `exec`ing `uvicorn asgi_shim:app`). Serves REST APIs, native authentication (`/v1/auth/*`), authenticated local object storage (`/_local/storage`), the live audio pusher WebSocket (`/v1/trigger/listen`), loopback Cloud Tasks queues (`sync-jobs`, `conversation-finalization`, `audio-merge`), Typesense/Kor startup bootstrap, embedded periodic scheduler loops, the embedded `llm-shim` OpenAI/embeddings + `/v1/files` document extraction adapter (`:8085`), and the embedded Pinecone-compatible `pgvector` adapter (`:8090`). See [services/scheduler/README.md](../services/scheduler/README.md) and [services/llm-shim/README.md](../services/llm-shim/README.md).
+- **`postgres` (`omi-selfhost-postgres:local`):** PostgreSQL 16 Alpine with `pgvector v0.8.0` compiled in-place, storing Kor documents, native auth, and vector embeddings (`omi_vectors`).
 - **`kor` (`omi-selfhost-kor:local`):** Firestore gRPC wire server backed by PostgreSQL 16 (`omelas-tech/kor`), applying and backfilling composite indexes from `services/kor/firestore.indexes.json` on startup (`KOR_APPLY_INDEXES=true`).
-- **`pinecone-qdrant` (`omi-selfhost-pinecone-qdrant:local`):** Implements Pinecone `2025-04` control-plane and data-plane endpoints over Qdrant, preserving namespace isolation and metadata filtering. See [services/pinecone-qdrant/README.md](../services/pinecone-qdrant/README.md).
 - **`speech` (`omi-selfhost-speech:local`):** Provides STT (`/v1/transcribe`, `/v2/transcribe`, `/v1/audio/transcriptions`, `WS /v3/stream`), WeSpeaker speaker embedding and AHC diarization (`/v2/embedding`), Whisper-base language gating (`/v2/language`), and Gemini SSE / OpenAI `/v1/audio/speech` TTS (`TTS_ENABLED=true`, backed by local `kokoro-onnx` or external `/v1/audio/speech`). See [services/speech/README.md](../services/speech/README.md) and [services/tts-kokoro/README.md](../services/tts-kokoro/README.md).
 
 ## Shared Local Storage

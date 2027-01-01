@@ -66,14 +66,13 @@ Self-hosted personal memory backend, Android client (**reMIND**), and Wear OS wa
 flowchart LR
   Watch["Wear OS Watch (wear/)"] -->|"Bluetooth DataLayer"| Mobile["reMIND Android APK (mobile/)"]
   Pendant["Omi BLE Pendant"] -->|"BLE Audio"| Mobile
-  Mobile -->|"HTTP / WebSocket :8000"| Backend["omi-backend (:8080 API + pusher + finalizer + scheduler, :8085 llm-shim)"]
+  Mobile -->|"HTTP / WebSocket :8000"| Backend["omi-backend (:8080 API + pusher + finalizer + scheduler, :8085 llm-shim, :8090 pgvector)"]
 
   Backend --> Kor["kor (:6565, Firestore wire)"]
-  Kor --> Postgres["postgres:16 (:5432)"]
+  Kor --> Postgres["postgres:16 + pgvector (:5432)"]
+  Backend --> Postgres
   Backend --> Redis["redis:7 (:6379)"]
   Backend --> Typesense["typesense:27.1 (:8108)"]
-  Backend --> PineconeQdrant["pinecone-qdrant (:8090)"]
-  PineconeQdrant --> Qdrant["qdrant:v1.13.4 (:6333)"]
 
   Backend -->|"OpenAI /v1 chat & embeddings"| BYOLLM["BYO LLM (Ollama / vLLM / OpenRouter / MLX)"]
 
@@ -87,13 +86,11 @@ For service-by-service contracts, data flows, storage layout, and patch details,
 
 | Service | Internal Port | Host Port | Role |
 | --- | --- | --- | --- |
-| `omi-backend` | `8080`, `8085` | `127.0.0.1:8000` | Unified FastAPI API, native auth (`/v1/auth/*`), local blob storage (`/_local/storage`), live audio pusher (`/v1/trigger/listen`), loopback finalizer/sync/audio-merge queues, embedded scheduler loops, and embedded OpenAI/files `llm-shim` (`:8085`) |
+| `omi-backend` | `8080`, `8085`, `8090` | `127.0.0.1:8000` | Unified FastAPI API, native auth (`/v1/auth/*`), local blob storage (`/_local/storage`), live audio pusher (`/v1/trigger/listen`), loopback finalizer/sync/audio-merge queues, embedded scheduler loops, embedded `llm-shim` (`:8085`), and embedded Pinecone-compatible `pgvector` adapter (`:8090`) |
 | `kor` | `6565` | - | Firestore gRPC wire server backed by PostgreSQL with idempotent index bootstrap |
-| `postgres` | `5432` | - | PostgreSQL 16 storage for Kor documents and native auth |
+| `postgres` | `5432` | - | PostgreSQL 16 (`pgvector`) storage for Kor documents, native auth, and vector embeddings |
 | `redis` | `6379` | - | Session state, sync jobs, and locks |
 | `typesense` | `8108` | - | Full-text conversation search |
-| `pinecone-qdrant` | `8090` | - | Pinecone REST adapter backed by Qdrant |
-| `qdrant` | `6333` | - | Vector storage for memory embeddings |
 | `speech` | `8080` | - | Local or external STT, WeSpeaker speaker embeddings/diarization, Whisper LID, and bundled Kokoro ONNX / external TTS |
 | `desktop-backend` | `8080` | `127.0.0.1:8001` | Optional (`--profile desktop`) FastAPI companion for desktop clients ([docs/DESKTOP.md](docs/DESKTOP.md)) |
 

@@ -6,8 +6,7 @@ Backup, restore, restore-drill, and upgrade procedures for `omi-selfhost`.
 
 | Compose volume | Mounted at | Contents | Included in backup |
 | --- | --- | --- | --- |
-| `postgres_data` | `postgres:/var/lib/postgresql/data` | Kor/Firestore documents (users, auth accounts, conversations, transcripts, memories, tasks, daily summaries) and composite indexes | Yes (`pg_dump -Fc`) |
-| `qdrant_data` | `qdrant:/qdrant/storage` | Vector embeddings and payloads (`omi-local` or `PINECONE_INDEX_NAME`) | Yes (Qdrant snapshot API) |
+| `postgres_data` | `postgres:/var/lib/postgresql/data` | Kor/Firestore documents (users, auth accounts, conversations, transcripts, memories, tasks, daily summaries), composite indexes, and `pgvector` embeddings (`omi_vectors`) | Yes (`pg_dump -Fc`) |
 | `typesense_data` | `typesense:/data` | Conversation full-text search collections | Yes (Typesense snapshot API) |
 | `redis_data` | `redis:/data` | Sync jobs, locks, session state | Yes (RDB snapshot, restored to AOF) |
 | `omi_state` | `omi-backend` at `/data/omi-state` | Local audio buckets (`storage/`), speech profiles, offline sync payloads, scheduler state | Yes (`tar.gz` + per-file SHA-256) |
@@ -93,9 +92,8 @@ For non-interactive automation, pass `--yes`:
 What `scripts/restore.sh` does:
 
 1. Verifies `manifest.json` and every SHA-256 entry in `SHA256SUMS` before stopping any service.
-2. Stops writer and application services (`omi-backend`, `pinecone-qdrant`, `kor`).
-3. Drops and recreates the Postgres database, restores `postgres/kor.dump` via `pg_restore --exit-on-error`, and checks the `documents` row count.
-4. Clears existing Qdrant collections, uploads each `.snapshot` via Qdrant's snapshot upload API, and verifies restored `points_count`.
+2. Stops writer and application services (`omi-backend`, `kor`).
+3. Drops and recreates the Postgres database, restores `postgres/kor.dump` via `pg_restore --exit-on-error`, and verifies the `documents` and `omi_vectors` row counts.
 5. Extracts the Typesense snapshot into `typesense_data`, starts Typesense, and verifies collection document counts.
 6. Validates `redis/dump.rdb`, converts it cleanly into an AOF directory (required because Redis runs with `--appendonly yes`), and starts Redis.
 7. Restores `omi_state` and `llm_shim_files` with `10001:10001` ownership and verifies every restored file byte-for-byte against `*.sha256`.
@@ -135,8 +133,8 @@ git pull origin main
 What `scripts/upgrade.sh` does:
 
 1. Automatically runs `scripts/backup.sh` into `./backups/pre-upgrade-<UTC>` before changing any container or image (use `--skip-backup` only if you just took a verified backup).
-2. With `--pull`, pulls updated registry images (`postgres`, `redis`, `typesense`, `qdrant`).
-3. Rebuilds local images (`kor`, `pinecone-qdrant`, `speech`, `omi-backend`) unless `--no-build` is specified.
+2. With `--pull`, pulls updated registry images (`redis`, `typesense`).
+3. Rebuilds local images (`postgres`, `kor`, `speech`, `omi-backend`) unless `--no-build` is specified.
 4. Recreates containers cleanly with `docker compose up -d --wait --remove-orphans` and confirms `omi-backend` reaches `healthy`.
 
 Preview planned steps without modifying anything using `--dry-run`:

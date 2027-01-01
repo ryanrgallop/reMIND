@@ -50,7 +50,7 @@ class ProofResult:
 class SuiteContext:
     backend_url: str
     tts_url: str
-    qdrant_url: str
+    pinecone_url: str
     typesense_url: str
     typesense_api_key: str
     pinecone_index: str
@@ -469,7 +469,7 @@ async def _run_proof_1_live_listen_async(ctx: SuiteContext) -> Dict[str, Any]:
 
         extracted_obs: List[Dict[str, Any]] = []
         maint_notes: List[str] = []
-        obs_deadline = time.monotonic() + 15.0
+        obs_deadline = time.monotonic() + 30.0
         while True:
             maint_notes = _trigger_memory_maintenance(ctx.uid)
             extracted_obs = _query_extracted_obs()
@@ -654,46 +654,56 @@ def proof_3_speaker_enrolment_diarization(ctx: SuiteContext) -> Dict[str, Any]:
 # Proof 4: Typesense + Qdrant search across conversations, memories, tasks
 # ---------------------------------------------------------------------------
 
-def _qdrant_uid_count(ctx: SuiteContext, uid: str) -> int:
-    url = f"{ctx.qdrant_url.rstrip('/')}/collections/{ctx.pinecone_index}/points/count"
-    r = httpx.post(
-        url,
-        json={"exact": True, "filter": {"must": [{"key": "md.uid", "match": {"value": uid}}]}},
-        timeout=30.0,
-    )
+def _vector_uid_count(ctx: SuiteContext, uid: str) -> int:
+    url = f"{ctx.pinecone_url.rstrip('/')}/describe_index_stats"
+    r = httpx.post(url, json={"filter": {"uid": {"$eq": uid}}}, timeout=30.0)
     if r.status_code == 404:
         return 0
     r.raise_for_status()
-    return int(r.json().get("result", {}).get("count", 0))
+    return int(r.json().get("totalVectorCount", 0))
 
 
-def _qdrant_present_memory_ids(ctx: SuiteContext, uid: str, memory_ids: List[str]) -> Set[str]:
+def _vector_present_memory_ids(ctx: SuiteContext, uid: str, memory_ids: List[str]) -> Set[str]:
     if not memory_ids:
         return set()
-    url = f"{ctx.qdrant_url.rstrip('/')}/collections/{ctx.pinecone_index}/points/scroll"
-    r = httpx.post(
-        url,
-        json={
-            "limit": 256,
-            "with_payload": True,
-            "with_vector": False,
-            "filter": {"must": [{"key": "md.uid", "match": {"value": uid}}]},
-        },
-        timeout=30.0,
-    )
-    if r.status_code == 404:
+    base = ctx.pinecone_url.rstrip("/")
+    stats = httpx.post(f"{base}/describe_index_stats", json={}, timeout=30.0)
+    if stats.status_code == 404:
         return set()
-    r.raise_for_status()
+    stats.raise_for_status()
+    namespaces = sorted((stats.json().get("namespaces") or {}).keys())
     targets = set(memory_ids)
     present: Set[str] = set()
-    for pt in (r.json().get("result") or {}).get("points") or []:
-        payload = pt.get("payload") or {}
-        md = payload.get("md") if isinstance(payload.get("md"), dict) else {}
-        pid = str(payload.get("_pid") or "")
-        mid = str(md.get("memory_id") or "")
-        for target in targets:
-            if target == mid or target == pid or target in pid:
-                present.add(target)
+    for ns in namespaces:
+        token = ""
+        ns_ids: List[str] = []
+        while True:
+            params: Dict[str, Any] = {"namespace": ns, "limit": 200}
+            if token:
+                params["paginationToken"] = token
+            rl = httpx.get(f"{base}/vectors/list", params=params, timeout=30.0)
+            rl.raise_for_status()
+            body = rl.json()
+            ns_ids.extend(v["id"] for v in (body.get("vectors") or []) if v.get("id"))
+            token = ((body.get("pagination") or {}).get("next")) or ""
+            if not token:
+                break
+        for i in range(0, len(ns_ids), 100):
+            batch = ns_ids[i : i + 100]
+            rf = httpx.get(
+                f"{base}/vectors/fetch",
+                params=[("namespace", ns), *[("ids", vid) for vid in batch]],
+                timeout=30.0,
+            )
+            rf.raise_for_status()
+            for vid, rec in (rf.json().get("vectors") or {}).items():
+                md = rec.get("metadata") if isinstance(rec.get("metadata"), dict) else {}
+                if md.get("uid") != uid:
+                    continue
+                mid = str(md.get("memory_id") or "")
+                for target in targets:
+                    if target == mid or target == vid or target in vid:
+                        present.add(target)
     return present
 
 
@@ -746,7 +756,7 @@ def proof_4_search_typesense_qdrant(ctx: SuiteContext) -> Dict[str, Any]:
             "My favorite hiking trail is Torrey Pines.",
             "I need to drop off the parcel at the post office and to check on the reservation.",
         ]
-        q_before = _qdrant_uid_count(ctx, ctx.uid)
+        q_before = _vector_uid_count(ctx, ctx.uid)
         created_mem_ids: List[str] = []
         for fact in facts:
             r_m = client.post("/v3/memories", headers=ctx.auth_headers, json={"content": fact}, timeout=120.0)
@@ -760,16 +770,16 @@ def proof_4_search_typesense_qdrant(ctx: SuiteContext) -> Dict[str, Any]:
         present_after_insert: Set[str] = set()
         while time.monotonic() < deadline:
             _trigger_memory_maintenance(ctx.uid)
-            q_after = _qdrant_uid_count(ctx, ctx.uid)
-            present_after_insert = _qdrant_present_memory_ids(ctx, ctx.uid, created_mem_ids)
+            q_after = _vector_uid_count(ctx, ctx.uid)
+            present_after_insert = _vector_present_memory_ids(ctx, ctx.uid, created_mem_ids)
             if q_after >= q_before + len(facts) and len(present_after_insert) == len(created_mem_ids):
                 break
             time.sleep(2.0)
         assert q_after >= q_before + len(facts), (
-            f"Expected Qdrant points >= {q_before + len(facts)}, got {q_after}"
+            f"Expected vector points >= {q_before + len(facts)}, got {q_after}"
         )
         assert len(present_after_insert) == len(created_mem_ids), (
-            f"Expected all {len(created_mem_ids)} created memories in Qdrant, found {sorted(present_after_insert)}"
+            f"Expected all {len(created_mem_ids)} created memories in vector store, found {sorted(present_after_insert)}"
         )
 
         memory_queries = [
@@ -804,16 +814,16 @@ def proof_4_search_typesense_qdrant(ctx: SuiteContext) -> Dict[str, Any]:
         remaining_deleted_ids = set(created_mem_ids)
         while time.monotonic() < deadline:
             _trigger_memory_maintenance(ctx.uid)
-            q_after_delete = _qdrant_uid_count(ctx, ctx.uid)
-            remaining_deleted_ids = _qdrant_present_memory_ids(ctx, ctx.uid, created_mem_ids)
+            q_after_delete = _vector_uid_count(ctx, ctx.uid)
+            remaining_deleted_ids = _vector_present_memory_ids(ctx, ctx.uid, created_mem_ids)
             if not remaining_deleted_ids and q_after_delete <= q_after - len(created_mem_ids):
                 break
             time.sleep(2.0)
         assert not remaining_deleted_ids, (
-            f"Deleted memory vectors still present in Qdrant: {sorted(remaining_deleted_ids)}"
+            f"Deleted memory vectors still present in vector store: {sorted(remaining_deleted_ids)}"
         )
         assert q_after_delete <= q_after - len(created_mem_ids), (
-            f"Expected Qdrant points to drop by >= {len(created_mem_ids)} (from {q_after}), got {q_after_delete}"
+            f"Expected vector points to drop by >= {len(created_mem_ids)} (from {q_after}), got {q_after_delete}"
         )
 
         # 4c. Task (action-item) semantic vector search
@@ -848,8 +858,8 @@ def proof_4_search_typesense_qdrant(ctx: SuiteContext) -> Dict[str, Any]:
     return {
         "conversations_matched": f"{conv_hits}/{len(titled[:3])}",
         "typesense_docs": ts_found,
-        "qdrant_points_indexed": q_after - q_before,
-        "qdrant_points_after_delete": q_after_delete,
+        "vector_points_indexed": q_after - q_before,
+        "vector_points_after_delete": q_after_delete,
         "memory_queries_ranked_first": f"{ranked_ok}/{len(memory_queries)}",
         "task_search_query": task_word,
         "task_search_hits": len(task_hits),
@@ -1043,7 +1053,7 @@ PROOFS: List[Tuple[int, str, Callable[[SuiteContext], Dict[str, Any]]]] = [
     (1, "Live /v4/listen -> finalized conversation (title, summary, memories, tasks)", proof_1_live_listen),
     (2, "Offline /v2/sync-local-files incl. packed Opus ring frame", proof_2_offline_sync_opus_ring),
     (3, "Speaker enrolment + 2-speaker diarization -> wearer tasks", proof_3_speaker_enrolment_diarization),
-    (4, "Typesense + Qdrant search across conversations, memories, tasks", proof_4_search_typesense_qdrant),
+    (4, "Typesense + pgvector search across conversations, memories, tasks", proof_4_search_typesense_qdrant),
     (5, "Ask Omi chat + PDF attachment + Kokoro TTS reply", proof_5_chat_pdf_tts),
     (6, "Daily summary + full account storage purge", proof_6_daily_summary_and_purge),
 ]
@@ -1053,7 +1063,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="omi-selfhost E2E verification suite")
     parser.add_argument("--backend-url", default=os.getenv("E2E_BACKEND_URL", "http://omi-backend:8080"))
     parser.add_argument("--tts-url", default=os.getenv("E2E_TTS_URL", "http://speech:8080"))
-    parser.add_argument("--qdrant-url", default=os.getenv("E2E_QDRANT_URL", "http://qdrant:6333"))
+    parser.add_argument(
+        "--pinecone-url",
+        default=os.getenv("E2E_PINECONE_URL", os.getenv("PINECONE_CONTROLLER_HOST", "http://omi-backend:8090")),
+    )
     parser.add_argument("--typesense-url", default=os.getenv("E2E_TYPESENSE_URL", "http://typesense:8108"))
     parser.add_argument("--typesense-api-key", default=os.getenv("TYPESENSE_API_KEY", "change-me-typesense-key"))
     parser.add_argument("--pinecone-index", default=os.getenv("PINECONE_INDEX_NAME", "omi-local"))
@@ -1067,7 +1080,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     ctx = SuiteContext(
         backend_url=args.backend_url.rstrip("/"),
         tts_url=args.tts_url.rstrip("/"),
-        qdrant_url=args.qdrant_url.rstrip("/"),
+        pinecone_url=args.pinecone_url.rstrip("/"),
         typesense_url=args.typesense_url.rstrip("/"),
         typesense_api_key=args.typesense_api_key,
         pinecone_index=args.pinecone_index,

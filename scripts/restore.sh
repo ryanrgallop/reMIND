@@ -283,14 +283,14 @@ LLM_CID="$(service_cid llm-shim)"
 if [ -z "$LLM_CID" ]; then
   LLM_CID="$SCHED_CID"
 fi
+QDRANT_CID_STUB="$(service_cid qdrant)"
 TS_CID_STUB="$(service_cid typesense)"
 REDIS_CID_STUB="$(service_cid redis)"
 
-[ -n "$PQ_CID" ] || die "pinecone-qdrant container stub missing after compose up --no-start"
 [ -n "$LLM_CID" ] || die "omi-backend or llm-shim container stub missing after compose up --no-start"
 [ -n "$SCHED_CID" ] || die "omi-backend container stub missing after compose up --no-start"
 
-HELPER_IMG="$(inspect_image "$PQ_CID")"
+HELPER_IMG="$(inspect_image "$SCHED_CID")"
 
 # 3. Restore Postgres / Kor
 log "Restoring Postgres/Kor..."
@@ -322,20 +322,29 @@ docker exec -i "$PG_CID" pg_restore -U "$PG_USER" -d "$PG_DB" --no-owner --no-pr
   < "$BACKUP_DIR/postgres/kor.dump"
 
 EXPECTED_PG_DOCS="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["stores"]["postgres"]["documents_count"])' "$BACKUP_DIR/manifest.json")"
+EXPECTED_PG_VECS="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["stores"]["postgres"].get("vectors_count", -1))' "$BACKUP_DIR/manifest.json")"
 RESTORED_PG_DOCS="$(docker exec "$PG_CID" psql -U "$PG_USER" -d "$PG_DB" -Atc \
   "SELECT CASE WHEN to_regclass('public.documents') IS NOT NULL THEN (SELECT count(*) FROM documents) ELSE -1 END" \
+  | tr -d '[:space:]')"
+RESTORED_PG_VECS="$(docker exec "$PG_CID" psql -U "$PG_USER" -d "$PG_DB" -Atc \
+  "SELECT CASE WHEN to_regclass('public.omi_vectors') IS NOT NULL THEN (SELECT count(*) FROM omi_vectors) ELSE -1 END" \
   | tr -d '[:space:]')"
 if [ "$EXPECTED_PG_DOCS" -ge 0 ] && [ "$RESTORED_PG_DOCS" != "$EXPECTED_PG_DOCS" ]; then
   die "Postgres documents count mismatch: expected $EXPECTED_PG_DOCS, restored $RESTORED_PG_DOCS"
 fi
-log "Postgres/Kor restored and verified (documents=$RESTORED_PG_DOCS)"
+if [ "$EXPECTED_PG_VECS" -ge 0 ] && [ "$RESTORED_PG_VECS" != "$EXPECTED_PG_VECS" ]; then
+  die "Postgres omi_vectors count mismatch: expected $EXPECTED_PG_VECS, restored $RESTORED_PG_VECS"
+fi
+log "Postgres/Kor+pgvector restored and verified (documents=$RESTORED_PG_DOCS, vectors=$RESTORED_PG_VECS)"
 
-# 4. Restore Qdrant collections via native snapshot upload API
-log "Restoring Qdrant collections..."
-compose up -d --wait --no-build qdrant
+# 4. Restore Qdrant collections (legacy stacks only)
+QDRANT_COLS_JSON="$BACKUP_DIR/qdrant/collections.json"
+if [ -n "$QDRANT_CID_STUB" ] && [ -f "$QDRANT_COLS_JSON" ]; then
+  log "Restoring Qdrant collections..."
+  compose up -d --wait --no-build qdrant
 
-# Remove any existing collections so restore reflects the backup exactly
-docker run --rm -i --network "$COMPOSE_NET" --entrypoint python3 "$HELPER_IMG" - <<'PY'
+  # Remove any existing collections so restore reflects the backup exactly
+  docker run --rm -i --network "$COMPOSE_NET" --entrypoint python3 "$HELPER_IMG" - <<'PY'
 import json, urllib.parse, urllib.request
 base = "http://qdrant:6333"
 with urllib.request.urlopen(f"{base}/collections", timeout=30) as r:
@@ -347,8 +356,6 @@ for name in cols:
         pass
 PY
 
-QDRANT_COLS_JSON="$BACKUP_DIR/qdrant/collections.json"
-if [ -f "$QDRANT_COLS_JSON" ]; then
   QDRANT_COL_ROWS="$(python3 - "$QDRANT_COLS_JSON" <<'PY'
 import json, sys
 for item in json.load(open(sys.argv[1], encoding="utf-8")):
@@ -412,8 +419,10 @@ if actual_pts != expected_pts:
 ' "$col" "$expected_pts" < "$SNAP_FILE"
     done <<< "$QDRANT_COL_ROWS"
   fi
+  log "Qdrant collections restored and verified"
+else
+  log "No Qdrant snapshot/service to restore (vectors live in Postgres pgvector)"
 fi
-log "Qdrant collections restored and verified"
 
 # 5. Restore Typesense (if included in backup)
 if [ -f "$BACKUP_DIR/typesense/snapshot.tar.gz" ]; then

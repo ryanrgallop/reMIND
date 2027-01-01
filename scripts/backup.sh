@@ -181,7 +181,6 @@ fi
 PG_CID="$(running_cid postgres)"
 [ -n "$PG_CID" ] || die "postgres container is not running in Compose project '$PROJECT'. Start the stack or pass -p <project>."
 QDRANT_CID="$(running_cid qdrant)"
-[ -n "$QDRANT_CID" ] || die "qdrant container is not running in Compose project '$PROJECT'."
 
 if [ "$SKIP_TYPESENSE" -eq 0 ]; then
   TS_CID="$(running_cid typesense)"
@@ -197,7 +196,7 @@ else
   REDIS_CID=""
 fi
 
-COMPOSE_NET="$(inspect_network "$QDRANT_CID")"
+COMPOSE_NET="$(inspect_network "$PG_CID")"
 [ -n "$COMPOSE_NET" ] || die "Could not determine Docker network for project '$PROJECT'"
 
 PQ_CID="$(service_cid pinecone-qdrant)"
@@ -212,8 +211,10 @@ fi
 [ -n "$SCHED_CID" ] || die "Could not locate omi-backend or scheduler container to access omi_state volume"
 [ -n "$LLM_CID" ] || die "Could not locate omi-backend or llm-shim container to access llm_shim_files volume"
 
-HELPER_IMG="omi-selfhost-pinecone-qdrant:local"
-if [ -n "$PQ_CID" ]; then
+HELPER_IMG="omi-selfhost-runtime:local"
+if [ -n "$SCHED_CID" ]; then
+  HELPER_IMG="$(inspect_image "$SCHED_CID")"
+elif [ -n "$PQ_CID" ]; then
   HELPER_IMG="$(inspect_image "$PQ_CID")"
 elif [ -n "$LLM_CID" ]; then
   HELPER_IMG="$(inspect_image "$LLM_CID")"
@@ -226,6 +227,9 @@ PINECONE_INDEX_NAME=""
 if [ -n "$PQ_CID" ]; then
   EMBED_DIMS="$(inspect_env "$PQ_CID" EMBED_DIMS 768)"
   PINECONE_INDEX_NAME="$(inspect_env "$PQ_CID" PINECONE_INDEX_NAME omi-local)"
+elif [ -n "$SCHED_CID" ]; then
+  EMBED_DIMS="$(inspect_env "$SCHED_CID" EMBED_DIMS 768)"
+  PINECONE_INDEX_NAME="$(inspect_env "$SCHED_CID" PINECONE_INDEX_NAME omi-local)"
 fi
 
 TIMESTAMP_UTC="$(date -u +%Y%m%dT%H%M%SZ)"
@@ -262,11 +266,15 @@ docker exec -i "$PG_CID" pg_restore --list < "$STAGE_DIR/postgres/kor.dump" >/de
 PG_DOC_COUNT="$(docker exec "$PG_CID" psql -U "$PG_USER" -d "$PG_DB" -Atc \
   "SELECT CASE WHEN to_regclass('public.documents') IS NOT NULL THEN (SELECT count(*) FROM documents) ELSE -1 END" \
   2>/dev/null | tr -d '[:space:]' || echo "-1")"
-log "Postgres/Kor dump verified (documents=$PG_DOC_COUNT)"
+PG_VEC_COUNT="$(docker exec "$PG_CID" psql -U "$PG_USER" -d "$PG_DB" -Atc \
+  "SELECT CASE WHEN to_regclass('public.omi_vectors') IS NOT NULL THEN (SELECT count(*) FROM omi_vectors) ELSE -1 END" \
+  2>/dev/null | tr -d '[:space:]' || echo "-1")"
+log "Postgres/Kor+pgvector dump verified (documents=$PG_DOC_COUNT, vectors=$PG_VEC_COUNT)"
 
-# 2. Qdrant (native consistent snapshots per collection)
-log "Backing up Qdrant collections..."
-QDRANT_META_JSON="$(docker run --rm -i --network "$COMPOSE_NET" --entrypoint python3 "$HELPER_IMG" - <<'PY'
+# 2. Qdrant (legacy stacks only; pgvector stacks store vectors inside Postgres)
+if [ -n "$QDRANT_CID" ]; then
+  log "Backing up Qdrant collections..."
+  QDRANT_META_JSON="$(docker run --rm -i --network "$COMPOSE_NET" --entrypoint python3 "$HELPER_IMG" - <<'PY'
 import json, urllib.request
 base = "http://qdrant:6333"
 with urllib.request.urlopen(f"{base}/collections", timeout=30) as r:
@@ -283,16 +291,16 @@ for name in sorted(cols):
 print(json.dumps(out, indent=2))
 PY
 )"
-printf '%s\n' "$QDRANT_META_JSON" > "$STAGE_DIR/qdrant/collections.json"
+  printf '%s\n' "$QDRANT_META_JSON" > "$STAGE_DIR/qdrant/collections.json"
 
-QDRANT_COLS="$(printf '%s' "$QDRANT_META_JSON" | python3 -c 'import json,sys; print("\n".join(c["name"] for c in json.load(sys.stdin)))')"
-QDRANT_TOTAL_POINTS=0
-if [ -n "$QDRANT_COLS" ]; then
-  while IFS= read -r col; do
-    [ -n "$col" ] || continue
-    log "  Qdrant snapshot: $col"
-    docker run --rm -i --network "$COMPOSE_NET" --entrypoint python3 "$HELPER_IMG" - "$col" \
-      > "$STAGE_DIR/qdrant/${col}.snapshot" <<'PY'
+  QDRANT_COLS="$(printf '%s' "$QDRANT_META_JSON" | python3 -c 'import json,sys; print("\n".join(c["name"] for c in json.load(sys.stdin)))')"
+  QDRANT_TOTAL_POINTS=0
+  if [ -n "$QDRANT_COLS" ]; then
+    while IFS= read -r col; do
+      [ -n "$col" ] || continue
+      log "  Qdrant snapshot: $col"
+      docker run --rm -i --network "$COMPOSE_NET" --entrypoint python3 "$HELPER_IMG" - "$col" \
+        > "$STAGE_DIR/qdrant/${col}.snapshot" <<'PY'
 import json, sys, urllib.parse, urllib.request
 
 col = sys.argv[1]
@@ -322,11 +330,15 @@ finally:
     except Exception:
         pass
 PY
-    [ -s "$STAGE_DIR/qdrant/${col}.snapshot" ] || die "Qdrant snapshot for '$col' is empty"
-  done <<< "$QDRANT_COLS"
-  QDRANT_TOTAL_POINTS="$(printf '%s' "$QDRANT_META_JSON" | python3 -c 'import json,sys; print(sum(c["points_count"] for c in json.load(sys.stdin)))')"
+      [ -s "$STAGE_DIR/qdrant/${col}.snapshot" ] || die "Qdrant snapshot for '$col' is empty"
+    done <<< "$QDRANT_COLS"
+    QDRANT_TOTAL_POINTS="$(printf '%s' "$QDRANT_META_JSON" | python3 -c 'import json,sys; print(sum(c["points_count"] for c in json.load(sys.stdin)))')"
+  fi
+  log "Qdrant backup verified (total_points=$QDRANT_TOTAL_POINTS)"
+else
+  log "No Qdrant container running (vectors backed up in Postgres pgvector)"
+  rmdir "$STAGE_DIR/qdrant"
 fi
-log "Qdrant backup verified (total_points=$QDRANT_TOTAL_POINTS)"
 
 # 3. Typesense (consistent RocksDB snapshot via /operations/snapshot)
 TYPESENSE_COLLECTIONS_JSON="[]"
@@ -473,7 +485,7 @@ fi
 GIT_SHA="$(git -C "$ROOT_DIR" rev-parse --short HEAD 2>/dev/null || echo "unknown")"
 
 # 7. Write manifest.json and SHA256SUMS
-python3 - "$STAGE_DIR" "$TIMESTAMP_UTC" "$PROJECT" "$GIT_SHA" "$PG_DB" "$PG_DOC_COUNT" \
+python3 - "$STAGE_DIR" "$TIMESTAMP_UTC" "$PROJECT" "$GIT_SHA" "$PG_DB" "$PG_DOC_COUNT" "$PG_VEC_COUNT" \
   "$EMBED_DIMS" "$PINECONE_INDEX_NAME" "$OMI_STATE_FILES" "$LLM_FILES_COUNT" \
   "$REDIS_INCLUDED" "$ENV_INCLUDED" "$SKIP_TYPESENSE" <<'PY'
 import hashlib, json, os, sys
@@ -485,6 +497,7 @@ import hashlib, json, os, sys
     git_sha,
     pg_db,
     pg_docs,
+    pg_vecs,
     embed_dims,
     pinecone_index,
     omi_state_files,
@@ -494,8 +507,11 @@ import hashlib, json, os, sys
     skip_typesense,
 ) = sys.argv[1:]
 
-with open(os.path.join(stage_dir, "qdrant", "collections.json"), "r", encoding="utf-8") as fh:
-    qdrant_cols = json.load(fh)
+qdrant_cols = []
+qdrant_meta_path = os.path.join(stage_dir, "qdrant", "collections.json")
+if os.path.isfile(qdrant_meta_path):
+    with open(qdrant_meta_path, "r", encoding="utf-8") as fh:
+        qdrant_cols = json.load(fh)
 
 ts_cols = []
 ts_meta_path = os.path.join(stage_dir, "typesense", "collections.json")
@@ -517,8 +533,10 @@ manifest = {
         "postgres": {
             "dump": "postgres/kor.dump",
             "documents_count": int(pg_docs),
+            "vectors_count": int(pg_vecs),
         },
         "qdrant": {
+            "included": os.path.isfile(qdrant_meta_path),
             "collections": qdrant_cols,
         },
         "typesense": {
