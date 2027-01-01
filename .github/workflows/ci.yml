@@ -75,7 +75,8 @@ jobs:
             tests/unit/test_selfhost_companion_session.py \
             tests/unit/test_selfhost_refresh_grace.py \
             tests/unit/test_proactive_voice_rings.py \
-            tests/unit/test_selfhost_sync_speaker_matching.py
+            tests/unit/test_selfhost_sync_speaker_matching.py \
+            tests/unit/test_selfhost_builtin_voice_turn.py
 
   wear-os:
     name: Wear OS Unit Tests & APK Build
