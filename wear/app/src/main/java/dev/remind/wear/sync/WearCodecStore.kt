@@ -12,6 +12,8 @@ object WearCodecStore {
     private const val KEY_SELECTED_AGENT_ID = "codec_selected_agent_id"
     private const val KEY_AGENTS_UPDATED_AT = "codec_agents_updated_at_ms"
     private const val KEY_INPUT_MODE = "codec_input_mode"
+    private const val KEY_ACTIVE_RING_JSON = "codec_active_ring_json"
+    private const val ACTIVE_RING_TTL_MS = 30L * 60L * 1000L
 
     private val _state = MutableStateFlow(CodecUiState())
     val state: StateFlow<CodecUiState> = _state.asStateFlow()
@@ -24,11 +26,19 @@ object WearCodecStore {
         val inputMode = CodecInputMode.fromWire(prefs.getString(KEY_INPUT_MODE, null))
         val agents = CodecRosterParser.parseAgentsJson(rawJson)
         val resolvedId = agents.getOrNull(CodecRosterParser.resolveSelectedAgentIndex(agents, selected))?.id
+        val savedRingRaw = prefs.getString(KEY_ACTIVE_RING_JSON, "").orEmpty()
+        val restoredRing = CodecApprovalParser.parseRingJson(savedRingRaw)?.takeIf { ring ->
+            ring.createdAtMs <= 0L || (System.currentTimeMillis() - ring.createdAtMs) <= ACTIVE_RING_TTL_MS
+        }
+        if (savedRingRaw.isNotEmpty() && restoredRing == null) {
+            prefs.edit().remove(KEY_ACTIVE_RING_JSON).apply()
+        }
         _state.update {
             it.copy(
                 agents = agents,
-                selectedAgentId = resolvedId,
+                selectedAgentId = restoredRing?.agentId?.takeIf { aid -> agents.any { a -> a.id == aid } } ?: resolvedId,
                 inputMode = inputMode,
+                activeRing = it.activeRing ?: restoredRing,
                 lastSyncedAtMs = updatedAt,
             )
         }
@@ -318,8 +328,28 @@ object WearCodecStore {
         return parsed.filter { it.id !in prevIds }
     }
 
-    fun onIncomingRing(ring: CodecRingAlert) {
+    fun onIncomingRing(ring: CodecRingAlert, context: Context? = null) {
+        if (context != null) {
+            context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_ACTIVE_RING_JSON, CodecApprovalParser.toRingJson(ring))
+                .apply()
+        }
         _state.update { CodecApprovalReducer.applyIncomingRing(it, ring) }
+    }
+
+    fun restoreRingIfMissing(context: Context, ring: CodecRingAlert) {
+        if (_state.value.activeRing?.id == ring.id) return
+        onIncomingRing(ring, context)
+    }
+
+    fun clearPersistedRing(context: Context) {
+        context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .remove(KEY_ACTIVE_RING_JSON)
+            .apply()
     }
 
     fun focusApproval(approvalId: String?) {
@@ -334,7 +364,10 @@ object WearCodecStore {
         _state.update { CodecApprovalReducer.applyApprovalResult(it, result) }
     }
 
-    fun dismissRing(ringId: String) {
+    fun dismissRing(ringId: String, context: Context? = null) {
+        if (context != null) {
+            clearPersistedRing(context)
+        }
         _state.update { CodecApprovalReducer.dismissRing(it, ringId) }
     }
 

@@ -543,7 +543,7 @@ object WearCodecBridge {
     fun handleIncomingRing(context: Context, payloadJson: String) {
         val ring = CodecApprovalParser.parseRingJson(payloadJson) ?: return
         val appContext = context.applicationContext
-        WearCodecStore.onIncomingRing(ring)
+        WearCodecStore.onIncomingRing(ring, appContext)
         WearCodecRingNotifier.notifyRing(appContext, ring)
         launchSyncAgents(appContext)
     }
@@ -599,7 +599,7 @@ object WearCodecBridge {
 
     fun ackRing(context: Context, ringId: String, dismiss: Boolean = false) {
         val appContext = context.applicationContext
-        WearCodecStore.dismissRing(ringId)
+        WearCodecStore.dismissRing(ringId, appContext)
         WearCodecRingNotifier.cancelRingNotification(appContext)
         if (!CodecRosterParser.isValidId(ringId)) return
         val payload = CodecApprovalParser.buildRingAckPayload(ringId, dismiss)
@@ -619,8 +619,9 @@ object WearCodecBridge {
     fun answerCallbackRing(context: Context, ring: CodecRingAlert) {
         val appContext = context.applicationContext
         WearCodecRingNotifier.cancelRingNotification(appContext)
+        WearCodecStore.clearPersistedRing(appContext)
         if (!CodecRosterParser.isValidId(ring.id)) {
-            WearCodecStore.dismissRing(ring.id)
+            WearCodecStore.dismissRing(ring.id, appContext)
             return
         }
         stopPlaybackAndCancelInternal(appContext, notifyPhone = false)

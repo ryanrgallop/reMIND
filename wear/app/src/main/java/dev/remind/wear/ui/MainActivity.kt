@@ -76,6 +76,7 @@ import androidx.wear.compose.material.ToggleChipDefaults
 import dev.remind.wear.WearStore
 import dev.remind.wear.WearUiState
 import dev.remind.wear.audio.WearRecorderService
+import dev.remind.wear.sync.CodecApprovalParser
 import dev.remind.wear.sync.WearChunkQueue
 import dev.remind.wear.sync.WearCodecBridge
 import dev.remind.wear.sync.WearCodecStore
@@ -235,6 +236,7 @@ class MainActivity : ComponentActivity() {
                         pendingApprovalsCount = codecState.pendingApprovals.size,
                         hasIncomingRing = codecState.activeRing != null,
                         onOpenCodec = {
+                            ensureNotificationPermissionIfNeeded()
                             WearCodecBridge.launchSyncAgents(applicationContext)
                             showCodecScreen.value = true
                         },
@@ -283,12 +285,14 @@ class MainActivity : ComponentActivity() {
     override fun onStop() {
         super.onStop()
         if (showCodecScreen.value) {
+            WearCodecBridge.setCodecScreenOpen(false)
             WearCodecBridge.onCodecScreenClosed(applicationContext)
         }
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        setIntent(intent)
         applyLaunchIntent(intent)
     }
 
@@ -296,18 +300,41 @@ class MainActivity : ComponentActivity() {
         if (launchIntent == null) return
         val agentId = launchIntent.getStringExtra(EXTRA_AGENT_ID)?.trim().orEmpty()
         val approvalId = launchIntent.getStringExtra(EXTRA_APPROVAL_ID)?.trim().orEmpty()
+        val ringJson = launchIntent.getStringExtra(EXTRA_RING_JSON)?.trim().orEmpty()
+        val autoAnswer = launchIntent.getBooleanExtra(EXTRA_AUTO_ANSWER, false)
+        val restoredRing = if (ringJson.isNotEmpty()) {
+            CodecApprovalParser.parseRingJson(ringJson)?.also {
+                WearCodecStore.restoreRingIfMissing(applicationContext, it)
+            }
+        } else {
+            null
+        }
         if (agentId.isNotEmpty()) {
             WearCodecStore.selectAgent(applicationContext, agentId)
         }
         if (approvalId.isNotEmpty()) {
             WearCodecStore.focusApproval(approvalId)
         }
-        if (launchIntent.getBooleanExtra(EXTRA_OPEN_CODEC, false) || approvalId.isNotEmpty()) {
+        if (launchIntent.getBooleanExtra(EXTRA_OPEN_CODEC, false) || approvalId.isNotEmpty() || restoredRing != null) {
             showCodecScreen.value = true
+            WearCodecBridge.setCodecScreenOpen(true)
             WearCodecBridge.launchSyncAgents(applicationContext)
+            val targetRing = WearCodecStore.state.value.activeRing ?: restoredRing
+            if (autoAnswer && targetRing != null && targetRing.isCallbackReady) {
+                WearCodecBridge.answerCallbackRing(applicationContext, targetRing)
+            }
         } else if (launchIntent.getBooleanExtra(EXTRA_AUTO_START, false)) {
             showCodecScreen.value = false
             ensureMicAndStart()
+        }
+    }
+
+    private fun ensureNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            permissionLauncher.launch(arrayOf(Manifest.permission.POST_NOTIFICATIONS))
         }
     }
 
@@ -347,6 +374,8 @@ class MainActivity : ComponentActivity() {
         const val EXTRA_AGENT_ID = "dev.remind.wear.EXTRA_AGENT_ID"
         const val EXTRA_APPROVAL_ID = "dev.remind.wear.EXTRA_APPROVAL_ID"
         const val EXTRA_RING_ID = "dev.remind.wear.EXTRA_RING_ID"
+        const val EXTRA_RING_JSON = "dev.remind.wear.EXTRA_RING_JSON"
+        const val EXTRA_AUTO_ANSWER = "dev.remind.wear.EXTRA_AUTO_ANSWER"
     }
 }
 

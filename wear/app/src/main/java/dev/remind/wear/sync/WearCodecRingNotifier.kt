@@ -6,12 +6,16 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.media.AudioAttributes
 import android.media.AudioManager
+import android.media.RingtoneManager
 import android.media.ToneGenerator
 import android.os.Build
+import android.os.PowerManager
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.provider.Settings
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import dev.remind.wear.R
@@ -26,23 +30,31 @@ import kotlinx.coroutines.launch
 
 object WearCodecRingNotifier {
     private const val TAG = "RemindCodecRing"
-    private const val CHANNEL_ID = "remind_codec_call_v2"
-    private const val MISSED_CHANNEL_ID = "remind_codec_missed_v1"
+    private const val CHANNEL_ID = "remind_codec_call_v3"
+    private const val MISSED_CHANNEL_ID = "remind_codec_missed_v2"
     private const val NOTIFICATION_ID_RING = 4210
     private const val NOTIFICATION_ID_MISSED = 4211
     private const val RING_DURATION_MS = 22_000L
     private const val RING_INTERVAL_MS = 2_200L
-    private val CODEC_RING_PATTERN_MS = longArrayOf(0L, 140L, 90L, 140L, 200L, 180L)
+    private val CODEC_RING_PATTERN_MS = longArrayOf(0L, 180L, 90L, 180L, 200L, 220L)
 
     private val ringScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val ringLock = Any()
     @Volatile
     private var activeRingJob: Job? = null
+    @Volatile
+    private var activeLoopWakeLock: PowerManager.WakeLock? = null
 
     fun ensureChannel(context: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         val nm = context.getSystemService(NotificationManager::class.java) ?: return
         if (nm.getNotificationChannel(CHANNEL_ID) == null) {
+            val ringtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+                ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+            val audioAttrs = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                .build()
             val channel = NotificationChannel(
                 CHANNEL_ID,
                 "Agent Codec Calls",
@@ -52,8 +64,7 @@ object WearCodecRingNotifier {
                 lockscreenVisibility = Notification.VISIBILITY_PUBLIC
                 enableVibration(true)
                 vibrationPattern = CODEC_RING_PATTERN_MS
-                // Ring loop drives controlled Codec chime + vibration so answering stops immediately.
-                setSound(null, null)
+                setSound(ringtoneUri, audioAttrs)
             }
             nm.createNotificationChannel(channel)
         }
@@ -74,6 +85,13 @@ object WearCodecRingNotifier {
 
     fun buzzWrist(context: Context, urgent: Boolean = false) {
         try {
+            val dndMode = try {
+                Settings.Global.getInt(context.contentResolver, "zen_mode", 0)
+            } catch (_: Throwable) {
+                0
+            }
+            if (dndMode != 0) return
+
             val pattern = if (urgent) CODEC_RING_PATTERN_MS else longArrayOf(0L, 120L, 90L, 120L)
             val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 context.getSystemService(VibratorManager::class.java)?.defaultVibrator
@@ -83,6 +101,8 @@ object WearCodecRingNotifier {
             } ?: return
 
             if (!vibrator.hasVibrator()) return
+            // Use default haptic/vibration attributes instead of USAGE_RINGTONE so Wear OS still
+            // buzzes the wrist when watch audio ringer is muted (while still respecting DND above).
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 vibrator.vibrate(VibrationEffect.createWaveform(pattern, -1))
             } else {
@@ -103,6 +123,47 @@ object WearCodecRingNotifier {
                 context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
             }
             vibrator?.cancel()
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun wakeDisplayBriefly(context: Context) {
+        try {
+            val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+            @Suppress("DEPRECATION")
+            val wl = pm.newWakeLock(
+                PowerManager.SCREEN_BRIGHT_WAKE_LOCK or
+                    PowerManager.ACQUIRE_CAUSES_WAKEUP or
+                    PowerManager.ON_AFTER_RELEASE,
+                "remind:codec_screen_wake",
+            )
+            wl.setReferenceCounted(false)
+            wl.acquire(4_000L)
+        } catch (t: Throwable) {
+            Log.w(TAG, "Screen wake lock failed: ${t.message}")
+        }
+    }
+
+    private fun acquireLoopWakeLock(context: Context) {
+        releaseLoopWakeLock()
+        try {
+            val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+            val wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "remind:codec_ring_loop")
+            wl.setReferenceCounted(false)
+            wl.acquire(RING_DURATION_MS + 3_000L)
+            activeLoopWakeLock = wl
+        } catch (t: Throwable) {
+            Log.w(TAG, "Ring loop wake lock failed: ${t.message}")
+        }
+    }
+
+    private fun releaseLoopWakeLock() {
+        val wl = activeLoopWakeLock
+        activeLoopWakeLock = null
+        try {
+            if (wl != null && wl.isHeld) {
+                wl.release()
+            }
         } catch (_: Throwable) {
         }
     }
@@ -130,6 +191,18 @@ object WearCodecRingNotifier {
         }
     }
 
+    private fun buildActivityPendingIntent(
+        context: Context,
+        requestCode: Int,
+        intent: Intent,
+    ): PendingIntent =
+        PendingIntent.getActivity(
+            context,
+            requestCode,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
     fun notifyRing(context: Context, ring: CodecRingAlert) {
         val appContext = context.applicationContext
         ensureChannel(appContext)
@@ -141,17 +214,23 @@ object WearCodecRingNotifier {
         } else {
             true
         }
+        val isCallLike = ring.isCallbackReady || ring.priority == "urgent" || ring.reason == "approval_pending"
         Log.i(
             TAG,
-            "Posting incoming ring id=${ring.id} reason=${ring.reason} canFullScreen=$canFullScreen",
+            "Posting incoming ring id=${ring.id} reason=${ring.reason} isCallLike=$isCallLike canFullScreen=$canFullScreen",
         )
 
-        val intent = buildOpenCodecIntent(appContext, ring)
-        val pi = PendingIntent.getActivity(
+        if (isCallLike) {
+            wakeDisplayBriefly(appContext)
+        }
+
+        val openIntent = buildOpenCodecIntent(appContext, ring, autoAnswer = false)
+        val openPi = buildActivityPendingIntent(appContext, ring.id.hashCode(), openIntent)
+        val answerIntent = buildOpenCodecIntent(appContext, ring, autoAnswer = ring.isCallbackReady)
+        val answerPi = buildActivityPendingIntent(
             appContext,
-            ring.id.hashCode(),
-            intent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            ("answer_" + ring.id).hashCode(),
+            answerIntent,
         )
 
         val titlePrefix = when (ring.reason) {
@@ -159,8 +238,7 @@ object WearCodecRingNotifier {
             "callback_ready" -> "CALL · "
             else -> "CODEC · "
         }
-        val isCallLike = ring.isCallbackReady || ring.priority == "urgent" || ring.reason == "approval_pending"
-        val notification = NotificationCompat.Builder(appContext, CHANNEL_ID)
+        val builder = NotificationCompat.Builder(appContext, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_remind_ongoing)
             .setContentTitle("$titlePrefix${ring.agentName}")
             .setContentText(ring.title)
@@ -171,14 +249,16 @@ object WearCodecRingNotifier {
             .setOngoing(isCallLike)
             .setAutoCancel(true)
             .setTimeoutAfter(RING_DURATION_MS)
-            .setContentIntent(pi)
-            .setFullScreenIntent(pi, true)
-            .addAction(0, if (ring.isCallbackReady) "Answer" else "Open", pi)
-            .build()
+            .setContentIntent(openPi)
+            .addAction(0, if (ring.isCallbackReady) "Answer" else "Open", answerPi)
+
+        if (canFullScreen) {
+            builder.setFullScreenIntent(openPi, true)
+        }
 
         try {
             nm?.cancel(NOTIFICATION_ID_MISSED)
-            nm?.notify(NOTIFICATION_ID_RING, notification)
+            nm?.notify(NOTIFICATION_ID_RING, builder.build())
         } catch (t: Throwable) {
             Log.w(TAG, "Posting Codec ring notification failed: ${t.message}")
         }
@@ -189,27 +269,32 @@ object WearCodecRingNotifier {
     private fun startRingLoop(context: Context, ring: CodecRingAlert, isCallLike: Boolean) {
         synchronized(ringLock) {
             activeRingJob?.cancel()
+            acquireLoopWakeLock(context)
             activeRingJob = ringScope.launch {
-                val deadlineMs = System.currentTimeMillis() + RING_DURATION_MS
-                val maxPulses = if (isCallLike) 10 else 2
-                var pulse = 0
-                while (isActive && pulse < maxPulses && System.currentTimeMillis() < deadlineMs) {
-                    if (WearCodecStore.state.value.activeRing?.id != ring.id) {
-                        break
+                try {
+                    val deadlineMs = System.currentTimeMillis() + RING_DURATION_MS
+                    val maxPulses = if (isCallLike) 10 else 2
+                    var pulse = 0
+                    while (isActive && pulse < maxPulses && System.currentTimeMillis() < deadlineMs) {
+                        if (WearCodecStore.state.value.activeRing?.id != ring.id) {
+                            break
+                        }
+                        buzzWrist(context, urgent = isCallLike)
+                        if (isCallLike) {
+                            playRingChimeOnce(context)
+                        }
+                        pulse++
+                        if (pulse < maxPulses) {
+                            delay(RING_INTERVAL_MS)
+                        }
                     }
-                    buzzWrist(context, urgent = isCallLike)
-                    if (isCallLike) {
-                        playRingChimeOnce(context)
+                    val stillUnanswered = isActive && WearCodecStore.state.value.activeRing?.id == ring.id
+                    if (stillUnanswered && isCallLike) {
+                        Log.i(TAG, "Ring id=${ring.id} timed out unanswered; falling back to missed notification")
+                        postMissedCallbackNotification(context, ring)
                     }
-                    pulse++
-                    if (pulse < maxPulses) {
-                        delay(RING_INTERVAL_MS)
-                    }
-                }
-                val stillUnanswered = isActive && WearCodecStore.state.value.activeRing?.id == ring.id
-                if (stillUnanswered && isCallLike) {
-                    Log.i(TAG, "Ring id=${ring.id} timed out unanswered; falling back to missed notification")
-                    postMissedCallbackNotification(context, ring)
+                } finally {
+                    releaseLoopWakeLock()
                 }
             }
         }
@@ -218,11 +303,15 @@ object WearCodecRingNotifier {
     private fun postMissedCallbackNotification(context: Context, ring: CodecRingAlert) {
         val nm = context.getSystemService(NotificationManager::class.java) ?: return
         nm.cancel(NOTIFICATION_ID_RING)
-        val pi = PendingIntent.getActivity(
+        val openPi = buildActivityPendingIntent(
             context,
             ("missed_" + ring.id).hashCode(),
-            buildOpenCodecIntent(context, ring),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            buildOpenCodecIntent(context, ring, autoAnswer = false),
+        )
+        val playPi = buildActivityPendingIntent(
+            context,
+            ("missed_play_" + ring.id).hashCode(),
+            buildOpenCodecIntent(context, ring, autoAnswer = ring.isCallbackReady),
         )
         val missed = NotificationCompat.Builder(context, MISSED_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_remind_ongoing)
@@ -233,7 +322,8 @@ object WearCodecRingNotifier {
             .setCategory(NotificationCompat.CATEGORY_MISSED_CALL)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setAutoCancel(true)
-            .setContentIntent(pi)
+            .setContentIntent(openPi)
+            .addAction(0, if (ring.isCallbackReady) "Play" else "Open", playPi)
             .build()
         try {
             nm.notify(NOTIFICATION_ID_MISSED, missed)
@@ -241,7 +331,11 @@ object WearCodecRingNotifier {
         }
     }
 
-    private fun buildOpenCodecIntent(context: Context, ring: CodecRingAlert): Intent =
+    private fun buildOpenCodecIntent(
+        context: Context,
+        ring: CodecRingAlert,
+        autoAnswer: Boolean,
+    ): Intent =
         Intent(context, MainActivity::class.java).apply {
             addFlags(
                 Intent.FLAG_ACTIVITY_NEW_TASK or
@@ -252,12 +346,17 @@ object WearCodecRingNotifier {
             if (ring.agentId.isNotEmpty()) putExtra(MainActivity.EXTRA_AGENT_ID, ring.agentId)
             if (!ring.approvalId.isNullOrBlank()) putExtra(MainActivity.EXTRA_APPROVAL_ID, ring.approvalId)
             putExtra(MainActivity.EXTRA_RING_ID, ring.id)
+            putExtra(MainActivity.EXTRA_RING_JSON, CodecApprovalParser.toRingJson(ring))
+            if (autoAnswer) {
+                putExtra(MainActivity.EXTRA_AUTO_ANSWER, true)
+            }
         }
 
     fun stopRinging(context: Context) {
         synchronized(ringLock) {
             activeRingJob?.cancel()
             activeRingJob = null
+            releaseLoopWakeLock()
         }
         cancelVibration(context.applicationContext)
     }

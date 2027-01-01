@@ -10,6 +10,7 @@ import dev.remind.wear.sync.CodecApprovalReducer
 import dev.remind.wear.sync.CodecApprovalResult
 import dev.remind.wear.sync.CodecCaptionPaginator
 import dev.remind.wear.sync.CodecInputMode
+import dev.remind.wear.sync.CodecRingAlert
 import dev.remind.wear.sync.CodecRosterParser
 import dev.remind.wear.sync.CodecTurnEvent
 import dev.remind.wear.sync.CodecTurnReducer
@@ -582,5 +583,54 @@ class WearCodecTests {
         val mid = CodecCaptionPaginator.pageForProgress(reply, 0.5f, maxCharsPerPage = 42)
         assertTrue(mid in pages)
         assertTrue(mid != pages.first() || pages.size == 1)
+    }
+
+    @Test
+    fun ringJsonRoundTripsLosslesslyForIntentAndRestartPersistence() {
+        val original = CodecRingAlert(
+            id = "edac80d6-1104-4718-98b3-af80811c7416",
+            agentId = "50f18773-2bcc-4688-9ed6-77bbf0d7cefb",
+            agentName = "Gaia",
+            reason = "callback_ready",
+            title = "Gaia is ready",
+            message = "Finished checking your list.",
+            audioUrl = "/v1/external-agents/50f18773-2bcc-4688-9ed6-77bbf0d7cefb/voice-audio/abc123",
+            audioContentType = "audio/mpeg",
+            chatSessionId = "sess_9",
+            messageId = "msg_9",
+            replyText = "Finished checking your list.",
+            priority = "normal",
+            createdAtMs = 1_798_788_488_000L,
+        )
+        val encoded = CodecApprovalParser.toRingJson(original)
+        val decoded = CodecApprovalParser.parseRingJson(encoded)
+        assertEquals(original, decoded)
+    }
+
+    @Test
+    fun parseRingJsonIgnoresLiteralNullApprovalIdSoPendingApprovalSyncDoesNotClearRing() {
+        val raw = """{
+            "id":"edac80d6-1104-4718-98b3-af80811c7416",
+            "agentId":"agent_gaia",
+            "agentName":"Gaia",
+            "reason":"callback_ready",
+            "title":"Gaia is ready",
+            "message":"Done.",
+            "approvalId":"null",
+            "audioUrl":"/v1/external-agents/agent_gaia/voice-audio/abc",
+            "audioContentType":"audio/mpeg",
+            "chatSessionId":"null",
+            "messageId":"null",
+            "replyText":"Done."
+        }"""
+        val ring = CodecApprovalParser.parseRingJson(raw)
+        assertNotNull(ring)
+        assertNull(ring!!.approvalId)
+        assertEquals("", ring.chatSessionId)
+        assertEquals("", ring.messageId)
+
+        val ringingState = CodecApprovalReducer.applyIncomingRing(CodecUiState(), ring)
+        val afterEmptyApprovals = CodecApprovalReducer.applyPendingApprovals(ringingState, emptyList())
+        assertEquals(ring.id, afterEmptyApprovals.activeRing?.id)
     }
 }

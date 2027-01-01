@@ -508,6 +508,12 @@ object CodecApprovalParser {
         return parts.joinToString(" · ")
     }
 
+    private fun JSONObject.optCleanString(key: String, default: String = ""): String {
+        if (isNull(key)) return default
+        val raw = optString(key, "").trim()
+        return if (raw.isEmpty() || raw.equals("null", ignoreCase = true)) default else raw
+    }
+
     fun parseApprovalsJson(raw: String): List<CodecApprovalItem> {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return emptyList()
@@ -516,27 +522,27 @@ object CodecApprovalParser {
             val parsed = mutableListOf<CodecApprovalItem>()
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
-                val id = obj.optString("id", "").trim()
+                val id = obj.optCleanString("id")
                 if (!CodecRosterParser.isValidId(id)) continue
-                val explicitArgs = obj.optString("argumentsSummary", "").trim()
+                val explicitArgs = obj.optCleanString("argumentsSummary")
                 val computedArgs = if (explicitArgs.isNotEmpty()) {
                     explicitArgs
                 } else {
                     formatArgumentsSummary(obj.optJSONObject("arguments"))
                 }
-                val title = obj.optString("title", "").trim().ifEmpty {
-                    obj.optString("actionType", "Action").trim().ifEmpty { "Action" }
+                val title = obj.optCleanString("title").ifEmpty {
+                    obj.optCleanString("actionType", "Action")
                 }
-                val summary = obj.optString("summary", "").trim().ifEmpty { title }
+                val summary = obj.optCleanString("summary").ifEmpty { title }
                 parsed += CodecApprovalItem(
                     id = id,
-                    kind = obj.optString("kind", "mcp_mutation").trim().ifEmpty { "mcp_mutation" },
-                    agentId = obj.optString("agentId", "").trim(),
-                    agentName = obj.optString("agentName", "Agent").trim().ifEmpty { "Agent" },
+                    kind = obj.optCleanString("kind", "mcp_mutation"),
+                    agentId = obj.optCleanString("agentId"),
+                    agentName = obj.optCleanString("agentName", "Agent"),
                     title = title,
                     summary = summary,
-                    actionType = obj.optString("actionType", "").trim(),
-                    scope = obj.optString("scope", "").trim(),
+                    actionType = obj.optCleanString("actionType"),
+                    scope = obj.optCleanString("scope"),
                     argumentsSummary = computedArgs,
                     expiresAtMs = obj.optLong("expiresAtMs", 0L),
                     createdAtMs = obj.optLong("createdAtMs", 0L),
@@ -553,26 +559,26 @@ object CodecApprovalParser {
         if (trimmed.isEmpty()) return null
         return try {
             val obj = JSONObject(trimmed)
-            val id = obj.optString("id", "").trim()
+            val id = obj.optCleanString("id")
             if (!CodecRosterParser.isValidId(id)) return null
-            val rawApprovalId = obj.optString("approvalId", "").trim().ifEmpty { null }
+            val rawApprovalId = obj.optCleanString("approvalId").ifEmpty { null }
             val approvalId = rawApprovalId?.takeIf { CodecRosterParser.isValidId(it) }
-            val title = obj.optString("title", "").trim().ifEmpty { "Incoming Codec" }
-            val message = obj.optString("message", "").trim().ifEmpty { title }
+            val title = obj.optCleanString("title", "Incoming Codec")
+            val message = obj.optCleanString("message").ifEmpty { title }
             CodecRingAlert(
                 id = id,
-                agentId = obj.optString("agentId", "").trim(),
-                agentName = obj.optString("agentName", "Agent").trim().ifEmpty { "Agent" },
-                reason = obj.optString("reason", "completed_work").trim().ifEmpty { "completed_work" },
+                agentId = obj.optCleanString("agentId"),
+                agentName = obj.optCleanString("agentName", "Agent"),
+                reason = obj.optCleanString("reason", "completed_work"),
                 title = title,
                 message = message,
                 approvalId = approvalId,
-                audioUrl = obj.optString("audioUrl", "").trim(),
-                audioContentType = obj.optString("audioContentType", "").trim(),
-                chatSessionId = obj.optString("chatSessionId", "").trim(),
-                messageId = obj.optString("messageId", "").trim(),
-                replyText = obj.optString("replyText", "").trim(),
-                priority = obj.optString("priority", "normal").trim().ifEmpty { "normal" },
+                audioUrl = obj.optCleanString("audioUrl"),
+                audioContentType = obj.optCleanString("audioContentType"),
+                chatSessionId = obj.optCleanString("chatSessionId"),
+                messageId = obj.optCleanString("messageId"),
+                replyText = obj.optCleanString("replyText"),
+                priority = obj.optCleanString("priority", "normal"),
                 createdAtMs = obj.optLong("createdAtMs", 0L),
             )
         } catch (_: Throwable) {
@@ -623,6 +629,24 @@ object CodecApprovalParser {
         JSONObject()
             .put("turnId", turnId)
             .put("agentId", agentId)
+            .toString()
+
+    fun toRingJson(ring: CodecRingAlert): String =
+        JSONObject()
+            .put("id", ring.id)
+            .put("agentId", ring.agentId)
+            .put("agentName", ring.agentName)
+            .put("reason", ring.reason)
+            .put("title", ring.title)
+            .put("message", ring.message)
+            .put("approvalId", ring.approvalId.orEmpty())
+            .put("audioUrl", ring.audioUrl)
+            .put("audioContentType", ring.audioContentType)
+            .put("chatSessionId", ring.chatSessionId)
+            .put("messageId", ring.messageId)
+            .put("replyText", ring.replyText)
+            .put("priority", ring.priority)
+            .put("createdAtMs", ring.createdAtMs)
             .toString()
 }
 
