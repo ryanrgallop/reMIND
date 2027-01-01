@@ -7,7 +7,7 @@ on:
 
 jobs:
   hygiene-and-compose:
-    name: Hygiene, Compose & Patch Stack
+    name: Hygiene, Compose & Source Checks
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -26,26 +26,19 @@ jobs:
           docker compose --profile desktop config > /dev/null
           rm -f .env
 
-      - name: Verify clean-room upstream patch application
+      - name: Verify vendored backend syntax & mobile zero-telemetry invariants
         run: |
           set -euo pipefail
-          source patches/upstream.env
-          WORK="$(mktemp -d)"
-          trap 'rm -rf "$WORK"' EXIT
-          git init "$WORK"
-          git -C "$WORK" remote add origin "$OMI_UPSTREAM_REPO"
-          git -C "$WORK" sparse-checkout init --cone
-          git -C "$WORK" sparse-checkout set backend app
-          git -C "$WORK" fetch --depth 1 --filter=blob:none origin "$OMI_UPSTREAM_SHA"
-          git -C "$WORK" checkout --detach FETCH_HEAD
-          for p in patches/backend/*.patch patches/auth/*.patch mobile/patches/*.patch; do
-            [ -e "$p" ] || continue
-            echo "Checking $(basename "$p")"
-            git -C "$WORK" apply --check "$PWD/$p"
-            git -C "$WORK" apply "$PWD/$p"
-          done
-          (cd "$WORK" && python3 "$OLDPWD/mobile/patches/apply_home_auth.py")
-          echo "All backend, auth, and mobile patches applied cleanly."
+          python3 -m compileall -q -x '(^|/)tests/' backend
+          if grep -rnE "package:(firebase_|posthog_flutter|intercom_flutter|upgrader|google_sign_in|sign_in_with_apple)" app/lib/; then
+            echo "ERROR: Purged cloud/telemetry Dart import found in app/lib/" >&2
+            exit 1
+          fi
+          if grep -rnE "google-services|firebase-crashlytics|posthog-android|intercom-sdk" app/android/; then
+            echo "ERROR: Purged cloud/telemetry Gradle/Android ref found in app/android/" >&2
+            exit 1
+          fi
+          echo "Vendored backend and mobile source checks passed."
 
       - name: Run mock-agent-server smoke test and speech unit tests
         run: |

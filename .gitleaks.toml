@@ -1,0 +1,20 @@
+title = "reMIND gitleaks config"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Verified non-secret variable names and UI control fixture IDs from upstream Omi"
+paths = [
+  '''^backend/config/policy/batch\.py$''',
+  '''^backend/database/batch_pipeline_allowance_migration\.py$''',
+  '''^backend/database/batch_pipeline_coalescing\.py$''',
+  '''^backend/utils/batch_pipeline/allowance_hold\.py$''',
+  '''^app/lib/services/dev_controls/addressability_catalog\.dart$''',
+]
+regexes = [
+  '''key, explicit=flags''',
+  '''KEY = 'allowance_parking_v1\'''',
+  '''token=token, lease_until=now''',
+  '''rdaf2934440d6b578d73634beaa346288f9702bae8e7242ac870532b6ac43fb5c''',
+]

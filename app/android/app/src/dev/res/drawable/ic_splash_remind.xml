@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="288dp"
+    android:height="288dp"
+    android:viewportWidth="288"
+    android:viewportHeight="288">
+  <group
+      android:translateX="72"
+      android:translateY="72"
+      android:scaleX="1.333"
+      android:scaleY="1.333">
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#A638E8FF"
+        android:strokeWidth="2.3"
+        android:strokeLineCap="round"
+        android:pathData="M54,24 L54,31 M80,39 L74,42.5 M80,69 L74,65.5 M54,84 L54,77 M28,69 L34,65.5 M28,39 L34,42.5"/>
+    <path
+        android:fillColor="#00000000"
+        android:strokeWidth="3.6"
+        android:strokeLineJoin="round"
+        android:pathData="M54,31 L74,42.5 L74,65.5 L54,77 L34,65.5 L34,42.5 Z">
+      <aapt:attr name="android:strokeColor">
+        <gradient
+            android:type="linear"
+            android:startX="30"
+            android:startY="30"
+            android:endX="78"
+            android:endY="78">
+          <item android:offset="0.0" android:color="#FFEA6A2A"/>
+          <item android:offset="0.55" android:color="#FFE04F9E"/>
+          <item android:offset="1.0" android:color="#FF38E8FF"/>
+        </gradient>
+      </aapt:attr>
+    </path>
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFEA6A2A"
+        android:strokeWidth="2.8"
+        android:strokeLineCap="round"
+        android:pathData="M43,54 A11,11 0 0,1 65,54"/>
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#C838E8FF"
+        android:strokeWidth="2.0"
+        android:strokeLineCap="round"
+        android:pathData="M40.5,61 L67.5,61"/>
+    <path
+        android:fillColor="#FFEA6A2A"
+        android:pathData="M54,48.6 A5.4,5.4 0 1,0 54,59.4 A5.4,5.4 0 1,0 54,48.6 Z"/>
+    <path
+        android:fillColor="#FF38E8FF"
+        android:pathData="M54,19.4 A2.6,2.6 0 1,0 54,24.6 A2.6,2.6 0 1,0 54,19.4 Z M82,35.4 A2.6,2.6 0 1,0 82,40.6 A2.6,2.6 0 1,0 82,35.4 Z M82,67.4 A2.6,2.6 0 1,0 82,72.6 A2.6,2.6 0 1,0 82,67.4 Z M54,83.4 A2.6,2.6 0 1,0 54,88.6 A2.6,2.6 0 1,0 54,83.4 Z M26,67.4 A2.6,2.6 0 1,0 26,72.6 A2.6,2.6 0 1,0 26,67.4 Z M26,35.4 A2.6,2.6 0 1,0 26,40.6 A2.6,2.6 0 1,0 26,35.4 Z"/>
+  </group>
+</vector>

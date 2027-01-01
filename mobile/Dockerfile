@@ -8,8 +8,6 @@ ARG ANDROID_BUILD_TOOLS_PRIMARY=35.0.0
 ARG ANDROID_BUILD_TOOLS_LATEST=36.0.0
 ARG ANDROID_NDK_VERSION=28.2.13676358
 ARG ANDROID_CMAKE_VERSION=3.22.1
-ARG OMI_UPSTREAM_REPO=https://github.com/BasedHardware/omi.git
-ARG OMI_UPSTREAM_SHA=ffa1426a0f64551837f35cf261c4758c14b10b31
 
 ENV DEBIAN_FRONTEND=noninteractive \
     JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64 \
@@ -37,7 +35,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     zlib1g \
     && rm -rf /var/lib/apt/lists/*
 
-# Install Flutter SDK (pinned version matching upstream app/setup.sh)
+# Install Flutter SDK (pinned version matching app/setup.sh)
 RUN curl -fsSL "https://storage.googleapis.com/flutter_infra_release/releases/stable/linux/flutter_linux_${FLUTTER_VERSION}-stable.tar.xz" -o /tmp/flutter.tar.xz && \
     tar -xJf /tmp/flutter.tar.xz -C /opt && \
     rm -f /tmp/flutter.tar.xz && \
@@ -64,25 +62,7 @@ RUN mkdir -p "${ANDROID_SDK_ROOT}/cmdline-tools" && \
       "ndk;${ANDROID_NDK_VERSION}" \
       "cmake;${ANDROID_CMAKE_VERSION}"
 
-# Fetch pinned upstream Omi repo and apply self-hosted mobile patches
-WORKDIR /src/omi
-RUN git init . && \
-    git remote add origin "${OMI_UPSTREAM_REPO}" && \
-    git sparse-checkout init --cone && \
-    git sparse-checkout set app && \
-    git fetch --depth 1 --filter=blob:none origin "${OMI_UPSTREAM_SHA}" && \
-    git checkout --detach FETCH_HEAD
-
-COPY mobile/patches/ /tmp/mobile-patches/
-RUN for patch in /tmp/mobile-patches/*.patch; do \
-      [ -e "$patch" ] || continue; \
-      git apply --check "$patch"; \
-      git apply "$patch"; \
-    done && \
-    python3 /tmp/mobile-patches/apply_home_auth.py && \
-    rm -rf /tmp/mobile-patches
-
-COPY mobile/assets/fonts/ /src/omi/app/assets/fonts/
+COPY app/ /src/omi/app/
 
 WORKDIR /src/omi/app
 RUN flutter pub get

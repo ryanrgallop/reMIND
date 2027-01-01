@@ -174,7 +174,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /tmp/gradle-cache
-          key: android-gradle-${{ hashFiles('patches/upstream.env', 'mobile/patches/*.patch', 'mobile/assets/fonts/*') }}
+          key: android-gradle-${{ hashFiles('app/pubspec.yaml', 'app/android/**/*.gradle*', 'app/assets/fonts/*') }}
           restore-keys: |
             android-gradle-
 
@@ -191,12 +191,9 @@ jobs:
 
       - name: Build Android builder image
         run: |
-          source patches/upstream.env
           docker build \
             --platform linux/amd64 \
             -f mobile/Dockerfile \
-            --build-arg "OMI_UPSTREAM_REPO=${OMI_UPSTREAM_REPO}" \
-            --build-arg "OMI_UPSTREAM_SHA=${OMI_UPSTREAM_SHA}" \
             -t omi-selfhost-android-builder:ci \
             .
 

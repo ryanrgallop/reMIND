@@ -1,0 +1,14 @@
+.git
+.github
+dist
+data
+logs
+work
+.env
+.venv
+**/__pycache__
+**/.pytest_cache
+app/build
+app/.dart_tool
+wear/build
+wear/.gradle

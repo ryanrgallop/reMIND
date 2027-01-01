@@ -1,14 +1,10 @@
 # syntax=docker/dockerfile:1.7
 ARG PYTHON_BASE_IMAGE=python:3.11-slim-bookworm
 ARG UV_VERSION=0.11.13
-ARG OMI_UPSTREAM_REPO=https://github.com/BasedHardware/omi.git
-ARG OMI_UPSTREAM_SHA=ffa1426a0f64551837f35cf261c4758c14b10b31
 
 FROM ${PYTHON_BASE_IMAGE} AS builder
 
 ARG UV_VERSION
-ARG OMI_UPSTREAM_REPO
-ARG OMI_UPSTREAM_SHA
 
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -27,25 +23,13 @@ RUN python -m venv /opt/venv && \
     python3 -m pip install --no-cache-dir "uv==${UV_VERSION}"
 ENV PATH="/opt/venv/bin:$PATH"
 
-WORKDIR /src/omi
-RUN git init . && \
-    git remote add origin "${OMI_UPSTREAM_REPO}" && \
-    git fetch --depth 1 origin "${OMI_UPSTREAM_SHA}" && \
-    git checkout --detach FETCH_HEAD
-
-COPY patches/backend/ /tmp/patches/backend/
-COPY patches/auth/ /tmp/patches/auth/
-RUN for patch in /tmp/patches/backend/*.patch /tmp/patches/auth/*.patch; do \
-      [ -e "$patch" ] || continue; \
-      git apply --check "$patch"; \
-      git apply "$patch"; \
-    done
+COPY backend/requirements.txt /tmp/requirements.txt
 
 RUN uv pip install \
     --python /opt/venv/bin/python \
     --no-cache \
     --compile-bytecode \
-    -r /src/omi/backend/requirements.txt
+    -r /tmp/requirements.txt
 
 FROM ${PYTHON_BASE_IMAGE}
 
@@ -67,8 +51,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 ENV LD_PRELOAD="libjemalloc.so.2"
 
 COPY --from=builder /opt/venv /opt/venv
-COPY --from=builder /src/omi/.github/scripts/desktop_release_manifest.py /app/desktop_release_manifest_contract.py
-COPY --from=builder /src/omi/backend/ /app/
+COPY backend/ /app/
 COPY services/scheduler/ /opt/scheduler/
 
 RUN printf '[]\n' > /app/selfhost-releases.json && \

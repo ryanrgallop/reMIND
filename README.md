@@ -13,9 +13,9 @@ Self-hosted personal memory backend, Android client (**reMIND**), and Wear OS wa
 
 | Component | Path | Summary |
 | --- | --- | --- |
-| **Backend stack** | `docker-compose.yml`, `services/`, `patches/` | FastAPI backend, native email/password auth, Kor (Firestore on Postgres), Redis, Typesense, Qdrant, local signed audio storage, inline v3 audio merge, WeSpeaker diarization, Kokoro TTS, and scheduler |
-| **Android app (`reMIND`)** | `mobile/`, `scripts/build-android.sh` | Self-hosted Android client with runtime server URL, native auth, Ask-Agent chat & Phone Voice Mode (`AUTO`/`HOLD`), in-app Approvals sheet, Android Device Calendar sync, on-device Whisper STT, Omi BLE pendant support, and multi-device recording switcher |
-| **Wear OS companion** | `wear/`, `scripts/build-wear.sh` | Standalone Wear OS 3-6 watch recorder + Codec hands-free voice call UI (`AUTO`/`HOLD`), full-screen callback ringing, and wrist approval cards ([docs/WEAR_OS.md](docs/WEAR_OS.md)) |
+| **Backend stack** | `backend/`, `docker-compose.yml`, `services/` | FastAPI backend, native email/password auth, Kor (Firestore on Postgres), Redis, Typesense, Qdrant, local signed audio storage, inline v3 audio merge, WeSpeaker/pyannote diarization, Kokoro TTS, and scheduler |
+| **Android app (`reMIND`)** | `app/`, `mobile/`, `scripts/build-android.sh` | Self-hosted Android client with zero Firebase/telemetry SDKs, runtime server URL, native auth, built-in & external-agent Voice Mode (`AUTO`/`HOLD`), in-app Approvals sheet, Android Device Calendar sync, on-device Whisper STT, Omi BLE pendant support, and multi-device recording switcher |
+| **Wear OS companion** | `wear/`, `scripts/build-wear.sh` | Standalone Wear OS 3-6 watch recorder + Codec hands-free voice call UI (`AUTO`/`HOLD`) for built-in `reMIND` and external agents, full-screen callback ringing, and wrist approval cards ([docs/WEAR_OS.md](docs/WEAR_OS.md)) |
 | **MCP server** | `/v1/mcp`, [docs/MCP.md](docs/MCP.md) | Built-in Streamable HTTP MCP server with per-agent granular CRUD/speaker/triage scopes, permission presets, and `dry_run` previews |
 | **External agents** | `/v1/external-agents`, [docs/AGENTS.md](docs/AGENTS.md) | Route Ask-Agent chat and voice turns to OpenAI-compatible SSE servers or custom reMIND Agent Contract adapters (`scripts/mock-agent-server.py`) with 3-step per-agent TTS |
 | **Hardware overlays** | `docker-compose.gpu.yml`, `docker-compose.mlx.yml` | Optional Linux NVIDIA CUDA ([docs/GPU.md](docs/GPU.md)) and Apple Silicon Metal host-bridge ([docs/APPLE_SILICON.md](docs/APPLE_SILICON.md)) acceleration |
@@ -341,20 +341,14 @@ See [docs/GPU.md](docs/GPU.md) for `cu126`/`cu128` flavor selection, multi-GPU p
 
 See [docs/OPERATIONS.md](docs/OPERATIONS.md) for the full operations runbook.
 
-## Pinned Upstream Revision Policy
+## Upstream Lineage
 
-`reMIND` builds against exact upstream commit SHAs rather than floating branches so every patch series (`git apply --check`) and build remains reproducible:
+`reMIND` is a self-hosted fork originally derived from [`BasedHardware/omi`](https://github.com/BasedHardware/omi) at commit `ffa1426a0f64551837f35cf261c4758c14b10b31` (MIT License). Both `backend/` and `app/` live directly in this repository and evolve independently, pulling upstream features selectively when useful.
 
-| Upstream | Repository | Pinned Commit | Pin File | Patch Series |
-| --- | --- | --- | --- | --- |
-| Omi backend & mobile | `https://github.com/BasedHardware/omi.git` | `ffa1426a0f64551837f35cf261c4758c14b10b31` | [patches/upstream.env](patches/upstream.env) | `patches/backend/`, `patches/auth/`, `mobile/patches/` |
-| Kor (Firestore on Postgres) | `https://github.com/omelas-tech/kor.git` | `376abea79931c0d68893b9b699674ac092344b80` | [services/kor/upstream.env](services/kor/upstream.env) | `services/kor/patches/` |
-
-When bumping a pinned upstream SHA:
-
-1. Update `OMI_UPSTREAM_SHA` in [patches/upstream.env](patches/upstream.env) (and `OMI_INDEXES_SOURCE_SHA` / `KOR_UPSTREAM_SHA` in [services/kor/upstream.env](services/kor/upstream.env) if changed).
-2. Verify all patches apply cleanly against the new SHA with `git apply --check` and rebase any conflicting hunks.
-3. Rebuild images (`docker compose build`), run `bash ./scripts/hygiene.sh`, `python3 scripts/verify-stack.py --llm-mode mock --build`, `./scripts/restore-drill.sh`, and `./scripts/build-android.sh --api-url https://omi.example.com`.
+| Component | Upstream Source | How It's Maintained |
+| --- | --- | --- |
+| Backend & Android app (`backend/`, `app/`) | `BasedHardware/omi` @ `ffa1426a0f64551837f35cf261c4758c14b10b31` | Vendored directly in `backend/` and `app/` (no runtime clone or patch replay) |
+| Kor (`services/kor/`) | `omelas-tech/kor` @ `376abea79931c0d68893b9b699674ac092344b80` | Pinned in [services/kor/upstream.env](services/kor/upstream.env) + `services/kor/patches/` |
 
 ## Troubleshooting
 
@@ -378,11 +372,11 @@ When bumping a pinned upstream SHA:
 | BYO LLM & embeddings + local document Q&A | Supported | OpenAI-compatible `/v1` via `llm-shim` (Ollama, vLLM, OpenRouter, MLX) + local `/v1/files` extraction |
 | Local or external STT, speaker diarization, LID, TTS | Supported | CPU `whisper-small` default (`speech`), CUDA overlay (`docs/GPU.md`), Apple Silicon Metal overlay (`docs/APPLE_SILICON.md`), Kokoro TTS |
 | Streamable HTTP MCP server & scoped keys | Supported | Granular CRUD/speaker/triage/`agents.notify` scopes, presets, `dry_run` previews, and approval-gated writes ([docs/MCP.md](docs/MCP.md)) |
-| External agents, Voice Mode & async callbacks | Supported | OpenAI SSE + reMIND Agent Contract adapters, Option-A thread routing, 3-step per-agent TTS, Phone Voice Mode (`AUTO`/`HOLD`), and async `callback_ready` rings ([docs/AGENTS.md](docs/AGENTS.md)) |
+| External agents, Voice Mode & async callbacks | Supported | Built-in `reMIND` Voice Mode (`AUTO`/`HOLD`) works out of the box via local Kokoro TTS; optional OpenAI SSE + reMIND Agent Contract adapters, Option-A thread routing, 3-step per-agent TTS, and async `callback_ready` rings ([docs/AGENTS.md](docs/AGENTS.md)) |
 | Interactive action approvals (Phone & Watch) | Supported | Server-side queue for gated MCP mutations and external agent actions with `Allow once` / `Deny` cards on both Android phone and Wear OS watch (plus REST fallback) |
 | Backup, restore, upgrade & restore drill | Supported | `./scripts/backup.sh`, `./scripts/restore.sh`, `./scripts/upgrade.sh`, `./scripts/restore-drill.sh` (`docs/OPERATIONS.md`) |
-| Android mobile client (`mobile/`) | Supported (Android only) | `reMIND` APK builder (`./scripts/build-android.sh` + CI), native auth, runtime Server URL, Ask-Agent chat & Phone Voice Mode, in-app Approvals sheet, Android Device Calendar sync, on-device Whisper STT, signed playback, firmware 3.0.21 ring parser |
-| Wear OS watch companion (`wear/`) | Supported (Wear OS 3-6) | Silero VAD-gated Opus flash-buffered watch recorder (`./scripts/build-wear.sh` + unified CI), hands-free Codec voice calls with full-screen callback ringing, wrist approval cards, charging-only upload toggle, coexists with Omi pendant ([docs/WEAR_OS.md](docs/WEAR_OS.md)) |
+| Android mobile client (`app/`, `mobile/`) | Supported (Android only) | Prebuilt signed APKs on GitHub Releases or local build via `./scripts/build-android.sh`; native auth, runtime Server URL, built-in & external-agent Voice Mode, in-app Approvals sheet, Android Device Calendar sync, on-device Whisper STT, signed playback, firmware 3.0.21 ring parser |
+| Wear OS watch companion (`wear/`) | Supported (Wear OS 3-6) | Silero VAD-gated Opus flash-buffered watch recorder (`./scripts/build-wear.sh` + unified CI), hands-free Codec voice calls for built-in `reMIND` and external agents with full-screen callback ringing, wrist approval cards, charging-only upload toggle, coexists with Omi pendant ([docs/WEAR_OS.md](docs/WEAR_OS.md)) |
 | iOS mobile client | Not supported yet | Android-only currently; no iOS build or TestFlight packaging yet |
 | Push notifications (FCM) | Disabled by design | Firebase, Crashlytics, PostHog, Intercom, Upgrader, and Google/Apple Sign-In SDKs are removed from the mobile build; local alerts stay on-device |
 | Dream background agent sweeps | Opt-in (`DREAM_AGENT_ENABLED=true`) | Runs in `scheduler` during `DREAM_SWEEP_HOURS` (`1,2,3,4` local by default) on your BYO LLM (14B+/32K+ recommended) |

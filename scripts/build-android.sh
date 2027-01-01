@@ -107,22 +107,12 @@ OUT_DIR="$(dirname "$OUT_PATH")"
 OUT_FILE="$(basename "$OUT_PATH")"
 mkdir -p "$OUT_DIR"
 
-# Load pinned upstream repo + commit SHA if present
-if [[ -f "$ROOT_DIR/patches/upstream.env" ]]; then
-  # shellcheck disable=SC1091
-  source "$ROOT_DIR/patches/upstream.env"
-fi
-OMI_UPSTREAM_REPO="${OMI_UPSTREAM_REPO:-https://github.com/BasedHardware/omi.git}"
-OMI_UPSTREAM_SHA="${OMI_UPSTREAM_SHA:-ffa1426a0f64551837f35cf261c4758c14b10b31}"
-
 if [[ "$BUILD_IMAGE" == "true" ]] || ! docker image inspect "$IMAGE_TAG" >/dev/null 2>&1; then
   echo "==> Building Android builder image ($IMAGE_TAG)"
   docker build \
     --platform linux/amd64 \
     --network=host \
     -f "$ROOT_DIR/mobile/Dockerfile" \
-    --build-arg "OMI_UPSTREAM_REPO=$OMI_UPSTREAM_REPO" \
-    --build-arg "OMI_UPSTREAM_SHA=$OMI_UPSTREAM_SHA" \
     -t "$IMAGE_TAG" \
     "$ROOT_DIR"
 fi

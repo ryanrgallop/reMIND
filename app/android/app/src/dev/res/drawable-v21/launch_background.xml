@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item>
+        <color android:color="#0A071D"/>
+    </item>
+    <item android:drawable="@drawable/ic_splash_remind" android:gravity="center" android:width="180dp" android:height="180dp"/>
+</layer-list>
