@@ -20,8 +20,10 @@ Lightweight background scheduler and startup bootstrapper for `omi-selfhost` (ze
 
 ## One-Shot CLI
 
+The scheduler runs embedded inside `omi-backend` by default (`OMI_EMBED_SCHEDULER=true`), and one-shot tasks can be triggered manually inside `omi-backend`:
+
 ```bash
-docker compose exec scheduler python3 /opt/scheduler/scheduler.py --once bootstrap
-docker compose exec scheduler python3 /opt/scheduler/scheduler.py --once memory-maintenance
-docker compose exec scheduler python3 /opt/scheduler/scheduler.py --once daily-summary
+docker compose exec omi-backend python3 /opt/scheduler/scheduler.py --once bootstrap
+docker compose exec omi-backend python3 /opt/scheduler/scheduler.py --once memory-maintenance
+docker compose exec omi-backend python3 /opt/scheduler/scheduler.py --once daily-summary
 ```

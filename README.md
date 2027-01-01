@@ -66,22 +66,19 @@ Self-hosted personal memory backend, Android client (**reMIND**), and Wear OS wa
 flowchart LR
   Watch["Wear OS Watch (wear/)"] -->|"Bluetooth DataLayer"| Mobile["reMIND Android APK (mobile/)"]
   Pendant["Omi BLE Pendant"] -->|"BLE Audio"| Mobile
-  Mobile -->|"HTTP / WebSocket :8000"| Backend["omi-backend (:8080)"]
-  Backend -->|"WS proxy"| Pusher["omi-pusher (:8080)"]
-  Backend -->|"HTTP / loopback queue"| Finalizer["omi-finalizer (:8080)"]
-  Scheduler["scheduler (:8099)"] -->|"Outbox & cron loops"| Backend
+  Mobile -->|"HTTP / WebSocket :8000"| Backend["omi-backend (:8080, API + pusher + finalizer + scheduler)"]
 
-  Backend & Pusher & Finalizer & Scheduler --> Kor["kor (:6565, Firestore wire)"]
+  Backend --> Kor["kor (:6565, Firestore wire)"]
   Kor --> Postgres["postgres:16 (:5432)"]
-  Backend & Pusher & Finalizer & Scheduler --> Redis["redis:7 (:6379)"]
-  Backend & Scheduler --> Typesense["typesense:27.1 (:8108)"]
-  Backend & Scheduler --> PineconeQdrant["pinecone-qdrant (:8090)"]
+  Backend --> Redis["redis:7 (:6379)"]
+  Backend --> Typesense["typesense:27.1 (:8108)"]
+  Backend --> PineconeQdrant["pinecone-qdrant (:8090)"]
   PineconeQdrant --> Qdrant["qdrant:v1.13.4 (:6333)"]
 
-  Backend & Finalizer & Scheduler --> LLMShim["llm-shim (:8085)"]
+  Backend --> LLMShim["llm-shim (:8085)"]
   LLMShim -->|"OpenAI /v1 chat & embeddings"| BYOLLM["BYO LLM (Ollama / vLLM / OpenRouter / MLX)"]
 
-  Backend & Pusher & Finalizer --> Speech["speech (:8080, STT + WeSpeaker + LID)"]
+  Backend --> Speech["speech (:8080, STT + WeSpeaker + LID)"]
   Speech -.->|"STT_MODE=external"| HostSTT["External / MLX STT"]
 
   Backend --> TTS["tts-kokoro (:8095)"]
@@ -94,10 +91,7 @@ For service-by-service contracts, data flows, storage layout, and patch details,
 
 | Service | Internal Port | Host Port | Role |
 | --- | --- | --- | --- |
-| `omi-backend` | `8080` | `127.0.0.1:8000` | Main FastAPI API, native auth (`/v1/auth/*`), local blob storage (`/_local/storage`) |
-| `omi-pusher` | `8080` | - | Live audio streaming and transcript ingestion worker |
-| `omi-finalizer` | `8080` | - | Conversation finalization worker (loopback Cloud Tasks shim) |
-| `scheduler` | `8099` | - | Typesense bootstrap, memory maintenance, enrichment pull, v3 reconcile, daily summaries |
+| `omi-backend` | `8080` | `127.0.0.1:8000` | Unified FastAPI API, native auth (`/v1/auth/*`), local blob storage (`/_local/storage`), live audio pusher (`/v1/trigger/listen`), loopback finalizer/sync/audio-merge queues, and embedded background scheduler loops |
 | `kor` | `6565` | - | Firestore gRPC wire server backed by PostgreSQL with idempotent index bootstrap |
 | `postgres` | `5432` | - | PostgreSQL 16 storage for Kor documents and native auth |
 | `redis` | `6379` | - | Session state, sync jobs, and locks |

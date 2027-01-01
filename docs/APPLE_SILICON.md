@@ -6,7 +6,7 @@ Docker containers on macOS run inside a Linux VM and cannot access the Apple Sil
 
 | Workload | Where it runs | Endpoint bridged via `host.docker.internal` |
 | --- | --- | --- |
-| Core stack (`postgres`, `kor`, `redis`, `typesense`, `qdrant`, `pinecone-qdrant`, `omi-backend`, `omi-pusher`, `omi-finalizer`, `scheduler`) | Docker (ARM64) | Internal Compose network |
+| Core stack (`postgres`, `kor`, `redis`, `typesense`, `qdrant`, `pinecone-qdrant`, `omi-backend`) | Docker (ARM64) | Internal Compose network |
 | LLM chat & embeddings | macOS host (Metal: Ollama, oMLX, LM Studio, `mlx_lm.server`) | `llm-shim` -> `http://host.docker.internal:11434/v1` (or `:8800/v1` for oMLX) |
 | Speech-to-text (STT) | macOS host (Metal: `voxtral-asr`, `mlx_asr` / `parakeet-mlx`, `mlx-audio`) | `speech` (`STT_MODE=external`) -> `http://host.docker.internal:19081` |
 | Speaker diarization (WeSpeaker) & Language ID (Whisper-base) | Docker (`speech`, ARM64 CPU) or optional host URLs | Runs locally in `speech` by default; optional `MLX_EMBEDDING_URL` / `MLX_LID_URL` |

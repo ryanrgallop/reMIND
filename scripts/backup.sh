@@ -202,11 +202,11 @@ COMPOSE_NET="$(inspect_network "$QDRANT_CID")"
 
 PQ_CID="$(service_cid pinecone-qdrant)"
 LLM_CID="$(service_cid llm-shim)"
-SCHED_CID="$(service_cid scheduler)"
+SCHED_CID="$(service_cid omi-backend)"
 if [ -z "$SCHED_CID" ]; then
-  SCHED_CID="$(service_cid omi-backend)"
+  SCHED_CID="$(service_cid scheduler)"
 fi
-[ -n "$SCHED_CID" ] || die "Could not locate scheduler or omi-backend container to access omi_state volume"
+[ -n "$SCHED_CID" ] || die "Could not locate omi-backend or scheduler container to access omi_state volume"
 [ -n "$LLM_CID" ] || die "Could not locate llm-shim container to access llm_shim_files volume"
 
 HELPER_IMG="omi-selfhost-pinecone-qdrant:local"

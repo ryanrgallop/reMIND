@@ -40,6 +40,6 @@ services:
     environment:
       STT_MODEL: ${STT_MODEL:-whisper-base.en}
 
-  scheduler:
+  omi-backend:
     environment:
       MEMORY_MAINTENANCE_INTERVAL_SECONDS: ${MEMORY_MAINTENANCE_INTERVAL_SECONDS:-10}

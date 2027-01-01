@@ -37,3 +37,20 @@ import selfhost_dream  # noqa: E402
 selfhost_dream.install_backend_hooks()
 
 from main import app  # noqa: E402,F401
+
+if os.getenv("OMI_EMBED_PUSHER", "true").strip().lower() not in {"0", "false", "no", "off"}:
+    from routers import pusher as _pusher_router  # noqa: E402
+
+    app.include_router(_pusher_router.router)
+
+if os.getenv("OMI_EMBED_SCHEDULER", "true").strip().lower() not in {"0", "false", "no", "off"}:
+    import asyncio  # noqa: E402
+    import scheduler as _embedded_scheduler  # noqa: E402
+
+    @app.on_event("startup")  # type: ignore[reportDeprecated]
+    async def _start_embedded_scheduler() -> None:
+        await asyncio.to_thread(_embedded_scheduler.start_embedded_scheduler)
+
+    @app.on_event("shutdown")  # type: ignore[reportDeprecated]
+    async def _stop_embedded_scheduler() -> None:
+        await asyncio.to_thread(_embedded_scheduler.stop_embedded_scheduler)

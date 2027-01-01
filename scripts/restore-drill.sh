@@ -559,8 +559,8 @@ PY
 
 run_in_stack() {
   local sched_cid network
-  sched_cid="$(compose ps -q scheduler | head -n 1 | tr -d '[:space:]')"
-  [ -n "$sched_cid" ] || die "scheduler container not running in project=$PROJECT"
+  sched_cid="$(compose ps -q omi-backend | head -n 1 | tr -d '[:space:]')"
+  [ -n "$sched_cid" ] || die "omi-backend container not running in project=$PROJECT"
   network="$(docker inspect "$sched_cid" | python3 -c 'import json,sys; print(next(iter(json.load(sys.stdin)[0]["NetworkSettings"]["Networks"].keys())))')"
 
   local cid

@@ -10,7 +10,7 @@ Backup, restore, restore-drill, and upgrade procedures for `omi-selfhost`.
 | `qdrant_data` | `qdrant:/qdrant/storage` | Vector embeddings and payloads (`omi-local` or `PINECONE_INDEX_NAME`) | Yes (Qdrant snapshot API) |
 | `typesense_data` | `typesense:/data` | Conversation full-text search collections | Yes (Typesense snapshot API) |
 | `redis_data` | `redis:/data` | Sync jobs, locks, session state | Yes (RDB snapshot, restored to AOF) |
-| `omi_state` | `omi-backend`, `omi-pusher`, `omi-finalizer`, `scheduler` at `/data/omi-state` | Local audio buckets (`storage/`), speech profiles, offline sync payloads, scheduler state | Yes (`tar.gz` + per-file SHA-256) |
+| `omi_state` | `omi-backend` at `/data/omi-state` | Local audio buckets (`storage/`), speech profiles, offline sync payloads, scheduler state | Yes (`tar.gz` + per-file SHA-256) |
 | `llm_shim_files` | `llm-shim:/data/files` | Uploaded chat document attachments (PDF/DOCX/TXT/MD) | Yes (`tar.gz` + per-file SHA-256) |
 | `kokoro_cache` | `tts-kokoro:/data/kokoro-cache` | Downloaded Kokoro TTS weights | No (re-downloaded automatically) |
 | `speech_hf_cache` | `speech:/data/hf-cache` | Downloaded STT / speaker-embedding / LID weights | No (re-downloaded automatically) |
@@ -93,7 +93,7 @@ For non-interactive automation, pass `--yes`:
 What `scripts/restore.sh` does:
 
 1. Verifies `manifest.json` and every SHA-256 entry in `SHA256SUMS` before stopping any service.
-2. Stops writer and application services (`omi-backend`, `omi-pusher`, `omi-finalizer`, `scheduler`, `llm-shim`, `pinecone-qdrant`, `kor`).
+2. Stops writer and application services (`omi-backend`, `llm-shim`, `pinecone-qdrant`, `kor`).
 3. Drops and recreates the Postgres database, restores `postgres/kor.dump` via `pg_restore --exit-on-error`, and checks the `documents` row count.
 4. Clears existing Qdrant collections, uploads each `.snapshot` via Qdrant's snapshot upload API, and verifies restored `points_count`.
 5. Extracts the Typesense snapshot into `typesense_data`, starts Typesense, and verifies collection document counts.
@@ -136,7 +136,7 @@ What `scripts/upgrade.sh` does:
 
 1. Automatically runs `scripts/backup.sh` into `./backups/pre-upgrade-<UTC>` before changing any container or image (use `--skip-backup` only if you just took a verified backup).
 2. With `--pull`, pulls updated registry images (`postgres`, `redis`, `typesense`, `qdrant`).
-3. Rebuilds local images (`kor`, `pinecone-qdrant`, `llm-shim`, `tts-kokoro`, `speech`, `omi-backend`, `omi-pusher`, `omi-finalizer`, `scheduler`) unless `--no-build` is specified.
+3. Rebuilds local images (`kor`, `pinecone-qdrant`, `llm-shim`, `tts-kokoro`, `speech`, `omi-backend`) unless `--no-build` is specified.
 4. Recreates containers cleanly with `docker compose up -d --wait --remove-orphans` and confirms `omi-backend` reaches `healthy`.
 
 Preview planned steps without modifying anything using `--dry-run`:
@@ -165,5 +165,5 @@ docker compose build
 
 - **Restore fails with `SHA-256 mismatch`:** The backup archive was truncated or modified in transit. Re-transfer the backup and re-run `./scripts/restore.sh --verify-only <backup>`.
 - **Kor composite index errors after restore:** `kor` runs `kor index apply` and `kor index backfill` automatically on startup (`KOR_APPLY_INDEXES=true`). To force a full index backfill, restart `kor` once with `KOR_BACKFILL_FORCE=true`.
-- **Typesense collection missing after `--skip-typesense` backup:** `scheduler` recreates the `conversations` collection schema automatically on startup (`services/scheduler/typesense_bootstrap.py`).
+- **Typesense collection missing after `--skip-typesense` backup:** `omi-backend`'s embedded scheduler recreates the `conversations` collection schema automatically on startup (`services/scheduler/typesense_bootstrap.py`).
 - **Port already in use during `restore-drill.sh`:** The drill picks a free ephemeral port on `127.0.0.1` automatically; override with `OMI_BACKEND_PORT=<port>` if needed.

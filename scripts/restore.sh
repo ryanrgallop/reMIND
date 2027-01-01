@@ -276,13 +276,16 @@ compose up --no-start --no-build >/dev/null
 
 PQ_CID="$(service_cid pinecone-qdrant)"
 LLM_CID="$(service_cid llm-shim)"
-SCHED_CID="$(service_cid scheduler)"
+SCHED_CID="$(service_cid omi-backend)"
+if [ -z "$SCHED_CID" ]; then
+  SCHED_CID="$(service_cid scheduler)"
+fi
 TS_CID_STUB="$(service_cid typesense)"
 REDIS_CID_STUB="$(service_cid redis)"
 
 [ -n "$PQ_CID" ] || die "pinecone-qdrant container stub missing after compose up --no-start"
 [ -n "$LLM_CID" ] || die "llm-shim container stub missing after compose up --no-start"
-[ -n "$SCHED_CID" ] || die "scheduler container stub missing after compose up --no-start"
+[ -n "$SCHED_CID" ] || die "omi-backend container stub missing after compose up --no-start"
 
 HELPER_IMG="$(inspect_image "$PQ_CID")"
 

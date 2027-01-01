@@ -7,7 +7,7 @@
 1. **Fail-closed `/_local/storage` authentication:** When native auth (`OMI_AUTH_MODE=native` or `OMI_AUTH_JWT_SECRET`) is active, `/_local/storage` rejects unsigned requests with `401 Unauthorized` (and rejects hidden/internal metadata paths such as `.metadata/` or `.sessions/` with `403 Forbidden`).
 2. **Signed playback URLs:** `LocalBlob.generate_signed_url()` appends an HMAC-SHA256 signature and expiration timestamp (`?exp=<unix>&sig=<hmac>`) derived from `OMI_AUTH_JWT_SECRET` (or `OMI_LOCAL_STORAGE_SIGNING_SECRET` if explicitly overridden). Mobile audio players fetch signed URLs directly—including HTTP `Range` requests—without needing custom headers.
 3. **Bearer JWT owner access:** Requests carrying `Authorization: Bearer <access_token>` are also accepted when the blob path belongs to the authenticated user's UID; cross-user requests return `403 Forbidden`.
-4. **HTTPS link rewriting:** Internal Docker services (`speech`, `omi-finalizer`, `scheduler`) continue using `http://omi-backend:8080/_local/storage/...`. When a request arrives via a reverse proxy with `X-Forwarded-Proto: https` (or matching `OMI_PUBLIC_URL` / `OMI_LOCAL_STORAGE_PHONE_HOSTS`), `omi-backend` rewrites those links in JSON responses to your configured `https://` origin while preserving `?exp=...&sig=...`.
+4. **HTTPS link rewriting:** Internal Docker services (`speech`, `omi-backend`) continue using `http://omi-backend:8080/_local/storage/...`. When a request arrives via a reverse proxy with `X-Forwarded-Proto: https` (or matching `OMI_PUBLIC_URL` / `OMI_LOCAL_STORAGE_PHONE_HOSTS`), `omi-backend` rewrites those links in JSON responses to your configured `https://` origin while preserving `?exp=...&sig=...`.
 
 ## 1. Configure `.env`
 
@@ -25,7 +25,7 @@ Keep `OMI_BACKEND_BIND_HOST=127.0.0.1` (the default) so the unencrypted backend 
 Restart the backend services to pick up the new URL:
 
 ```bash
-docker compose up -d omi-backend omi-finalizer omi-pusher scheduler
+docker compose up -d omi-backend
 ```
 
 ### Proxy Header Trust (`OMI_FORWARDED_ALLOW_IPS`)
@@ -87,7 +87,7 @@ OMI_PUBLIC_URL=https://<machine>.<your-tailnet-domain>
 ```
 
 ```bash
-docker compose up -d omi-backend omi-finalizer omi-pusher scheduler
+docker compose up -d omi-backend
 ```
 
 4. Publish `http://127.0.0.1:8000` over HTTPS on your tailnet:

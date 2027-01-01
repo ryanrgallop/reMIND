@@ -49,13 +49,22 @@ def _init_storage_and_drop_privileges() -> None:
             continue
         p = Path(path)
         p.mkdir(parents=True, exist_ok=True)
-        os.chown(p, uid, gid)
+        if p.stat().st_uid != uid or p.stat().st_gid != gid:
+            os.chown(p, uid, gid)
         for root, dirs, files in os.walk(p):
-            os.chown(root, uid, gid)
+            st = os.lstat(root)
+            if st.st_uid != uid or st.st_gid != gid:
+                os.chown(root, uid, gid)
             for name in dirs:
-                os.chown(os.path.join(root, name), uid, gid)
+                full = os.path.join(root, name)
+                st = os.lstat(full)
+                if st.st_uid != uid or st.st_gid != gid:
+                    os.chown(full, uid, gid)
             for name in files:
-                os.chown(os.path.join(root, name), uid, gid)
+                full = os.path.join(root, name)
+                st = os.lstat(full)
+                if st.st_uid != uid or st.st_gid != gid:
+                    os.chown(full, uid, gid)
 
     if hasattr(os, "setgroups"):
         os.setgroups([])
@@ -370,6 +379,107 @@ def _bootstrap_with_retry(state: _HealthState, stop_event: threading.Event) -> N
         stop_event.wait(2.0)
 
 
+_embedded_stop_event: threading.Event | None = None
+_embedded_threads: list[threading.Thread] = []
+
+
+def _start_periodic_threads(stop_event: threading.Event) -> list[threading.Thread]:
+    threads = [
+        threading.Thread(
+            target=_run_loop,
+            args=(
+                "memory_maintenance",
+                _env_float("MEMORY_MAINTENANCE_INTERVAL_SECONDS", 300.0),
+                stop_event,
+                run_memory_maintenance_once,
+            ),
+            name="scheduler-memory-maintenance",
+            daemon=True,
+        ),
+        threading.Thread(
+            target=_run_loop,
+            args=(
+                "enrichment_pull",
+                _env_float("ENRICHMENT_PULL_INTERVAL_SECONDS", 15.0),
+                stop_event,
+                run_enrichment_pull_once,
+            ),
+            name="scheduler-enrichment-pull",
+            daemon=True,
+        ),
+        threading.Thread(
+            target=_run_loop,
+            args=(
+                "v3_reconcile",
+                _env_float("V3_RECONCILE_INTERVAL_SECONDS", 20.0),
+                stop_event,
+                lambda: asyncio.run(run_v3_reconcile_once()),
+            ),
+            name="scheduler-v3-reconcile",
+            daemon=True,
+        ),
+        threading.Thread(
+            target=_run_loop,
+            args=(
+                "daily_summary",
+                _env_float("DAILY_SUMMARY_INTERVAL_SECONDS", 900.0),
+                stop_event,
+                lambda: asyncio.run(run_daily_summary_once()),
+            ),
+            name="scheduler-daily-summary",
+            daemon=True,
+        ),
+        threading.Thread(
+            target=_run_loop,
+            args=(
+                "dream_sweep",
+                _env_float("DREAM_SWEEP_INTERVAL_SECONDS", 1800.0),
+                stop_event,
+                lambda: asyncio.run(run_dream_sweep_once()),
+            ),
+            name="scheduler-dream-sweep",
+            daemon=True,
+        ),
+    ]
+    for t in threads:
+        t.start()
+    return threads
+
+
+def start_embedded_scheduler() -> threading.Event:
+    """Bootstrap Typesense/Kor gates and start periodic loops inside omi-backend."""
+    global _embedded_stop_event, _embedded_threads
+    if _embedded_stop_event is not None and not _embedded_stop_event.is_set():
+        return _embedded_stop_event
+
+    import daily_summary_defaults
+
+    defaults = daily_summary_defaults.load_from_env()
+    daily_summary_defaults.save_shared_defaults(defaults)
+    daily_summary_defaults.install_backend_defaults(defaults)
+    install_v3_local_enqueue()
+
+    stop_event = threading.Event()
+    _embedded_stop_event = stop_event
+    state = _HealthState()
+    _bootstrap_with_retry(state, stop_event)
+    if not stop_event.is_set():
+        _embedded_threads = _start_periodic_threads(stop_event)
+    return stop_event
+
+
+def stop_embedded_scheduler(timeout: float = 5.0) -> None:
+    global _embedded_stop_event, _embedded_threads
+    stop_event = _embedded_stop_event
+    threads = list(_embedded_threads)
+    _embedded_stop_event = None
+    _embedded_threads = []
+    if stop_event is not None:
+        stop_event.set()
+    for t in threads:
+        t.join(timeout=max(0.1, timeout / max(1, len(threads))))
+
+
 def serve() -> int:
     _init_storage_and_drop_privileges()
     _init_backend_runtime()
@@ -392,60 +502,7 @@ def serve() -> int:
         server.shutdown()
         return 0
 
-    threads = [
-        threading.Thread(
-            target=_run_loop,
-            args=(
-                "memory_maintenance",
-                _env_float("MEMORY_MAINTENANCE_INTERVAL_SECONDS", 300.0),
-                stop_event,
-                run_memory_maintenance_once,
-            ),
-            daemon=True,
-        ),
-        threading.Thread(
-            target=_run_loop,
-            args=(
-                "enrichment_pull",
-                _env_float("ENRICHMENT_PULL_INTERVAL_SECONDS", 15.0),
-                stop_event,
-                run_enrichment_pull_once,
-            ),
-            daemon=True,
-        ),
-        threading.Thread(
-            target=_run_loop,
-            args=(
-                "v3_reconcile",
-                _env_float("V3_RECONCILE_INTERVAL_SECONDS", 20.0),
-                stop_event,
-                lambda: asyncio.run(run_v3_reconcile_once()),
-            ),
-            daemon=True,
-        ),
-        threading.Thread(
-            target=_run_loop,
-            args=(
-                "daily_summary",
-                _env_float("DAILY_SUMMARY_INTERVAL_SECONDS", 900.0),
-                stop_event,
-                lambda: asyncio.run(run_daily_summary_once()),
-            ),
-            daemon=True,
-        ),
-        threading.Thread(
-            target=_run_loop,
-            args=(
-                "dream_sweep",
-                _env_float("DREAM_SWEEP_INTERVAL_SECONDS", 1800.0),
-                stop_event,
-                lambda: asyncio.run(run_dream_sweep_once()),
-            ),
-            daemon=True,
-        ),
-    ]
-    for t in threads:
-        t.start()
+    _start_periodic_threads(stop_event)
 
     while not stop_event.is_set():
         stop_event.wait(1.0)

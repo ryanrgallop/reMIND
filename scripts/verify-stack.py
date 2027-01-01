@@ -288,12 +288,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             health = _wait_host_health(host_port)
             print(f"Host health check OK at http://127.0.0.1:{host_port}/v1/health -> {health}", flush=True)
 
-        scheduler_cid = _get_service_container_id(project, compose_files, "scheduler")
-        if not scheduler_cid:
-            raise RuntimeError(f"scheduler container not found in project {project}")
-
+        state_cid = _get_service_container_id(project, compose_files, "omi-backend") or backend_cid
         network = _resolve_compose_network(backend_cid)
-        sched_env = _extract_container_env(scheduler_cid)
+        sched_env = _extract_container_env(state_cid)
         runner_env = os.environ.copy()
 
         # Pass runtime environment keys by name (-e KEY) so values never appear in argv or logs.
@@ -331,7 +328,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             "--network",
             network,
             "--volumes-from",
-            f"{scheduler_cid}:ro",
+            f"{state_cid}:ro",
         ]
         for key in forwarded_keys:
             if key in sched_env:

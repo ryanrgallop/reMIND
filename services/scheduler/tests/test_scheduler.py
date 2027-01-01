@@ -672,3 +672,31 @@ def test_local_cloud_tasks_midflight_outage_does_not_burn_attempt(monkeypatch: p
         assert attempts_seen == [0, 0]
     finally:
         tasks.close()
+
+
+def test_embedded_scheduler_lifecycle_bootstraps_and_stops(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    import scheduler
+    import typesense_bootstrap
+    import daily_summary_defaults
+
+    monkeypatch.setenv("OMI_HARNESS_STATE_ROOT", str(tmp_path))
+    monkeypatch.setenv("MEMORY_MAINTENANCE_INTERVAL_SECONDS", "0")
+    monkeypatch.setenv("ENRICHMENT_PULL_INTERVAL_SECONDS", "0")
+    monkeypatch.setenv("V3_RECONCILE_INTERVAL_SECONDS", "0")
+    monkeypatch.setenv("DAILY_SUMMARY_INTERVAL_SECONDS", "0")
+    monkeypatch.setenv("DREAM_SWEEP_INTERVAL_SECONDS", "0")
+
+    calls: list[str] = []
+    monkeypatch.setattr(daily_summary_defaults, "install_backend_defaults", lambda d: calls.append(f"defaults:{d.hour}"))
+    monkeypatch.setattr(scheduler, "install_v3_local_enqueue", lambda: calls.append("v3_enqueue"))
+    monkeypatch.setattr(typesense_bootstrap, "ensure_all", lambda: calls.append("bootstrap") or {"typesense": "ok"})
+
+    stop_event = scheduler.start_embedded_scheduler()
+    try:
+        assert not stop_event.is_set()
+        assert "v3_enqueue" in calls
+        assert "bootstrap" in calls
+        assert (tmp_path / "daily-summary-defaults.json").is_file()
+    finally:
+        scheduler.stop_embedded_scheduler()
+    assert stop_event.is_set()
