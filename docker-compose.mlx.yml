@@ -5,17 +5,17 @@
 #
 # Bridges containerized Omi services to native macOS Metal servers via
 # host.docker.internal:
-#   - llm-shim   -> host LLM + embeddings (Ollama, oMLX, LM Studio, mlx_lm)
-#   - speech     -> host MLX STT (voxtral-asr, mlx_asr / parakeet-mlx, mlx-audio)
-#                   while keeping live-first queueing, WeSpeaker diarization,
-#                   and Whisper-base LID in Docker
-#   - tts-kokoro -> bundled ARM64 Kokoro ONNX by default, or optional host
-#                   MLX Kokoro when MLX_TTS_MODE=external (or TTS_MODE=external)
+#   - omi-backend -> embedded llm-shim targeting host LLM + embeddings
+#                    (Ollama, oMLX, LM Studio, mlx_lm)
+#   - speech      -> host MLX STT (voxtral-asr, mlx_asr / parakeet-mlx, mlx-audio)
+#                    while keeping live-first queueing, WeSpeaker diarization,
+#                    Whisper-base LID, and ARM64 Kokoro ONNX TTS (or optional
+#                    host MLX Kokoro when MLX_TTS_MODE=external) in Docker
 #
 # See docs/APPLE_SILICON.md for host server setup, ports, and verification.
 
 services:
-  llm-shim:
+  omi-backend:
     environment:
       LLM_BASE_URL: ${MLX_LLM_BASE_URL:-${LLM_BASE_URL:-http://host.docker.internal:11434/v1}}
       LLM_API_KEY: ${MLX_LLM_API_KEY:-${LLM_API_KEY:-local}}
@@ -43,11 +43,6 @@ services:
       DIARIZER_MODE: ${MLX_DIARIZER_MODE:-${DIARIZER_MODE:-auto}}
       DIARIZER_EXTERNAL_URL: ${MLX_DIARIZER_URL:-${DIARIZER_EXTERNAL_URL:-}}
       DIARIZER_EXTERNAL_API_KEY: ${MLX_DIARIZER_API_KEY:-${DIARIZER_EXTERNAL_API_KEY:-}}
-    extra_hosts: !override
-      - "host.docker.internal:${HOST_GATEWAY_IP:-host-gateway}"
-
-  tts-kokoro:
-    environment:
       TTS_MODE: ${MLX_TTS_MODE:-${TTS_MODE:-local}}
       TTS_EXTERNAL_URL: ${MLX_TTS_URL:-${TTS_EXTERNAL_URL:-http://host.docker.internal:8081/v1/audio/speech}}
       TTS_EXTERNAL_API_KEY: ${MLX_TTS_API_KEY:-${TTS_EXTERNAL_API_KEY:-}}

@@ -35,16 +35,17 @@ _v3_wakes_lock = threading.Lock()
 def _init_storage_and_drop_privileges() -> None:
     state_root = os.getenv("OMI_HARNESS_STATE_ROOT", "").strip()
     storage_root = os.getenv("OMI_LOCAL_STORAGE_ROOT", "").strip()
+    shim_files_dir = os.getenv("SHIM_FILES_DIR", "").strip()
     uid = int(os.getenv("OMI_SCHEDULER_UID", str(DEFAULT_UID)))
     gid = int(os.getenv("OMI_SCHEDULER_GID", str(DEFAULT_GID)))
 
     if os.geteuid() != 0:
-        for path in (state_root, storage_root):
+        for path in (state_root, storage_root, shim_files_dir):
             if path:
                 Path(path).mkdir(parents=True, exist_ok=True)
         return
 
-    for path in (state_root, storage_root):
+    for path in (state_root, storage_root, shim_files_dir):
         if not path:
             continue
         p = Path(path)

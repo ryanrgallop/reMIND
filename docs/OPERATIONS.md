@@ -11,8 +11,8 @@ Backup, restore, restore-drill, and upgrade procedures for `omi-selfhost`.
 | `typesense_data` | `typesense:/data` | Conversation full-text search collections | Yes (Typesense snapshot API) |
 | `redis_data` | `redis:/data` | Sync jobs, locks, session state | Yes (RDB snapshot, restored to AOF) |
 | `omi_state` | `omi-backend` at `/data/omi-state` | Local audio buckets (`storage/`), speech profiles, offline sync payloads, scheduler state | Yes (`tar.gz` + per-file SHA-256) |
-| `llm_shim_files` | `llm-shim:/data/files` | Uploaded chat document attachments (PDF/DOCX/TXT/MD) | Yes (`tar.gz` + per-file SHA-256) |
-| `kokoro_cache` | `tts-kokoro:/data/kokoro-cache` | Downloaded Kokoro TTS weights | No (re-downloaded automatically) |
+| `llm_shim_files` | `omi-backend:/data/files` | Uploaded chat document attachments (PDF/DOCX/TXT/MD) | Yes (`tar.gz` + per-file SHA-256) |
+| `kokoro_cache` | `speech:/data/kokoro-cache` | Downloaded Kokoro TTS weights | No (re-downloaded automatically) |
 | `speech_hf_cache` | `speech:/data/hf-cache` | Downloaded STT / speaker-embedding / LID weights | No (re-downloaded automatically) |
 
 ## Secrets and `.env`
@@ -93,7 +93,7 @@ For non-interactive automation, pass `--yes`:
 What `scripts/restore.sh` does:
 
 1. Verifies `manifest.json` and every SHA-256 entry in `SHA256SUMS` before stopping any service.
-2. Stops writer and application services (`omi-backend`, `llm-shim`, `pinecone-qdrant`, `kor`).
+2. Stops writer and application services (`omi-backend`, `pinecone-qdrant`, `kor`).
 3. Drops and recreates the Postgres database, restores `postgres/kor.dump` via `pg_restore --exit-on-error`, and checks the `documents` row count.
 4. Clears existing Qdrant collections, uploads each `.snapshot` via Qdrant's snapshot upload API, and verifies restored `points_count`.
 5. Extracts the Typesense snapshot into `typesense_data`, starts Typesense, and verifies collection document counts.
@@ -136,7 +136,7 @@ What `scripts/upgrade.sh` does:
 
 1. Automatically runs `scripts/backup.sh` into `./backups/pre-upgrade-<UTC>` before changing any container or image (use `--skip-backup` only if you just took a verified backup).
 2. With `--pull`, pulls updated registry images (`postgres`, `redis`, `typesense`, `qdrant`).
-3. Rebuilds local images (`kor`, `pinecone-qdrant`, `llm-shim`, `tts-kokoro`, `speech`, `omi-backend`) unless `--no-build` is specified.
+3. Rebuilds local images (`kor`, `pinecone-qdrant`, `speech`, `omi-backend`) unless `--no-build` is specified.
 4. Recreates containers cleanly with `docker compose up -d --wait --remove-orphans` and confirms `omi-backend` reaches `healthy`.
 
 Preview planned steps without modifying anything using `--dry-run`:

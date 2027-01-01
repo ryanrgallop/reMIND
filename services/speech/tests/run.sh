@@ -32,7 +32,8 @@ wait_http_ready() {
 }
 
 echo "Building speech and test images..."
-docker build --network=host -t "$SPEECH_IMAGE" "$SERVICE_DIR"
+REPO_ROOT="$(cd "$SERVICE_DIR/../.." && pwd)"
+docker build --network=host -f "$SERVICE_DIR/Dockerfile" -t "$SPEECH_IMAGE" "$REPO_ROOT"
 docker build --network=host -t "$SPEECH_TEST_IMAGE" -f "$SCRIPT_DIR/Dockerfile.test" "$SCRIPT_DIR"
 
 echo "Starting isolated speech-local, mock-external-stt, and speech-external stack ($COMPOSE_PROJECT_NAME)..."

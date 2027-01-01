@@ -23,25 +23,28 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     ffmpeg \
     libsndfile1 \
+    libespeak-ng1 \
+    espeak-ng-data \
     && rm -rf /var/lib/apt/lists/*
 
 RUN pip install --no-cache-dir --index-url "https://download.pytorch.org/whl/${TORCH_FLAVOR}" \
     "torch==2.8.0" "torchaudio==2.8.0"
 
-COPY requirements.txt /app/requirements.txt
-RUN pip install --no-cache-dir -r /app/requirements.txt && \
+COPY services/speech/requirements.txt /app/requirements.txt
+RUN pip install --no-cache-dir -r /app/requirements.txt kokoro-onnx==0.6.1 && \
     pip install --no-cache-dir --no-deps "pyannote-audio==4.0.3" && \
     if [ "${TORCH_FLAVOR}" != "cpu" ]; then \
       python3 -c 'import glob, pathlib; libs = sorted(set(glob.glob("/usr/local/lib/python*/site-packages/nvidia/*/lib"))); pathlib.Path("/etc/ld.so.conf.d/nvidia-pip.conf").write_text("\n".join(libs) + "\n")' && \
       ldconfig; \
     fi
 
-COPY app/ /app/app/
+COPY services/speech/app/ /app/app/
+COPY services/tts-kokoro/app/ /app/tts_app/
 
-RUN python3 -m compileall -q /app/app && \
+RUN python3 -m compileall -q /app/app /app/tts_app && \
     groupadd --system --gid 10001 speech && \
     useradd --system --uid 10001 --gid speech --no-create-home speech && \
-    mkdir -p /data/hf-cache && \
+    mkdir -p /data/hf-cache /data/kokoro-cache && \
     chown -R speech:speech /app /data
 
 USER speech

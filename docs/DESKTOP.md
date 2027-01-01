@@ -19,7 +19,7 @@ curl -fsS http://127.0.0.1:8001/healthz/live
 Key behaviors of `desktop-backend` in `omi-selfhost`:
 
 - **Native auth without Google ADC:** `desktop_asgi_shim.py` initializes Firebase Admin with the anonymous self-hosted credential bridge (`OMI_AUTH_MODE=native`), matching `omi-backend`, and mounts `/v1/auth/*` through `routers.auth`.
-- **No accidental cloud LLM egress:** `GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, and `DEEPGRAM_API_KEY` are blanked and `USE_VERTEX_AI=false`. OpenAI-compatible traffic routes through `llm-shim` (`http://llm-shim:8085/v1`).
+- **No accidental cloud LLM egress:** `GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, and `DEEPGRAM_API_KEY` are blanked and `USE_VERTEX_AI=false`. OpenAI-compatible traffic routes through `omi-backend`'s embedded `llm-shim` (`http://omi-backend:8085/v1`).
 - **Port override:** Bind host and port are controlled by `OMI_DESKTOP_BACKEND_BIND_HOST` (default `127.0.0.1`) and `OMI_DESKTOP_BACKEND_PORT` (default `8001`).
 
 ## 2. On-Device macOS Speech Cache (FluidAudio CoreML)

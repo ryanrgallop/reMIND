@@ -17,7 +17,8 @@
 services:
   speech:
     build:
-      context: ./services/speech
+      context: .
+      dockerfile: services/speech/Dockerfile
       network: host
       args:
         TORCH_FLAVOR: ${GPU_TORCH_FLAVOR:-cu126}

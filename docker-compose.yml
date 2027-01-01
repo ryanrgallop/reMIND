@@ -26,9 +26,9 @@ x-omi-common-env: &omi-common-env
   PINECONE_API_KEY: local
   PINECONE_INDEX_NAME: ${PINECONE_INDEX_NAME:-omi-local}
   PINECONE_CONTROLLER_HOST: http://pinecone-qdrant:8090
-  OPENAI_BASE_URL: http://llm-shim:8085/v1
+  OPENAI_BASE_URL: http://omi-backend:8085/v1
   OPENAI_API_KEY: ${LLM_API_KEY:-local}
-  OMI_LLM_GATEWAY_URL: http://llm-shim:8085
+  OMI_LLM_GATEWAY_URL: http://omi-backend:8085
   OMI_LLM_GATEWAY_FEATURE_MODE: gateway
   OMI_LLM_CHAT_AGENT_ROUTE: gateway
   OMI_LLM_GATEWAY_FIRST_BYTE_TIMEOUT_SECONDS: ${LLM_TIMEOUT_SECONDS:-300}
@@ -41,7 +41,7 @@ x-omi-common-env: &omi-common-env
   EXTERNAL_AGENT_CALLBACK_AUDIO_TTL_SECONDS: ${EXTERNAL_AGENT_CALLBACK_AUDIO_TTL_SECONDS:-1800}
   OMI_EXTERNAL_AGENTS_ALLOW_PRIVATE_NETS: ${OMI_EXTERNAL_AGENTS_ALLOW_PRIVATE_NETS:-}
   GEMINI_API_KEY: ""
-  OMI_GEMINI_TTS_URL: http://tts-kokoro:8095/v1beta/models/gemini-3.8-flash-lite-tts:streamGenerateContent?alt=sse
+  OMI_GEMINI_TTS_URL: http://speech:8080/v1beta/models/gemini-3.8-flash-lite-tts:streamGenerateContent?alt=sse
   HOSTED_PARAKEET_API_URL: http://speech:8080
   PARAKEET_BATCH_PRESSURE_POOL_HOST: speech
   PARAKEET_BATCH_PRESSURE_MIN_REPLICAS: "1"
@@ -276,72 +276,10 @@ services:
       start_period: 5s
       retries: 12
 
-  llm-shim:
-    build:
-      context: ./services/llm-shim
-      network: host
-    image: omi-selfhost-llm-shim:local
-    restart: unless-stopped
-    environment:
-      SHIM_HOST: 0.0.0.0
-      SHIM_PORT: "8085"
-      LLM_BASE_URL: ${LLM_BASE_URL:-http://host.docker.internal:11434/v1}
-      LLM_API_KEY: ${LLM_API_KEY:-local}
-      LLM_MODEL: ${LLM_MODEL:-qwen3:32b}
-      LLM_TIMEOUT_SECONDS: ${LLM_TIMEOUT_SECONDS:-300}
-      EMBED_BASE_URL: ${EMBED_BASE_URL:-${LLM_BASE_URL:-http://host.docker.internal:11434/v1}}
-      EMBED_API_KEY: ${EMBED_API_KEY:-${LLM_API_KEY:-local}}
-      EMBED_MODEL: ${EMBED_MODEL:-nomic-embed-text}
-      EMBED_DIMS: ${EMBED_DIMS:-768}
-      SHIM_FILES_DIR: /data/files
-    volumes:
-      - llm_shim_files:/data/files
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
-    healthcheck:
-      test:
-        [
-          "CMD",
-          "python3",
-          "-c",
-          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8085/health', timeout=2)",
-        ]
-      interval: 5s
-      timeout: 3s
-      start_period: 5s
-      retries: 12
-
-  tts-kokoro:
-    build:
-      context: ./services/tts-kokoro
-      network: host
-    image: omi-selfhost-tts-kokoro:local
-    restart: unless-stopped
-    environment:
-      TTS_HOST: 0.0.0.0
-      TTS_PORT: "8095"
-      TTS_MODE: ${TTS_MODE:-local}
-      TTS_EXTERNAL_URL: ${TTS_EXTERNAL_URL:-}
-      TTS_EXTERNAL_API_KEY: ${TTS_EXTERNAL_API_KEY:-}
-      TTS_EXTERNAL_MODEL: ${TTS_EXTERNAL_MODEL:-kokoro}
-      TTS_EXTERNAL_VOICE: ${TTS_EXTERNAL_VOICE:-}
-      TTS_EXTERNAL_TIMEOUT_SECONDS: ${TTS_EXTERNAL_TIMEOUT_SECONDS:-120}
-      TTS_EXTERNAL_VOICE_MIX_SEP: ${TTS_EXTERNAL_VOICE_MIX_SEP:-,}
-      KOKORO_CACHE_DIR: /data/kokoro-cache
-    volumes:
-      - kokoro_cache:/data/kokoro-cache
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
-    healthcheck:
-      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8095/health >/dev/null || exit 1"]
-      interval: 5s
-      timeout: 5s
-      start_period: 120s
-      retries: 24
-
   speech:
     build:
-      context: ./services/speech
+      context: .
+      dockerfile: services/speech/Dockerfile
       network: host
     image: omi-selfhost-speech:local
     restart: unless-stopped
@@ -367,8 +305,18 @@ services:
       DIARIZER_EXTERNAL_URL: ${DIARIZER_EXTERNAL_URL:-}
       DIARIZER_EXTERNAL_API_KEY: ${DIARIZER_EXTERNAL_API_KEY:-}
       SPEAKER_AHC_THRESHOLD: ${SPEAKER_AHC_THRESHOLD:-0.64}
+      TTS_ENABLED: "true"
+      TTS_MODE: ${TTS_MODE:-local}
+      TTS_EXTERNAL_URL: ${TTS_EXTERNAL_URL:-}
+      TTS_EXTERNAL_API_KEY: ${TTS_EXTERNAL_API_KEY:-}
+      TTS_EXTERNAL_MODEL: ${TTS_EXTERNAL_MODEL:-kokoro}
+      TTS_EXTERNAL_VOICE: ${TTS_EXTERNAL_VOICE:-}
+      TTS_EXTERNAL_TIMEOUT_SECONDS: ${TTS_EXTERNAL_TIMEOUT_SECONDS:-120}
+      TTS_EXTERNAL_VOICE_MIX_SEP: ${TTS_EXTERNAL_VOICE_MIX_SEP:-,}
+      KOKORO_CACHE_DIR: /data/kokoro-cache
     volumes:
       - speech_hf_cache:/data/hf-cache
+      - kokoro_cache:/data/kokoro-cache
     extra_hosts:
       - "host.docker.internal:host-gateway"
     healthcheck:
@@ -411,6 +359,18 @@ services:
       OMI_ROLE: all
       OMI_EMBED_PUSHER: "true"
       OMI_EMBED_SCHEDULER: "true"
+      OMI_EMBED_LLM_SHIM: "true"
+      SHIM_HOST: 0.0.0.0
+      SHIM_PORT: "8085"
+      LLM_BASE_URL: ${LLM_BASE_URL:-http://host.docker.internal:11434/v1}
+      LLM_API_KEY: ${LLM_API_KEY:-local}
+      LLM_MODEL: ${LLM_MODEL:-qwen3:32b}
+      LLM_TIMEOUT_SECONDS: ${LLM_TIMEOUT_SECONDS:-300}
+      EMBED_BASE_URL: ${EMBED_BASE_URL:-${LLM_BASE_URL:-http://host.docker.internal:11434/v1}}
+      EMBED_API_KEY: ${EMBED_API_KEY:-${LLM_API_KEY:-local}}
+      EMBED_MODEL: ${EMBED_MODEL:-nomic-embed-text}
+      EMBED_DIMS: ${EMBED_DIMS:-768}
+      SHIM_FILES_DIR: /data/files
       SYNC_DISPATCH_MODE: cloud_tasks
       SYNC_TASKS_PROJECT: omi-selfhost
       SYNC_TASKS_LOCATION: us-local1
@@ -442,6 +402,9 @@ services:
       DREAM_SWEEP_HOURS: ${DREAM_SWEEP_HOURS:-1,2,3,4}
     volumes:
       - omi_state:/data/omi-state
+      - llm_shim_files:/data/files
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     depends_on:
       kor:
         condition: service_healthy
@@ -451,14 +414,10 @@ services:
         condition: service_healthy
       pinecone-qdrant:
         condition: service_healthy
-      llm-shim:
-        condition: service_healthy
       speech:
         condition: service_healthy
-      tts-kokoro:
-        condition: service_healthy
     healthcheck:
-      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/v1/health >/dev/null || exit 1"]
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/v1/health >/dev/null && curl -fsS http://127.0.0.1:8085/health >/dev/null || exit 1"]
       interval: 5s
       timeout: 3s
       start_period: 30s

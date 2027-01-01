@@ -64,71 +64,80 @@ def _error_response(status_code: int, message: str) -> JSONResponse:
     )
 
 
-def create_app(config: Optional[TtsConfig] = None) -> FastAPI:
-    cfg = config or TtsConfig.from_env()
-    local_engine = LocalKokoroEngine(cfg) if cfg.mode == "local" else None
-    external_engine = ExternalSpeechEngine(cfg) if cfg.mode == "external" else None
-    engine: LocalKokoroEngine | ExternalSpeechEngine = (
-        local_engine if local_engine is not None else external_engine  # type: ignore[assignment]
-    )
+class TtsRuntime:
+    def __init__(self, config: Optional[TtsConfig] = None) -> None:
+        self.cfg = config or TtsConfig.from_env()
+        self.local_engine = LocalKokoroEngine(self.cfg) if self.cfg.mode == "local" else None
+        self.external_engine = ExternalSpeechEngine(self.cfg) if self.cfg.mode == "external" else None
+        self.engine: LocalKokoroEngine | ExternalSpeechEngine = (
+            self.local_engine if self.local_engine is not None else self.external_engine  # type: ignore[assignment]
+        )
+        self._loader_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="kokoro-load")
+        self.load_error: Optional[str] = None
+        self._loader_task: Optional[asyncio.Task[None]] = None
 
-    loader_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="kokoro-load")
-    load_error: Optional[str] = None
-    loader_task: Optional[asyncio.Task[None]] = None
+    @property
+    def ready(self) -> bool:
+        return (self.load_error is None) and self.engine.ready
 
-    async def _load_local() -> None:
-        nonlocal load_error
-        assert local_engine is not None
+    async def _load_local(self) -> None:
+        assert self.local_engine is not None
         loop = asyncio.get_running_loop()
         try:
-            await loop.run_in_executor(loader_pool, local_engine.load)
+            await loop.run_in_executor(self._loader_pool, self.local_engine.load)
         except Exception as exc:
-            load_error = f"{type(exc).__name__}: {exc}"
+            self.load_error = f"{type(exc).__name__}: {exc}"
             logger.exception("Failed to load local Kokoro engine: %s", exc)
 
-    @asynccontextmanager
-    async def lifespan(_app: FastAPI):
-        nonlocal loader_task
-        if local_engine is not None:
-            loader_task = asyncio.create_task(_load_local())
+    def start(self) -> None:
+        if self.local_engine is not None:
+            self._loader_task = asyncio.create_task(self._load_local())
         else:
             logger.info(
                 "TTS adapter ready in external mode -> %s (model=%s)",
-                cfg.external_url,
-                cfg.external_model,
+                self.cfg.external_url,
+                self.cfg.external_model,
             )
-        try:
-            yield
-        finally:
-            if loader_task is not None and not loader_task.done():
-                loader_task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await loader_task
-            await engine.close()
-            loader_pool.shutdown(wait=False)
 
-    app = FastAPI(title="omi-selfhost gemini-kokoro TTS adapter", lifespan=lifespan)
+    async def stop(self) -> None:
+        if self._loader_task is not None and not self._loader_task.done():
+            self._loader_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._loader_task
+        await self.engine.close()
+        self._loader_pool.shutdown(wait=False)
 
-    @app.get("/health")
-    async def health() -> JSONResponse:
-        ready = (load_error is None) and engine.ready
-        status = "ok" if ready else ("error" if load_error is not None else "loading")
+    def health_payload(self) -> dict[str, Any]:
+        ready = self.ready
+        status = "ok" if ready else ("error" if self.load_error is not None else "loading")
         body: dict[str, Any] = {
             "status": status,
             "ready": ready,
-            "mode": cfg.mode,
+            "mode": self.cfg.mode,
             "voices": len(VOICES),
             "sample_rate": SAMPLE_RATE,
         }
-        if local_engine is not None:
-            body["model"] = cfg.model_path.name
-            body["loaded_voices"] = local_engine.loaded_voices
+        if self.local_engine is not None:
+            body["model"] = self.cfg.model_path.name
+            body["loaded_voices"] = self.local_engine.loaded_voices
         else:
-            body["upstream_url"] = cfg.external_url
-            body["model"] = cfg.external_model
-        if load_error is not None:
-            body["error"] = load_error
-        return JSONResponse(status_code=200 if ready else 503, content=body)
+            body["upstream_url"] = self.cfg.external_url
+            body["model"] = self.cfg.external_model
+        if self.load_error is not None:
+            body["error"] = self.load_error
+        return body
+
+
+def register_tts_routes(app: FastAPI, runtime: TtsRuntime, *, include_health: bool = False) -> None:
+    cfg = runtime.cfg
+    engine = runtime.engine
+
+    if include_health:
+
+        @app.get("/health")
+        async def health() -> JSONResponse:
+            body = runtime.health_payload()
+            return JSONResponse(status_code=200 if body["ready"] else 503, content=body)
 
     @app.get("/voices")
     async def voices() -> JSONResponse:
@@ -159,8 +168,8 @@ def create_app(config: Optional[TtsConfig] = None) -> FastAPI:
         if len(text) > cfg.max_chars:
             return _error_response(400, "text too long")
 
-        if load_error is not None:
-            return _error_response(503, f"local TTS failed to initialize: {load_error}")
+        if runtime.load_error is not None:
+            return _error_response(503, f"local TTS failed to initialize: {runtime.load_error}")
         if not engine.ready:
             return _error_response(503, "local TTS is still loading")
 
@@ -291,8 +300,8 @@ def create_app(config: Optional[TtsConfig] = None) -> FastAPI:
             if not 0.5 <= speed <= 2.0:
                 return _error_response(400, "speed must be between 0.5 and 2.0")
 
-        if load_error is not None:
-            return _error_response(503, f"local TTS failed to initialize: {load_error}")
+        if runtime.load_error is not None:
+            return _error_response(503, f"local TTS failed to initialize: {runtime.load_error}")
         if not engine.ready:
             return _error_response(503, "local TTS is still loading")
 
@@ -339,6 +348,20 @@ def create_app(config: Optional[TtsConfig] = None) -> FastAPI:
 
         return StreamingResponse(pcm_stream(), status_code=200, media_type="audio/pcm")
 
+
+def create_app(config: Optional[TtsConfig] = None) -> FastAPI:
+    runtime = TtsRuntime(config)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        runtime.start()
+        try:
+            yield
+        finally:
+            await runtime.stop()
+
+    app = FastAPI(title="omi-selfhost gemini-kokoro TTS adapter", lifespan=lifespan)
+    register_tts_routes(app, runtime, include_health=True)
     return app
 
 

@@ -4,6 +4,7 @@ import asyncio
 import functools
 import logging
 import math
+import os
 import time
 import urllib.error
 import urllib.request
@@ -37,6 +38,14 @@ LIVE_QUEUE_BUDGET_CAP_SECONDS = 8.0
 
 def create_app(config: Optional[SpeechConfig] = None) -> FastAPI:
     cfg = config or SpeechConfig.from_env()
+    tts_enabled = os.getenv("TTS_ENABLED", "false").strip().lower() in {"1", "true", "on", "yes"}
+    tts_runtime = None
+    if tts_enabled:
+        from tts_app.config import TtsConfig
+        from tts_app.main import TtsRuntime, register_tts_routes
+
+        tts_runtime = TtsRuntime(TtsConfig.from_env())
+
     transcriber = SpeechTranscriber(cfg) if cfg.mounts_stt else None
     embedder = SpeakerEmbedder(cfg) if (cfg.mounts_embedding or cfg.mounts_stt) else None
     diarizer = SpeakerDiarizer(cfg) if cfg.mounts_stt else None
@@ -82,11 +91,15 @@ def create_app(config: Optional[SpeechConfig] = None) -> FastAPI:
     async def lifespan(_app: FastAPI):
         nonlocal loader_task
         loader_task = asyncio.create_task(_load_models())
+        if tts_runtime is not None:
+            tts_runtime.start()
         try:
             yield
         finally:
             if loader_task is not None and not loader_task.done():
                 loader_task.cancel()
+            if tts_runtime is not None:
+                await tts_runtime.stop()
             if transcriber is not None:
                 transcriber.close()
             if embedder is not None:
@@ -108,8 +121,9 @@ def create_app(config: Optional[SpeechConfig] = None) -> FastAPI:
         diar_ok = (not cfg.mounts_stt) or (diarizer is not None and diarizer.ready)
         lid_ok = (not cfg.mounts_lid) or (lid is not None and lid.ready)
         emb_ok = (not cfg.mounts_embedding) or (embedder is not None and embedder.ready)
-        ready = (load_error is None) and stt_ok and diar_ok and lid_ok and emb_ok
-        status = "healthy" if ready else ("error" if load_error is not None else "loading")
+        tts_ok = (tts_runtime is None) or tts_runtime.ready
+        ready = (load_error is None) and stt_ok and diar_ok and lid_ok and emb_ok and tts_ok
+        status = "healthy" if ready else ("error" if (load_error is not None or (tts_runtime is not None and tts_runtime.load_error is not None)) else "loading")
         body: Dict[str, Any] = {
             "status": status,
             "ready": ready,
@@ -129,10 +143,16 @@ def create_app(config: Optional[SpeechConfig] = None) -> FastAPI:
             "diarizer_device": diarizer.device if (cfg.mounts_stt and diarizer is not None) else None,
             "lid_enabled": cfg.mounts_lid,
             "embedding_enabled": cfg.mounts_embedding,
+            "tts_enabled": tts_runtime is not None,
         }
+        if tts_runtime is not None:
+            body["tts"] = tts_runtime.health_payload()
         if load_error is not None:
             body["error"] = load_error
         return JSONResponse(status_code=200 if ready else 503, content=body)
+
+    if tts_runtime is not None:
+        register_tts_routes(app, tts_runtime)
 
     def _probe_external_stt_sync() -> tuple[bool, Optional[str]]:
         base = cfg.stt_external_url.rstrip("/")
@@ -538,6 +558,9 @@ def create_app(config: Optional[SpeechConfig] = None) -> FastAPI:
                         }
                     },
                 )
+
+    if tts_runtime is not None:
+        register_tts_routes(app, tts_runtime, include_health=False)
 
     return app
 

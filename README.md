@@ -66,7 +66,7 @@ Self-hosted personal memory backend, Android client (**reMIND**), and Wear OS wa
 flowchart LR
   Watch["Wear OS Watch (wear/)"] -->|"Bluetooth DataLayer"| Mobile["reMIND Android APK (mobile/)"]
   Pendant["Omi BLE Pendant"] -->|"BLE Audio"| Mobile
-  Mobile -->|"HTTP / WebSocket :8000"| Backend["omi-backend (:8080, API + pusher + finalizer + scheduler)"]
+  Mobile -->|"HTTP / WebSocket :8000"| Backend["omi-backend (:8080 API + pusher + finalizer + scheduler, :8085 llm-shim)"]
 
   Backend --> Kor["kor (:6565, Firestore wire)"]
   Kor --> Postgres["postgres:16 (:5432)"]
@@ -75,14 +75,10 @@ flowchart LR
   Backend --> PineconeQdrant["pinecone-qdrant (:8090)"]
   PineconeQdrant --> Qdrant["qdrant:v1.13.4 (:6333)"]
 
-  Backend --> LLMShim["llm-shim (:8085)"]
-  LLMShim -->|"OpenAI /v1 chat & embeddings"| BYOLLM["BYO LLM (Ollama / vLLM / OpenRouter / MLX)"]
+  Backend -->|"OpenAI /v1 chat & embeddings"| BYOLLM["BYO LLM (Ollama / vLLM / OpenRouter / MLX)"]
 
-  Backend --> Speech["speech (:8080, STT + WeSpeaker + LID)"]
-  Speech -.->|"STT_MODE=external"| HostSTT["External / MLX STT"]
-
-  Backend --> TTS["tts-kokoro (:8095)"]
-  TTS -.->|"TTS_MODE=external"| HostTTS["External / MLX TTS"]
+  Backend --> Speech["speech (:8080, STT + WeSpeaker + LID + Kokoro TTS)"]
+  Speech -.->|"STT_MODE=external / TTS_MODE=external"| HostSTT["External / MLX STT & TTS"]
 ```
 
 For service-by-service contracts, data flows, storage layout, and patch details, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
@@ -91,16 +87,14 @@ For service-by-service contracts, data flows, storage layout, and patch details,
 
 | Service | Internal Port | Host Port | Role |
 | --- | --- | --- | --- |
-| `omi-backend` | `8080` | `127.0.0.1:8000` | Unified FastAPI API, native auth (`/v1/auth/*`), local blob storage (`/_local/storage`), live audio pusher (`/v1/trigger/listen`), loopback finalizer/sync/audio-merge queues, and embedded background scheduler loops |
+| `omi-backend` | `8080`, `8085` | `127.0.0.1:8000` | Unified FastAPI API, native auth (`/v1/auth/*`), local blob storage (`/_local/storage`), live audio pusher (`/v1/trigger/listen`), loopback finalizer/sync/audio-merge queues, embedded scheduler loops, and embedded OpenAI/files `llm-shim` (`:8085`) |
 | `kor` | `6565` | - | Firestore gRPC wire server backed by PostgreSQL with idempotent index bootstrap |
 | `postgres` | `5432` | - | PostgreSQL 16 storage for Kor documents and native auth |
 | `redis` | `6379` | - | Session state, sync jobs, and locks |
 | `typesense` | `8108` | - | Full-text conversation search |
 | `pinecone-qdrant` | `8090` | - | Pinecone REST adapter backed by Qdrant |
 | `qdrant` | `6333` | - | Vector storage for memory embeddings |
-| `llm-shim` | `8085` | - | OpenAI chat and embeddings adapter plus local `/v1/files` document extraction |
-| `speech` | `8080` | - | Local or external STT, WeSpeaker speaker embeddings/diarization, Whisper LID |
-| `tts-kokoro` | `8095` | - | Gemini-shaped SSE TTS backed by local `kokoro-onnx` or external `/v1/audio/speech` |
+| `speech` | `8080` | - | Local or external STT, WeSpeaker speaker embeddings/diarization, Whisper LID, and bundled Kokoro ONNX / external TTS |
 | `desktop-backend` | `8080` | `127.0.0.1:8001` | Optional (`--profile desktop`) FastAPI companion for desktop clients ([docs/DESKTOP.md](docs/DESKTOP.md)) |
 
 ## Prerequisites
@@ -168,10 +162,10 @@ Optional hardware-acceleration overlays:
 - **Linux NVIDIA GPU (CUDA):** `docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d --build --wait` (see [docs/GPU.md](docs/GPU.md))
 - **Apple Silicon Metal host bridge:** `./scripts/init-env.sh --provider mlx --force && docker compose -f docker-compose.yml -f docker-compose.mlx.yml up -d --wait` (see [docs/APPLE_SILICON.md](docs/APPLE_SILICON.md))
 
-On first boot, `speech` downloads WeSpeaker and `openai/whisper-base` (plus the configured `faster-whisper` model when `STT_MODE=local`), and `tts-kokoro` downloads `kokoro-v1.0.int8.onnx` and `voices-v1.0.bin`. Watch download and startup readiness with:
+On first boot, `speech` downloads WeSpeaker, `openai/whisper-base`, `kokoro-v1.0.int8.onnx`, and `voices-v1.0.bin` (plus the configured `faster-whisper` model when `STT_MODE=local`). Watch download and startup readiness with:
 
 ```bash
-docker compose logs -f speech tts-kokoro omi-backend
+docker compose logs -f speech omi-backend
 ```
 
 3. **Verify health and run the automated checks:**
@@ -346,8 +340,8 @@ See [docs/OPERATIONS.md](docs/OPERATIONS.md) for the full operations runbook.
 
 ## Troubleshooting
 
-- **`speech` or `tts-kokoro` reports unhealthy (`503`) on first boot:** Both containers download model weights into persistent volumes (`speech_hf_cache` and `kokoro_cache`) on first start. Inspect download progress with `docker compose logs -f speech tts-kokoro`.
-- **`llm-shim` fails with `Connection refused` to `host.docker.internal`:** Verify the host LLM server is running and bound to an address reachable by Docker (`0.0.0.0` for Colima/Linux bridges, or `127.0.0.1` for Docker Desktop/OrbStack), and check host firewall rules.
+- **`speech` reports unhealthy (`503`) on first boot:** `speech` downloads model weights into persistent volumes (`speech_hf_cache` and `kokoro_cache`) on first start. Inspect download progress with `docker compose logs -f speech`.
+- **`omi-backend` (embedded `llm-shim`) fails with `Connection refused` to `host.docker.internal`:** Verify the host LLM server is running and bound to an address reachable by Docker (`0.0.0.0` for Colima/Linux bridges, or `127.0.0.1` for Docker Desktop/OrbStack), and check host firewall rules.
 - **Qdrant vector dimension error after changing `EMBED_MODEL` or `EMBED_DIMS`:** Qdrant fixes collection vector dimensions at creation. Either switch `PINECONE_INDEX_NAME` to a new name or recreate the `qdrant_data` volume and re-embed.
 - **Port `8000` already in use:** Set `OMI_BACKEND_PORT=8010` in `.env` and update `OMI_LOCAL_STORAGE_PHONE_HOSTS` accordingly, or move co-located vLLM / oMLX servers to another port (such as `8800`).
 - **Docker build DNS failures on Colima:** Pass `--network=host` to manual `docker build` commands (`docker-compose.yml` and `scripts/build-android.sh` already set this).

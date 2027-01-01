@@ -201,13 +201,16 @@ COMPOSE_NET="$(inspect_network "$QDRANT_CID")"
 [ -n "$COMPOSE_NET" ] || die "Could not determine Docker network for project '$PROJECT'"
 
 PQ_CID="$(service_cid pinecone-qdrant)"
-LLM_CID="$(service_cid llm-shim)"
 SCHED_CID="$(service_cid omi-backend)"
 if [ -z "$SCHED_CID" ]; then
   SCHED_CID="$(service_cid scheduler)"
 fi
+LLM_CID="$(service_cid llm-shim)"
+if [ -z "$LLM_CID" ]; then
+  LLM_CID="$SCHED_CID"
+fi
 [ -n "$SCHED_CID" ] || die "Could not locate omi-backend or scheduler container to access omi_state volume"
-[ -n "$LLM_CID" ] || die "Could not locate llm-shim container to access llm_shim_files volume"
+[ -n "$LLM_CID" ] || die "Could not locate omi-backend or llm-shim container to access llm_shim_files volume"
 
 HELPER_IMG="omi-selfhost-pinecone-qdrant:local"
 if [ -n "$PQ_CID" ]; then

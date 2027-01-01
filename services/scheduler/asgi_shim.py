@@ -43,6 +43,35 @@ if os.getenv("OMI_EMBED_PUSHER", "true").strip().lower() not in {"0", "false", "
 
     app.include_router(_pusher_router.router)
 
+if os.getenv("OMI_EMBED_LLM_SHIM", "false").strip().lower() in {"1", "true", "on", "yes"}:
+    import sys  # noqa: E402
+    import threading  # noqa: E402
+
+    _llm_shim_root = "/opt/llm_shim"
+    if _llm_shim_root not in sys.path:
+        sys.path.insert(0, _llm_shim_root)
+    from app.config import Config as _ShimConfig  # noqa: E402
+    from app.shim import create_server as _create_llm_shim_server  # noqa: E402
+
+    _llm_shim_server = None
+
+    @app.on_event("startup")  # type: ignore[reportDeprecated]
+    async def _start_embedded_llm_shim() -> None:
+        global _llm_shim_server
+        cfg = _ShimConfig.from_env()
+        srv = _create_llm_shim_server(cfg)
+        _llm_shim_server = srv
+        threading.Thread(target=srv.serve_forever, name="embedded-llm-shim", daemon=True).start()
+
+    @app.on_event("shutdown")  # type: ignore[reportDeprecated]
+    async def _stop_embedded_llm_shim() -> None:
+        global _llm_shim_server
+        srv = _llm_shim_server
+        _llm_shim_server = None
+        if srv is not None:
+            srv.shutdown()
+            srv.server_close()
+
 if os.getenv("OMI_EMBED_SCHEDULER", "true").strip().lower() not in {"0", "false", "no", "off"}:
     import asyncio  # noqa: E402
     import scheduler as _embedded_scheduler  # noqa: E402

@@ -24,12 +24,14 @@ RUN python -m venv /opt/venv && \
 ENV PATH="/opt/venv/bin:$PATH"
 
 COPY backend/requirements.txt /tmp/requirements.txt
+COPY services/llm-shim/requirements.txt /tmp/llm-shim-requirements.txt
 
 RUN uv pip install \
     --python /opt/venv/bin/python \
     --no-cache \
     --compile-bytecode \
-    -r /tmp/requirements.txt
+    -r /tmp/requirements.txt \
+    -r /tmp/llm-shim-requirements.txt
 
 FROM ${PYTHON_BASE_IMAGE}
 
@@ -53,13 +55,18 @@ ENV LD_PRELOAD="libjemalloc.so.2"
 COPY --from=builder /opt/venv /opt/venv
 COPY backend/ /app/
 COPY services/scheduler/ /opt/scheduler/
+COPY services/llm-shim/app/ /opt/llm_shim/app/
+
+ENV TIKTOKEN_CACHE_DIR=/opt/tiktoken-cache
 
 RUN printf '[]\n' > /app/selfhost-releases.json && \
-    chmod -R a+rX /opt/scheduler && \
-    python -m compileall -q -j 0 -x '(^|/)tests/' /app && \
+    mkdir -p /opt/tiktoken-cache /data/files && \
+    python -c "import tiktoken; tiktoken.get_encoding('cl100k_base')" && \
+    chmod -R a+rX /opt/scheduler /opt/llm_shim /opt/tiktoken-cache && \
+    python -m compileall -q -j 0 -x '(^|/)tests/' /app /opt/llm_shim && \
     groupadd --system --gid 10001 omi && \
     useradd --system --uid 10001 --gid omi --no-create-home omi && \
-    chown -R omi:omi /app
+    chown -R omi:omi /app /data/files
 
 ENV PYTHONPATH="/app:/opt/scheduler"
 

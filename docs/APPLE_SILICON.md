@@ -7,10 +7,10 @@ Docker containers on macOS run inside a Linux VM and cannot access the Apple Sil
 | Workload | Where it runs | Endpoint bridged via `host.docker.internal` |
 | --- | --- | --- |
 | Core stack (`postgres`, `kor`, `redis`, `typesense`, `qdrant`, `pinecone-qdrant`, `omi-backend`) | Docker (ARM64) | Internal Compose network |
-| LLM chat & embeddings | macOS host (Metal: Ollama, oMLX, LM Studio, `mlx_lm.server`) | `llm-shim` -> `http://host.docker.internal:11434/v1` (or `:8800/v1` for oMLX) |
+| LLM chat & embeddings | macOS host (Metal: Ollama, oMLX, LM Studio, `mlx_lm.server`) | `omi-backend` (embedded `llm-shim` `:8085`) -> `http://host.docker.internal:11434/v1` (or `:8800/v1` for oMLX) |
 | Speech-to-text (STT) | macOS host (Metal: `voxtral-asr`, `mlx_asr` / `parakeet-mlx`, `mlx-audio`) | `speech` (`STT_MODE=external`) -> `http://host.docker.internal:19081` |
 | Speaker diarization (WeSpeaker) & Language ID (Whisper-base) | Docker (`speech`, ARM64 CPU) or optional host URLs | Runs locally in `speech` by default; optional `MLX_EMBEDDING_URL` / `MLX_LID_URL` |
-| Text-to-speech (Kokoro) | Docker (`tts-kokoro`, ARM64 CPU ONNX) or optional host MLX | `TTS_MODE=local` by default; set `MLX_TTS_MODE=external` for `http://host.docker.internal:8081/v1/audio/speech` |
+| Text-to-speech (Kokoro) | Docker (`speech`, ARM64 CPU ONNX) or optional host MLX | `TTS_MODE=local` by default; set `MLX_TTS_MODE=external` for `http://host.docker.internal:8081/v1/audio/speech` |
 
 Because `speech` runs in `STT_MODE=external`, it does not download or load CPU `faster-whisper` weights, while still providing Omi's live-first priority queue, `/v2/transcribe`, `WS /v3/stream`, `/batch/metrics`, custom vocabulary keyterms forwarding, WeSpeaker speaker embeddings/diarization, and Whisper-base language gating.
 
@@ -150,16 +150,16 @@ After booting the stack with `-f docker-compose.mlx.yml`, confirm the containers
 docker compose -f docker-compose.yml -f docker-compose.mlx.yml exec -T speech \
   curl -fsS http://127.0.0.1:8080/health
 
-# 2. Confirm llm-shim reaches the host LLM over host.docker.internal
-docker compose -f docker-compose.yml -f docker-compose.mlx.yml exec -T llm-shim \
+# 2. Confirm embedded llm-shim inside omi-backend reaches the host LLM over host.docker.internal
+docker compose -f docker-compose.yml -f docker-compose.mlx.yml exec -T omi-backend \
   python3 -c "import json, urllib.request; \
   req = urllib.request.Request('http://127.0.0.1:8085/v1/chat/completions', \
     data=json.dumps({'model':'auto','messages':[{'role':'user','content':'Reply with ok'}]}).encode(), \
     headers={'Content-Type':'application/json'}); \
   print(urllib.request.urlopen(req, timeout=30).read().decode()[:200])"
 
-# 3. Confirm llm-shim reaches host embeddings
-docker compose -f docker-compose.yml -f docker-compose.mlx.yml exec -T llm-shim \
+# 3. Confirm embedded llm-shim inside omi-backend reaches host embeddings
+docker compose -f docker-compose.yml -f docker-compose.mlx.yml exec -T omi-backend \
   python3 -c "import json, urllib.request; \
   req = urllib.request.Request('http://127.0.0.1:8085/v1/embeddings', \
     data=json.dumps({'model':'auto','input':'host bridge check'}).encode(), \

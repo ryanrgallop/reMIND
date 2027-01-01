@@ -1052,7 +1052,7 @@ PROOFS: List[Tuple[int, str, Callable[[SuiteContext], Dict[str, Any]]]] = [
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="omi-selfhost E2E verification suite")
     parser.add_argument("--backend-url", default=os.getenv("E2E_BACKEND_URL", "http://omi-backend:8080"))
-    parser.add_argument("--tts-url", default=os.getenv("E2E_TTS_URL", "http://tts-kokoro:8095"))
+    parser.add_argument("--tts-url", default=os.getenv("E2E_TTS_URL", "http://speech:8080"))
     parser.add_argument("--qdrant-url", default=os.getenv("E2E_QDRANT_URL", "http://qdrant:6333"))
     parser.add_argument("--typesense-url", default=os.getenv("E2E_TYPESENSE_URL", "http://typesense:8108"))
     parser.add_argument("--typesense-api-key", default=os.getenv("TYPESENSE_API_KEY", "change-me-typesense-key"))

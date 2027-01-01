@@ -176,10 +176,10 @@ import audio_synth  # noqa: E402
 
 
 BACKEND_URL = "http://omi-backend:8080"
-TTS_URL = "http://tts-kokoro:8095"
+TTS_URL = "http://speech:8080"
 QDRANT_URL = "http://qdrant:6333"
 TYPESENSE_URL = "http://typesense:8108"
-LLM_SHIM_URL = "http://llm-shim:8085"
+LLM_SHIM_URL = "http://omi-backend:8085"
 PINECONE_INDEX = os.getenv("PINECONE_INDEX_NAME", "omi-local")
 TYPESENSE_API_KEY = os.getenv("TYPESENSE_API_KEY", "change-me-typesense-key")
 STORAGE_ROOT = Path(os.getenv("OMI_LOCAL_STORAGE_ROOT", "/data/omi-state/storage"))
@@ -579,9 +579,9 @@ run_in_stack() {
     -e TYPESENSE_PROTOCOL=http \
     -e PINECONE_API_KEY=local \
     -e PINECONE_CONTROLLER_HOST=http://pinecone-qdrant:8090 \
-    -e OPENAI_BASE_URL=http://llm-shim:8085/v1 \
+    -e OPENAI_BASE_URL=http://omi-backend:8085/v1 \
     -e OPENAI_API_KEY=local \
-    -e OMI_LLM_GATEWAY_URL=http://llm-shim:8085 \
+    -e OMI_LLM_GATEWAY_URL=http://omi-backend:8085 \
     -e OMI_LLM_GATEWAY_FEATURE_MODE=gateway \
     -e OMI_ENV_STAGE=local \
     -e OMI_AUTH_MODE=native \
