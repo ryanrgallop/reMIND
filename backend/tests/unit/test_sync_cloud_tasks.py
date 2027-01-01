@@ -1227,6 +1227,7 @@ def _load_sync_router_for_fast_path():
     from utils.sync import lanes as actual_sync_lanes, rate_limit as actual_rl
     from utils import capture_evidence as actual_capture_evidence
 
+    before_modules = dict(sys.modules)
     saved_modules = {}
     prior_utils_sync = sys.modules.get('utils.sync')
     mock_sync_jobs = MagicMock()
@@ -1587,6 +1588,10 @@ def _load_sync_router_for_fast_path():
     module._stage_files_to_gcs = MagicMock()
     module._cleanup_files = MagicMock()
     module._finalize_sync_job_failure = AsyncMock()
+
+    for mod_name in set(before_modules) | set(sys.modules):
+        if sys.modules.get(mod_name) is not before_modules.get(mod_name):
+            saved_modules[mod_name] = before_modules.get(mod_name)
 
     return module, saved_modules, mock_sync_jobs, BytesIO, sync_dispatch_fallback_calls, sync_dispatch_attempt_modes
 

@@ -54,22 +54,16 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Build omi-backend runtime image and run selfhost unit tests
+      - name: Build omi-backend runtime image and run full backend + scheduler unit tests
         run: |
           docker build -f omi-backend/Dockerfile -t omi-selfhost-runtime:ci .
-          docker run --rm -e PYTHONDONTWRITEBYTECODE=1 --entrypoint pytest omi-selfhost-runtime:ci -q -o cache_dir=/tmp/pytest-cache \
-            tests/unit/test_selfhost_mcp_scopes.py \
-            tests/unit/test_selfhost_external_agents.py \
-            tests/unit/test_selfhost_external_agent_adapters.py \
-            tests/unit/test_selfhost_external_agent_routing.py \
-            tests/unit/test_selfhost_approval_queue.py \
-            tests/unit/test_selfhost_voice_callbacks.py \
-            tests/unit/test_selfhost_agents_hardening.py \
-            tests/unit/test_selfhost_companion_session.py \
-            tests/unit/test_selfhost_refresh_grace.py \
-            tests/unit/test_proactive_voice_rings.py \
-            tests/unit/test_selfhost_sync_speaker_matching.py \
-            tests/unit/test_selfhost_builtin_voice_turn.py
+          docker run --rm -e PYTHONDONTWRITEBYTECODE=1 --entrypoint pytest \
+            -v "$PWD/tests:/opt/repo-tests:ro" \
+            omi-selfhost-runtime:ci -q -o cache_dir=/tmp/pytest-cache \
+            tests/unit/ \
+            /opt/scheduler/tests/test_scheduler.py \
+            /opt/repo-tests/e2e/test_e2e_helpers.py \
+            /opt/repo-tests/e2e/test_hybrid_retrieval.py
 
   wear-os:
     name: Wear OS Unit Tests & APK Build

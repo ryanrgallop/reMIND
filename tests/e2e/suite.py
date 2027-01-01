@@ -451,21 +451,32 @@ async def _run_proof_1_live_listen_async(ctx: SuiteContext) -> Dict[str, Any]:
         assert action_items_struct or tasks_list, f"No tasks/action_items created from live conversation: {structured}"
 
         # Verify grounded canonical memory extraction from the live conversation (L1 observation intake)
-        # AND verify /v3/memories write + read lifecycle.
-        maint_notes = _trigger_memory_maintenance(ctx.uid)
-        ctx.log(f"memory maintenance after live listen: {maint_notes}")
-
+        # AND verify /v3/memories write + read lifecycle. When Pass 1 ran before audio_files flushed,
+        # the late speaker-identity retry resolves the owner and triggers extract_memories ~1s later.
         db = _init_firestore_client(ctx.firestore_project)
-        extracted_obs = [
-            d.to_dict()
-            for d in db.collection("users").document(ctx.uid).collection("memory_items").stream()
-            if (d.to_dict() or {}).get("source_id") == conv_id
-            or any(
-                (ev.get("source_id") == conv_id)
-                for ev in ((d.to_dict() or {}).get("evidence") or [])
-                if isinstance(ev, dict)
-            )
-        ]
+
+        def _query_extracted_obs() -> List[Dict[str, Any]]:
+            return [
+                d.to_dict()
+                for d in db.collection("users").document(ctx.uid).collection("memory_items").stream()
+                if (d.to_dict() or {}).get("source_id") == conv_id
+                or any(
+                    (ev.get("source_id") == conv_id)
+                    for ev in ((d.to_dict() or {}).get("evidence") or [])
+                    if isinstance(ev, dict)
+                )
+            ]
+
+        extracted_obs: List[Dict[str, Any]] = []
+        maint_notes: List[str] = []
+        obs_deadline = time.monotonic() + 15.0
+        while True:
+            maint_notes = _trigger_memory_maintenance(ctx.uid)
+            extracted_obs = _query_extracted_obs()
+            if extracted_obs or time.monotonic() >= obs_deadline:
+                break
+            time.sleep(0.5)
+        ctx.log(f"memory maintenance after live listen: {maint_notes}")
 
         r_mem = client.get("/v3/memories", headers=ctx.auth_headers, params={"limit": 50})
         assert r_mem.status_code == 200, f"GET /v3/memories failed: {r_mem.status_code}"

@@ -32,9 +32,12 @@ apply_consolidation_decision = None
 
 @pytest.fixture(scope="module", autouse=True)
 def _consolidation_apply_import_isolation():
-    saved = snapshot_sys_modules(CONSOLIDATION_APPLY_STUB_MODULE_NAMES)
+    before = dict(sys.modules)
     touched = install_consolidation_apply_stubs()
-    saved.update(snapshot_sys_modules(touched))
+    saved = {
+        name: before.get(name)
+        for name in dict.fromkeys((*CONSOLIDATION_APPLY_STUB_MODULE_NAMES, *touched))
+    }
     ensure_utils_memory_packages_importable()
 
     for stale_module in ("database.memory_apply_store", "utils.memory.canonical_consolidation"):

@@ -716,11 +716,11 @@ def module_import_isolation(
 
     class _Isolation:
         def __enter__(self):
+            before = dict(sys.modules)
             names = list(dict.fromkeys(["database._client", *extra_names]))
-            self._saved = snapshot_sys_modules(names)
             install_database_client_stub()
             touched = install_fn()
-            self._saved.update(snapshot_sys_modules(touched))
+            self._saved = {name: before.get(name) for name in dict.fromkeys([*names, *touched])}
             return self
 
         def __exit__(self, *exc):

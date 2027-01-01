@@ -41,7 +41,7 @@ import database.users as users_db
 from database.audio_timeline import COVERAGE_TOLERANCE_SECONDS
 from models.conversation import Conversation, ConversationSpeakers
 from models.transcript_segment import SpeakerIdentityStatus, TranscriptSegment
-from utils.conversations.owner_attribution import _positive_owner
+from utils.conversations.owner_attribution import _positive_owner, confident_owner_segments
 from utils.conversations.audio_placement import (
     AudioPlacement,
     PreparedAudioCoverage,
@@ -1131,6 +1131,19 @@ def refresh_completed_speaker_identity(uid: str, conversation_id: str, *, candid
             on_committed_identity=record_owner_identity_repair,
             on_outcome=observe_cas,
         )
+        if committed and not raw.get('discarded') and not raw.get('l1_llm_input_hash'):
+            from config.refactor_modes import serving_for
+
+            if serving_for('SPEAKER_EVIDENCE_MODE', uid) and confident_owner_segments(conversation.transcript_segments):
+                try:
+                    from utils.conversations.process_conversation import extract_memories
+
+                    extract_memories(uid, conversation)
+                except Exception as mem_error:
+                    logger.warning(
+                        'event=speaker_identity_refresh_memories outcome=failed exception_type=%s',
+                        type(mem_error).__name__,
+                    )
         return committed
     except Exception as error:
         if not terminal_observed:
