@@ -105,13 +105,6 @@ esac
 APP_DIR="/src/omi/app"
 cd "$APP_DIR"
 
-# Configure Firebase local placeholder files (telemetry/Crashlytics/FCM are disabled at build & runtime)
-mkdir -p android/app/src/dev android/app/src/prod
-cp lib/firebase_options_local.dart lib/firebase_options_dev.dart
-cp lib/firebase_options_local.dart lib/firebase_options_prod.dart
-cp setup/prebuilt/google-services-local.json android/app/src/dev/google-services.json
-cp setup/prebuilt/google-services-local.json android/app/src/prod/google-services.json
-
 # Signing keystore: use mounted /keystore/key.properties when provided, else prebuilt debug keystore
 if [[ -f /keystore/key.properties ]]; then
   install -m 600 /keystore/key.properties android/key.properties

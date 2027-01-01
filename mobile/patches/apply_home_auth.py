@@ -5,6 +5,7 @@ home_dir = Path("app", "lib", "pages", "home")
 deep_links = home_dir / "home_deep_links.dart"
 text = deep_links.read_text(encoding="utf-8")
 assert "import 'package:omi/services/auth_service.dart';" not in text
+text = text.replace("import 'package:firebase_auth/firebase_auth.dart';\n", "", 1)
 text = text.replace(
     "import 'package:omi/env/env.dart';",
     "import 'package:omi/env/env.dart';\nimport 'package:omi/services/auth_service.dart';",
@@ -17,6 +18,7 @@ deep_links.write_text(text, encoding="utf-8")
 item_list = home_dir / "item_list_sheet.dart"
 item_text = item_list.read_text(encoding="utf-8")
 assert "import 'package:omi/services/auth_service.dart';" not in item_text
+item_text = item_text.replace("import 'package:firebase_auth/firebase_auth.dart';\n", "", 1)
 item_text = item_text.replace(
     "import 'package:omi/env/env.dart';",
     "import 'package:omi/env/env.dart';\nimport 'package:omi/services/auth_service.dart';",
@@ -41,6 +43,12 @@ edit_receipt.write_text(receipt_text, encoding="utf-8")
 home_page = home_dir / "page.dart"
 home_text = home_page.read_text(encoding="utf-8")
 assert "import 'package:omi/ui/selfhost/remind_brand.dart';" not in home_text
+home_text = home_text.replace("import 'package:upgrader/upgrader.dart';\n", "", 1)
+home_text = home_text.replace(
+    "      dialogStyle: Platform.isIOS ? UpgradeDialogStyle.cupertino : UpgradeDialogStyle.material,\n",
+    "",
+    1,
+)
 home_text = home_text.replace(
     "import 'package:omi/backend/preferences.dart';",
     "import 'package:omi/backend/preferences.dart';\nimport 'package:omi/env/env.dart';\nimport 'package:omi/ui/selfhost/remind_brand.dart';",

@@ -384,7 +384,7 @@ When bumping a pinned upstream SHA:
 | Android mobile client (`mobile/`) | Supported (Android only) | `reMIND` APK builder (`./scripts/build-android.sh` + CI), native auth, runtime Server URL, Ask-Agent chat & Phone Voice Mode, in-app Approvals sheet, Android Device Calendar sync, on-device Whisper STT, signed playback, firmware 3.0.21 ring parser |
 | Wear OS watch companion (`wear/`) | Supported (Wear OS 3-6) | Silero VAD-gated Opus flash-buffered watch recorder (`./scripts/build-wear.sh` + unified CI), hands-free Codec voice calls with full-screen callback ringing, wrist approval cards, charging-only upload toggle, coexists with Omi pendant ([docs/WEAR_OS.md](docs/WEAR_OS.md)) |
 | iOS mobile client | Not supported yet | Android-only currently; no iOS build or TestFlight packaging yet |
-| Push notifications (FCM) | Disabled by design | External Firebase/Crashlytics/Intercom/Analytics SDKs are isolated off; no push notifications are sent |
+| Push notifications (FCM) | Disabled by design | Firebase, Crashlytics, PostHog, Intercom, Upgrader, and Google/Apple Sign-In SDKs are removed from the mobile build; local alerts stay on-device |
 | Dream background agent sweeps | Opt-in (`DREAM_AGENT_ENABLED=true`) | Runs in `scheduler` during `DREAM_SWEEP_HOURS` (`1,2,3,4` local by default) on your BYO LLM (14B+/32K+ recommended) |
 | macOS desktop app | Backend ready (`--profile desktop`); client planned | `desktop-backend` Compose profile + offline FluidAudio CoreML seeder ready; see [docs/DESKTOP.md](docs/DESKTOP.md) for remaining Swift native-auth seams |
 | Maps/geocoding | Not included yet | No bundled maps/geocoding service yet |
