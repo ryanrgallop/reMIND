@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
+import 'package:audio_session/audio_session.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
@@ -699,31 +700,77 @@ class _ExternalAgentVoiceSheetState extends State<ExternalAgentVoiceSheet> {
     }
   }
 
+  static const _voiceAndroidAudioAttributes = AndroidAudioAttributes(
+    contentType: AndroidAudioContentType.speech,
+    usage: AndroidAudioUsage.media,
+  );
+
+  static const _voiceAudioSessionConfiguration = AudioSessionConfiguration(
+    avAudioSessionCategory: AVAudioSessionCategory.playback,
+    avAudioSessionMode: AVAudioSessionMode.spokenAudio,
+    androidAudioAttributes: _voiceAndroidAudioAttributes,
+    androidAudioFocusGainType: AndroidAudioFocusGainType.gain,
+    androidWillPauseWhenDucked: false,
+  );
+
+  Future<AudioPlayer> _ensureAudioPlayer() async {
+    try {
+      final session = await AudioSession.instance;
+      if (!session.isConfigured) {
+        await session.configure(_voiceAudioSessionConfiguration);
+      }
+    } catch (_) {}
+
+    final existing = _audioPlayer;
+    if (existing != null) return existing;
+
+    // Disable automatic AudioSession attribute propagation so a late session
+    // configure event never calls ExoPlayer.setAudioAttributes mid-playback and
+    // tears down the AudioTrack on short first-turn clips.
+    final player = AudioPlayer(androidApplyAudioAttributes: false);
+    _audioPlayer = player;
+    try {
+      await player.setAndroidAudioAttributes(_voiceAndroidAudioAttributes);
+    } catch (_) {}
+    return player;
+  }
+
+  Future<void> _playWithJustAudio(Uint8List bytes, String contentType) async {
+    final ext = contentType.toLowerCase().contains('wav') ? 'wav' : 'mp3';
+    final tempDir = await getTemporaryDirectory();
+    final file = File('${tempDir.path}/remind_voice_${DateTime.now().microsecondsSinceEpoch}.$ext');
+    await file.writeAsBytes(bytes, flush: true);
+    final player = await _ensureAudioPlayer();
+    try {
+      if (player.playing) {
+        await player.pause();
+      }
+      await player.setFilePath(file.path);
+      await player.play();
+      if (player.playing) {
+        await Future<void>.delayed(const Duration(milliseconds: 220));
+        if (player.playing) {
+          await player.pause();
+        }
+      }
+    } catch (_) {
+      try {
+        await player.stop();
+      } catch (_) {}
+      rethrow;
+    } finally {
+      if (await file.exists()) {
+        unawaited(file.delete());
+      }
+    }
+  }
+
   Future<void> _playSingleAudioBytes(Uint8List bytes, String contentType) async {
     try {
       if (widget.audioPlayerCallback != null) {
         await widget.audioPlayerCallback!(bytes, contentType);
       } else {
-        final ext = contentType.toLowerCase().contains('wav') ? 'wav' : 'mp3';
-        final tempDir = await getTemporaryDirectory();
-        final file = File('${tempDir.path}/remind_voice_${DateTime.now().millisecondsSinceEpoch}.$ext');
-        await file.writeAsBytes(bytes, flush: true);
-        final player = _audioPlayer ??= AudioPlayer();
-        try {
-          await player.setFilePath(file.path);
-          await player.seek(Duration.zero);
-          await player.play();
-          await Future<void>.delayed(const Duration(milliseconds: 220));
-        } catch (_) {
-          try {
-            await player.stop();
-          } catch (_) {}
-          rethrow;
-        } finally {
-          if (await file.exists()) {
-            unawaited(file.delete());
-          }
-        }
+        await _playWithJustAudio(bytes, contentType);
       }
     } catch (_) {
       // Reply text is already visible even if audio playback fails.
@@ -864,26 +911,7 @@ class _ExternalAgentVoiceSheetState extends State<ExternalAgentVoiceSheet> {
       if (widget.audioPlayerCallback != null) {
         await widget.audioPlayerCallback!(bytes, contentType);
       } else {
-        final ext = contentType.toLowerCase().contains('wav') ? 'wav' : 'mp3';
-        final tempDir = await getTemporaryDirectory();
-        final file = File('${tempDir.path}/remind_voice_${DateTime.now().millisecondsSinceEpoch}.$ext');
-        await file.writeAsBytes(bytes, flush: true);
-        final player = _audioPlayer ??= AudioPlayer();
-        try {
-          await player.setFilePath(file.path);
-          await player.seek(Duration.zero);
-          await player.play();
-          await Future<void>.delayed(const Duration(milliseconds: 220));
-        } catch (_) {
-          try {
-            await player.stop();
-          } catch (_) {}
-          rethrow;
-        } finally {
-          if (await file.exists()) {
-            unawaited(file.delete());
-          }
-        }
+        await _playWithJustAudio(bytes, contentType);
       }
     } catch (_) {
       // Reply text is already visible even if audio playback fails.
