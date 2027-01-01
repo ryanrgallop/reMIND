@@ -112,9 +112,39 @@ For service-by-service contracts, data flows, storage layout, and patch details,
 ## Prerequisites
 
 - Docker Engine 24+ and Docker Compose v2 (`docker compose`)
-- **4 GB RAM (no GPU required)** when offloading LLM/STT to hosted APIs (see [docs/BYO_APIS.md](docs/BYO_APIS.md)); **16 GB+ RAM** recommended when running bundled local STT, embeddings, and LLM inference on the same host
+- **4 GB RAM (no GPU required)** when offloading LLM/STT to hosted APIs (see [docs/BYO_APIS.md](docs/BYO_APIS.md)); **32 GB+ unified RAM** (or **16–24 GB VRAM + 16 GB system RAM**) when running the full stack locally with a consumer-tier LLM (see [Memory & Hardware Sizing](#memory--hardware-sizing))
 - Python 3 (stdlib only) to run `scripts/verify-stack.py`
 - On Colima/Lima with bridged host builds, Compose already sets `network: host` on build steps; pass `--network=host` if invoking manual `docker build` commands
+
+## Memory & Hardware Sizing
+
+Total memory depends on which AI layers you run locally versus offload. The 13 core Docker services use roughly **2.8 GB** steady (**4–6 GB** peak, including bundled `tts-kokoro` and WeSpeaker).
+
+### Suggested Memory Tiers
+
+| Setup | Suggested RAM / VRAM | What Fits |
+| --- | --- | --- |
+| **Hosted AI APIs** ([docs/BYO_APIS.md](docs/BYO_APIS.md)) | **4–8 GB RAM**, no GPU | All 13 core containers, local storage/search, and `tts-kokoro`; LLM, embeddings, and STT run via OpenAI-compatible APIs |
+| **Lean all-local home box** | **32 GB unified RAM** (or **16 GB VRAM + 16 GB RAM**) | Core stack + lightweight embeddings (`0.5–1.5 GB`) + compact STT (`1.5–2.5 GB`) + `tts-kokoro` (`0.2 GB`) + a **14B–27B 4-bit LLM** (tight at 27B; comfortable at 14B) |
+| **Full local home stack (reference)** | **64 GB unified RAM** (or **24–32 GB VRAM + 32 GB RAM**) | Core stack + high-accuracy local STT (`Qwen3-ASR-1.7B`) + `Qwen3-Embedding-8B` (idle-unloaded) + `pyannote` diarizer + optional neural TTS + a **27B–35B 4-bit LLM** (e.g., Qwen 27B/35B or Inkling-2-Mini) |
+| **Heavy context / multi-chat local** | **96–128 GB unified RAM** | Full local stack with 32K–64K context windows, concurrent agent sessions, and zero swap pressure |
+
+### Reference Full-Featured Home Stack vs. Lighter Alternatives
+
+Numbers below reflect steady/peak footprints measured on Apple Silicon unified memory (4-bit LLM estimates shown where hardware varies):
+
+| Layer | Reference Home Stack | Steady / Peak | Lighter Local Alternative | Lighter Footprint |
+| --- | --- | --- | --- | --- |
+| **Core Docker stack (13 containers)** | `docker-compose.yml` (`omi-backend`, `kor`, Postgres, Redis, Typesense, Qdrant, `speech`, `tts-kokoro`, etc.) | **~2.8 GB / ~5 GB** | Same (`--low-ram` disables bundled local STT weights) | **~2.5 GB** |
+| **LLM (chat & memory extraction)** | 27B–35B 4-bit consumer LLM (e.g., Qwen 27B/35B, Inkling-2-Mini) | **~16–22 GB / ~24–30 GB** | 14B 4-bit model (e.g., `qwen2.5:14b`, `qwen3:14b`; 14B+ recommended for reliable JSON extraction) | **~9–12 GB** |
+| **STT (transcription)** | `Qwen3-ASR-1.7B` (MLX host bridge) | **~6.1 GB / ~8.6 GB** | `parakeet-tdt-0.6b-v3` (MLX), `whisper-small` (CPU), or `whisper-large-v3-turbo` (GPU) | **~1.5–2.5 GB** |
+| **Embeddings** | `Qwen3-Embedding-8B` FP16 (MLX, idle-unloaded after 10 min) | **~0.4 GB idle / ~16 GB peak** | `nomic-embed-text`, `bge-base-en-v1.5`, or `Qwen3-Embedding-0.6B` / 4-bit quant | **~0.5–4 GB** |
+| **Speaker diarization** | External `pyannote/speaker-diarization-community-1` (MPS/CUDA) | **~1–2 GB** | Bundled WeSpeaker inside `speech` container (default) | **0 GB extra** |
+| **TTS (voice replies)** | Optional external neural TTS (e.g., Chatterbox Turbo) | **~1.5–2.5 GB** | Bundled `tts-kokoro` (`kokoro-v1.0.int8.onnx`, default) | **~0.2 GB** (included in core) |
+| **External agent hub (optional)** | Local multi-agent gateway + bridge | **~0.8 GB** | Direct OpenAI-compatible agent endpoint | **0 GB extra** |
+
+- **Practical minimum for a full local stack with a 27B–35B 4-bit LLM:** **48–64 GB unified RAM** with the lighter STT/embedding/TTS swaps (~6–9 GB non-LLM + ~22–28 GB LLM + ~6 GB OS), or **32 GB** if stepping down to a 14B 4-bit LLM (~6–9 GB non-LLM + ~10–12 GB LLM + ~6 GB OS).
+- **Idle-unload tip:** Embeddings only run during indexing and search; unloading an 8B FP16 embedding server after 10 minutes idle keeps normal memory use ~15 GB lower while keeping 3072-dim search quality.
 
 ## Quickstart
 
