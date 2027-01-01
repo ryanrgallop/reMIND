@@ -2,6 +2,11 @@
 
 `wear/` is a standalone Wear OS 3-6 (Android 11-16) companion app for **reMIND** that turns a Wear OS watch (Samsung Galaxy Watch 4/5/6/7/Ultra, Pixel Watch, OnePlus Watch) into a voice-activated, flash-buffered recording device alongside or in place of an Omi BLE pendant.
 
+<p align="center">
+  <img src="assets/watch-demo.webp" alt="reMIND Wear OS 5 live demo: capture dial, Codec call, callback ring, and wrist approval" width="240" /><br />
+  <sub><b>Wear OS 5 Live Demo:</b> Capture dial, Codec voice call, callback ring &amp; wrist approval</sub>
+</p>
+
 <table>
   <tr>
     <td align="center" width="25%">

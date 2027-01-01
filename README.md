@@ -24,6 +24,22 @@ Self-hosted personal memory backend, Android client (**reMIND**), and Wear OS wa
 
 <table>
   <tr>
+    <td align="center" width="50%">
+      <img src="docs/assets/phone-demo.webp" alt="reMIND Android live demo: Voice Mode turn and dry-run Approvals sheet" width="260" /><br />
+      <sub><b>Phone Live Demo</b><br />Voice Mode turn, live transcript &amp; dry-run Approvals</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/assets/watch-demo.webp" alt="reMIND Wear OS 5 live demo: capture dial, Codec call, callback ring, and wrist approval" width="240" /><br />
+      <sub><b>Wear OS Live Demo</b><br />Capture dial, Codec voice call, callback ring &amp; wrist approval</sub>
+    </td>
+  </tr>
+</table>
+
+<details>
+<summary>Static screen gallery (Phone &amp; Wear OS)</summary>
+
+<table>
+  <tr>
     <td align="center" width="33%">
       <img src="docs/assets/phone-agents.png" alt="reMIND External Agents settings screen" width="240" /><br />
       <sub><b>External Agents</b><br />reMIND Agent Contract &amp; OpenAI SSE</sub>
@@ -59,6 +75,8 @@ Self-hosted personal memory backend, Android client (**reMIND**), and Wear OS wa
     </td>
   </tr>
 </table>
+
+</details>
 
 ## Architecture
 
