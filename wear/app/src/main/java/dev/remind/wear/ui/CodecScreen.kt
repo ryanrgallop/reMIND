@@ -64,6 +64,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.wear.compose.material.Text
 import dev.remind.wear.sync.CodecApprovalItem
+import dev.remind.wear.sync.CodecCaptionPaginator
 import dev.remind.wear.sync.CodecInputMode
 import dev.remind.wear.sync.CodecRingAlert
 import dev.remind.wear.sync.CodecTurnState
@@ -824,7 +825,11 @@ private fun buildCodecCaptionLine(
     CodecTurnState.THINKING -> state.statusText.ifEmpty {
         state.transcript.ifEmpty { "Working on it..." }
     }
-    CodecTurnState.SPEAKING -> state.captionText.ifEmpty { "Speaking..." }
+    CodecTurnState.SPEAKING -> if (state.captionText.isNotEmpty()) {
+        CodecCaptionPaginator.pageForProgress(state.captionText, state.playbackProgress)
+    } else {
+        "Speaking..."
+    }
     CodecTurnState.ERROR -> state.errorMessage ?: "Connection error"
     CodecTurnState.IDLE -> when {
         !state.approvalStatusMessage.isNullOrBlank() -> state.approvalStatusMessage

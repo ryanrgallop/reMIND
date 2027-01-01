@@ -139,6 +139,7 @@ data class CodecUiState(
     val focusedApprovalId: String? = null,
     val activeRing: CodecRingAlert? = null,
     val approvalStatusMessage: String? = null,
+    val playbackProgress: Float = 0f,
 ) {
     val selectedIndex: Int
         get() = CodecRosterParser.resolveSelectedAgentIndex(agents, selectedAgentId)
@@ -261,30 +262,85 @@ object CodecRosterParser {
         return Math.floorMod(start + delta, count)
     }
 
+    private fun JSONObject.optCleanString(key: String): String {
+        if (isNull(key)) return ""
+        val raw = optString(key, "").trim()
+        return if (raw.equals("null", ignoreCase = true)) "" else raw
+    }
+
     fun parseTurnEvent(raw: String): CodecTurnEvent? {
         return try {
             val obj = JSONObject(raw)
-            val turnId = obj.optString("turnId", "").trim()
-            val event = obj.optString("event", "").trim()
+            val turnId = obj.optCleanString("turnId")
+            val event = obj.optCleanString("event")
             if (turnId.isEmpty() || event.isEmpty()) return null
             CodecTurnEvent(
                 turnId = turnId,
-                agentId = obj.optString("agentId", "").trim(),
+                agentId = obj.optCleanString("agentId"),
                 event = event,
-                transcript = obj.optString("transcript", "").trim(),
-                statusText = obj.optString("statusText", "").trim(),
-                replyText = obj.optString("replyText", "").trim(),
+                transcript = obj.optCleanString("transcript"),
+                statusText = obj.optCleanString("statusText"),
+                replyText = obj.optCleanString("replyText"),
                 hasAudio = obj.optBoolean("hasAudio", false),
                 delegated = obj.optBoolean("delegated", false),
-                jobId = obj.optString("jobId", "").trim().ifEmpty { null },
-                ttsSource = obj.optString("ttsSource", "").trim().ifEmpty { null },
-                ttsVoiceId = obj.optString("ttsVoiceId", "").trim().ifEmpty { null },
-                ttsError = obj.optString("ttsError", "").trim().ifEmpty { null },
-                error = obj.optString("error", "").trim().ifEmpty { null },
+                jobId = obj.optCleanString("jobId").ifEmpty { null },
+                ttsSource = obj.optCleanString("ttsSource").ifEmpty { null },
+                ttsVoiceId = obj.optCleanString("ttsVoiceId").ifEmpty { null },
+                ttsError = obj.optCleanString("ttsError").ifEmpty { null },
+                error = obj.optCleanString("error").ifEmpty { null },
             )
         } catch (_: Throwable) {
             null
         }
+    }
+}
+
+object CodecCaptionPaginator {
+    /**
+     * Splits a spoken reply into word-bounded 2-line subtitle pages and returns
+     * the active page for [progress] in 0..1, weighted by page character length.
+     */
+    fun paginate(fullText: String, maxCharsPerPage: Int = 56): List<String> {
+        val cleaned = fullText.trim().replace(Regex("""\s+"""), " ")
+        if (cleaned.isEmpty()) return emptyList()
+        val limit = maxCharsPerPage.coerceAtLeast(16)
+        if (cleaned.length <= limit) return listOf(cleaned)
+
+        val words = cleaned.split(' ')
+        val pages = mutableListOf<String>()
+        val current = StringBuilder()
+        for (word in words) {
+            if (current.isEmpty()) {
+                current.append(word)
+            } else if (current.length + 1 + word.length <= limit) {
+                current.append(' ').append(word)
+            } else {
+                pages += current.toString()
+                current.setLength(0)
+                current.append(word)
+            }
+        }
+        if (current.isNotEmpty()) {
+            pages += current.toString()
+        }
+        return pages
+    }
+
+    fun pageForProgress(fullText: String, progress: Float, maxCharsPerPage: Int = 56): String {
+        val pages = paginate(fullText, maxCharsPerPage)
+        if (pages.isEmpty()) return ""
+        if (pages.size == 1) return pages[0]
+        val clamped = progress.coerceIn(0f, 1f)
+        val totalWeight = pages.sumOf { it.length.coerceAtLeast(1) }.toFloat()
+        val target = clamped * totalWeight
+        var seen = 0f
+        for (page in pages) {
+            seen += page.length.coerceAtLeast(1)
+            if (target <= seen) {
+                return page
+            }
+        }
+        return pages.last()
     }
 }
 
@@ -314,15 +370,18 @@ object CodecTurnReducer {
                 statusText = event.statusText.ifEmpty { "Thinking..." },
                 errorMessage = null,
             )
-            "status", "tool" -> state.copy(
-                turnState = if (state.turnState == CodecTurnState.SPEAKING) {
-                    CodecTurnState.SPEAKING
-                } else {
-                    CodecTurnState.THINKING
-                },
-                statusText = event.statusText.ifEmpty { state.statusText },
-                errorMessage = null,
-            )
+            "status", "tool" -> {
+                val cleanStatus = event.statusText.trim().takeUnless { it.isEmpty() || it.equals("null", ignoreCase = true) }
+                state.copy(
+                    turnState = if (state.turnState == CodecTurnState.SPEAKING) {
+                        CodecTurnState.SPEAKING
+                    } else {
+                        CodecTurnState.THINKING
+                    },
+                    statusText = cleanStatus ?: state.statusText,
+                    errorMessage = null,
+                )
+            }
             "delta" -> {
                 val caption = event.replyText.ifEmpty { state.captionText }
                 val targetAgentId = event.agentId.ifEmpty { state.selectedAgentId.orEmpty() }

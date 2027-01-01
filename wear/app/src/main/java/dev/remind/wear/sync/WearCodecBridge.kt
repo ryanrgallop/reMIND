@@ -518,11 +518,18 @@ object WearCodecBridge {
         val event = CodecRosterParser.parseTurnEvent(payloadJson) ?: return
         WearCodecStore.applyTurnEvent(event)
         when (event.event) {
+            "connecting", "transcript", "status", "delta" -> {
+                if (WearCodecStore.state.value.activeTurnId == event.turnId) {
+                    startTurnTimeout(event.turnId)
+                }
+            }
             "done" -> {
                 if (!event.hasAudio) {
                     turnTimeoutJob?.cancel()
                     turnTimeoutJob = null
                     releasePassiveGate()
+                } else if (WearCodecStore.state.value.activeTurnId == event.turnId) {
+                    startTurnTimeout(event.turnId)
                 }
             }
             "error" -> {
@@ -718,9 +725,11 @@ object WearCodecBridge {
         turnTimeoutJob = null
 
         val player = activePlayer ?: CodecAudioPlayer(context.applicationContext).also { activePlayer = it }
+        var lastLevel = 0.2f
         player.play(
             audioFile = audioFile,
-            onAmplitude = { level -> WearCodecStore.updateAmplitude(level) },
+            onAmplitude = { level -> lastLevel = level },
+            onProgress = { progress -> WearCodecStore.updatePlaybackFrame(lastLevel, progress) },
             onCompleted = {
                 val snap = WearCodecStore.state.value
                 val shouldRearm = codecScreenOpen &&

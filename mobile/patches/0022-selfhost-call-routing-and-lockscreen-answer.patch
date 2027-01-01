@@ -1,5 +1,5 @@
 diff --git a/app/android/app/src/main/kotlin/com/example/my_project/MainActivity.kt b/app/android/app/src/main/kotlin/com/example/my_project/MainActivity.kt
-index bc7b98debc..f16a1e1879 100644
+index bc7b98debc..440d6d294c 100644
 --- a/app/android/app/src/main/kotlin/com/example/my_project/MainActivity.kt
 +++ b/app/android/app/src/main/kotlin/com/example/my_project/MainActivity.kt
 @@ -1,5 +1,6 @@
@@ -17,15 +17,16 @@ index bc7b98debc..f16a1e1879 100644
  import com.friend.ios.ble.BleHostApiImpl
  import com.friend.ios.phonecalls.PhoneCallsPlugin
  import com.friend.ios.ble.OmiBleForegroundService
-@@ -34,6 +36,7 @@ class MainActivity: FlutterActivity() {
+@@ -34,6 +36,8 @@ class MainActivity: FlutterActivity() {
      private val NATIVE_BLE_TRANSCRIPT_CHANNEL = "com.friend.ios/native_ble_transcript"
      private var bleHostApiImpl: BleHostApiImpl? = null
      private var deviceCalendarPlugin: DeviceCalendarPlugin? = null
 +    private var lockscreenCallActive: Boolean = false
++    private var voiceKeepScreenOn: Boolean = false
  
      override fun onCreate(savedInstanceState: Bundle?) {
          super.onCreate(savedInstanceState)
-@@ -46,6 +49,46 @@ class MainActivity: FlutterActivity() {
+@@ -46,6 +50,59 @@ class MainActivity: FlutterActivity() {
          handleIncomingAgentCallIntent(intent)
      }
  
@@ -43,6 +44,19 @@ index bc7b98debc..f16a1e1879 100644
 +        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 +    }
 +
++    private fun updateKeepScreenOnFlag() {
++        if (lockscreenCallActive || voiceKeepScreenOn) {
++            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
++        } else {
++            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
++        }
++    }
++
++    private fun setVoiceKeepScreenOn(enabled: Boolean) {
++        voiceKeepScreenOn = enabled
++        updateKeepScreenOnFlag()
++    }
++
 +    private fun clearLockscreenWindowFlags() {
 +        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
 +            setShowWhenLocked(false)
@@ -54,7 +68,7 @@ index bc7b98debc..f16a1e1879 100644
 +                    WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON,
 +            )
 +        }
-+        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
++        updateKeepScreenOnFlag()
 +    }
 +
 +    private fun endLockscreenCall() {
@@ -72,7 +86,7 @@ index bc7b98debc..f16a1e1879 100644
      private fun handleIncomingAgentCallIntent(intent: Intent?) {
          val ringJson = intent?.getStringExtra(com.friend.ios.wear.WearCodecBridge.EXTRA_INCOMING_RING_JSON)
              ?.trim()
-@@ -54,12 +97,21 @@ class MainActivity: FlutterActivity() {
+@@ -54,12 +111,21 @@ class MainActivity: FlutterActivity() {
          val ringId = intent?.getStringExtra(com.friend.ios.wear.WearCodecBridge.EXTRA_INCOMING_RING_ID)
              ?.trim()
              .orEmpty()
@@ -95,18 +109,21 @@ index bc7b98debc..f16a1e1879 100644
      }
  
      override fun configureFlutterEngine(@NonNull flutterEngine: FlutterEngine) {
-@@ -86,7 +138,9 @@ class MainActivity: FlutterActivity() {
+@@ -86,7 +152,12 @@ class MainActivity: FlutterActivity() {
          deviceCalendarPlugin = DeviceCalendarPlugin.register(flutterEngine, this)
  
          // Wear OS companion bridge (reMIND Wear)
 -        com.friend.ios.wear.WearCompanionPlugin.register(flutterEngine, this)
-+        com.friend.ios.wear.WearCompanionPlugin.register(flutterEngine, this) {
-+            runOnUiThread { endLockscreenCall() }
-+        }
++        com.friend.ios.wear.WearCompanionPlugin.register(
++            flutterEngine,
++            this,
++            onEndLockscreenCall = { runOnUiThread { endLockscreenCall() } },
++            onSetVoiceKeepScreenOn = { enabled -> runOnUiThread { setVoiceKeepScreenOn(enabled) } },
++        )
  
          // Register Native BLE Pigeon APIs
          OmiBleManager.initialize(application)
-@@ -205,6 +259,12 @@ class MainActivity: FlutterActivity() {
+@@ -205,6 +276,12 @@ class MainActivity: FlutterActivity() {
  
      override fun onResume() {
          super.onResume()
@@ -191,7 +208,7 @@ index 694cddd507..774038dbc3 100644
          startActivity(launch)
          finish()
 diff --git a/app/android/app/src/main/kotlin/com/friend/ios/wear/WearCodecBridge.kt b/app/android/app/src/main/kotlin/com/friend/ios/wear/WearCodecBridge.kt
-index a4b020f1d7..1a20cb15bb 100644
+index a4b020f1d7..f1d62a8e22 100644
 --- a/app/android/app/src/main/kotlin/com/friend/ios/wear/WearCodecBridge.kt
 +++ b/app/android/app/src/main/kotlin/com/friend/ios/wear/WearCodecBridge.kt
 @@ -53,6 +53,7 @@ object WearCodecBridge {
@@ -313,19 +330,112 @@ index a4b020f1d7..1a20cb15bb 100644
          val req = Request.Builder()
              .url(url)
              .header("Authorization", "Bearer ${auth.accessToken}")
+@@ -1114,9 +1136,15 @@ object WearCodecBridge {
+                 return
+             }
+ 
++            fun JSONObject.optCleanString(key: String): String {
++                if (isNull(key)) return ""
++                val raw = optString(key, "").trim()
++                return if (raw.equals("null", ignoreCase = true)) "" else raw
++            }
++
+             when (eventType) {
+                 "transcript" -> {
+-                    val transcript = json.optString("transcript", "").trim()
++                    val transcript = json.optCleanString("transcript")
+                     sendTurnEvent(
+                         context,
+                         nodeId,
+@@ -1128,7 +1156,7 @@ object WearCodecBridge {
+                     )
+                 }
+                 "status" -> {
+-                    val text = json.optString("text", "").trim()
++                    val text = json.optCleanString("text")
+                     if (text.isNotEmpty()) {
+                         sendTurnEvent(
+                             context,
+@@ -1141,10 +1169,10 @@ object WearCodecBridge {
+                     }
+                 }
+                 "tool" -> {
+-                    val text = json.optString("text", "").ifBlank {
+-                        val toolName = json.optString("tool_name", "")
++                    val text = json.optCleanString("text").ifBlank {
++                        val toolName = json.optCleanString("tool_name")
+                         if (toolName.isNotEmpty()) "Running $toolName..." else ""
+-                    }.trim()
++                    }
+                     if (text.isNotEmpty()) {
+                         sendTurnEvent(
+                             context,
+@@ -1157,7 +1185,7 @@ object WearCodecBridge {
+                     }
+                 }
+                 "delta" -> {
+-                    val chunk = json.optString("text", "")
++                    val chunk = if (json.isNull("text")) "" else json.optString("text", "")
+                     if (chunk.isNotEmpty()) {
+                         deltaAccum.append(chunk)
+                         val now = System.currentTimeMillis()
+@@ -1178,9 +1206,9 @@ object WearCodecBridge {
+                     enqueueWatchInboxSync(context, throttled = false)
+                 }
+                 "audio" -> {
+-                    val audioUrl = json.optString("audio_url", "").trim()
+-                    val audioB64 = json.optString("audio_base64", "").trim()
+-                    val audioCt = json.optString("audio_content_type", "").lowercase()
++                    val audioUrl = json.optCleanString("audio_url")
++                    val audioB64 = json.optCleanString("audio_base64")
++                    val audioCt = json.optCleanString("audio_content_type").lowercase()
+                     replyAudioExt = if (audioCt.contains("wav")) "wav" else "mp3"
+                     if (audioB64.isNotEmpty()) {
+                         replyAudioFile = decodeInlineReplyAudio(context, meta.turnId, audioB64, replyAudioExt)
+@@ -1194,20 +1222,20 @@ object WearCodecBridge {
+                 }
+                 "done" -> {
+                     doneSent = true
+-                    val replyText = json.optString("reply_text", "").ifBlank { deltaAccum.toString() }.trim()
+-                    val transcript = json.optString("transcript", "").trim()
++                    val replyText = json.optCleanString("reply_text").ifBlank { deltaAccum.toString().trim() }
++                    val transcript = json.optCleanString("transcript")
+                     val delegated = json.optBoolean("delegated", false)
+-                    val jobId = json.optString("job_id", "").trim().ifEmpty { null }
+-                    val ttsSource = json.optString("tts_source", "").trim().ifEmpty { null }
+-                    val ttsVoice = json.optString("tts_voice_id", "").trim().ifEmpty { null }
+-                    val ttsError = json.optString("tts_error", "").trim().ifEmpty { null }
++                    val jobId = json.optCleanString("job_id").ifEmpty { null }
++                    val ttsSource = json.optCleanString("tts_source").ifEmpty { null }
++                    val ttsVoice = json.optCleanString("tts_voice_id").ifEmpty { null }
++                    val ttsError = json.optCleanString("tts_error").ifEmpty { null }
+                     if (delegated) {
+                         startCallbackPolling(context, meta.agentId)
+                     }
+                     if (replyAudioFile == null) {
+-                        val fallbackB64 = json.optString("audio_base64", "").trim()
+-                        val fallbackUrl = json.optString("audio_url", "").trim()
+-                        val audioCt = json.optString("audio_content_type", "").lowercase()
++                        val fallbackB64 = json.optCleanString("audio_base64")
++                        val fallbackUrl = json.optCleanString("audio_url")
++                        val audioCt = json.optCleanString("audio_content_type").lowercase()
+                         replyAudioExt = if (audioCt.contains("wav")) "wav" else "mp3"
+                         if (fallbackB64.isNotEmpty()) {
+                             replyAudioFile = decodeInlineReplyAudio(context, meta.turnId, fallbackB64, replyAudioExt)
 diff --git a/app/android/app/src/main/kotlin/com/friend/ios/wear/WearCompanionPlugin.kt b/app/android/app/src/main/kotlin/com/friend/ios/wear/WearCompanionPlugin.kt
-index b9f481dd61..8e4e1fe30a 100644
+index b9f481dd61..9577680bf1 100644
 --- a/app/android/app/src/main/kotlin/com/friend/ios/wear/WearCompanionPlugin.kt
 +++ b/app/android/app/src/main/kotlin/com/friend/ios/wear/WearCompanionPlugin.kt
-@@ -14,6 +14,7 @@ import org.json.JSONObject
+@@ -14,6 +14,8 @@ import org.json.JSONObject
  
  class WearCompanionPlugin private constructor(
      private val context: Context,
 +    private val onEndLockscreenCall: (() -> Unit)? = null,
++    private val onSetVoiceKeepScreenOn: ((Boolean) -> Unit)? = null,
  ) : MethodChannel.MethodCallHandler, EventChannel.StreamHandler {
  
      private val mainHandler = Handler(Looper.getMainLooper())
-@@ -90,6 +91,10 @@ class WearCompanionPlugin private constructor(
+@@ -90,6 +92,15 @@ class WearCompanionPlugin private constructor(
              "consumePendingIncomingRing" -> {
                  result.success(takePendingIncomingRingJson())
              }
@@ -333,10 +443,15 @@ index b9f481dd61..8e4e1fe30a 100644
 +                onEndLockscreenCall?.invoke()
 +                result.success(true)
 +            }
++            "setVoiceKeepScreenOn" -> {
++                val enabled = call.argument<Boolean>("enabled") == true
++                onSetVoiceKeepScreenOn?.invoke(enabled)
++                result.success(enabled)
++            }
              "getBackgroundCallsEnabled" -> {
                  result.success(WearBridgeStore.isBackgroundCallsEnabled(context))
              }
-@@ -189,15 +194,20 @@ class WearCompanionPlugin private constructor(
+@@ -189,15 +200,20 @@ class WearCompanionPlugin private constructor(
          @Volatile
          private var pendingIncomingRingJson: String? = null
  
@@ -361,7 +476,7 @@ index b9f481dd61..8e4e1fe30a 100644
                  ),
              )
          }
-@@ -208,8 +218,12 @@ class WearCompanionPlugin private constructor(
+@@ -208,8 +224,13 @@ class WearCompanionPlugin private constructor(
              return current
          }
  
@@ -371,8 +486,9 @@ index b9f481dd61..8e4e1fe30a 100644
 +            flutterEngine: FlutterEngine,
 +            context: Context,
 +            onEndLockscreenCall: (() -> Unit)? = null,
++            onSetVoiceKeepScreenOn: ((Boolean) -> Unit)? = null,
 +        ): WearCompanionPlugin {
-+            val plugin = WearCompanionPlugin(context.applicationContext, onEndLockscreenCall)
++            val plugin = WearCompanionPlugin(context.applicationContext, onEndLockscreenCall, onSetVoiceKeepScreenOn)
              val messenger = flutterEngine.dartExecutor.binaryMessenger
              MethodChannel(messenger, METHOD_CHANNEL).setMethodCallHandler(plugin)
              EventChannel(messenger, EVENT_CHANNEL).setStreamHandler(plugin)
@@ -456,10 +572,18 @@ index 112687c7ca..6a37d6cfcb 100644
          _activeHandledRingId = null;
        }
 diff --git a/app/lib/pages/chat/external_agent_voice_sheet.dart b/app/lib/pages/chat/external_agent_voice_sheet.dart
-index b0a8bcf4de..3807aac293 100644
+index b0a8bcf4de..517b6d5312 100644
 --- a/app/lib/pages/chat/external_agent_voice_sheet.dart
 +++ b/app/lib/pages/chat/external_agent_voice_sheet.dart
-@@ -143,6 +143,36 @@ Future<void> showExternalAgentVoiceSheet(
+@@ -4,6 +4,7 @@ import 'dart:math' as math;
+ import 'dart:typed_data';
+ 
+ import 'package:flutter/material.dart';
++import 'package:flutter/services.dart';
+ import 'package:http/http.dart' as http;
+ import 'package:just_audio/just_audio.dart';
+ import 'package:path_provider/path_provider.dart';
+@@ -143,6 +144,36 @@ Future<void> showExternalAgentVoiceSheet(
    );
  }
  
@@ -496,7 +620,52 @@ index b0a8bcf4de..3807aac293 100644
  class ExternalAgentVoiceSheet extends StatefulWidget {
    const ExternalAgentVoiceSheet({
      super.key,
-@@ -290,7 +320,9 @@ class _ExternalAgentVoiceSheetState extends State<ExternalAgentVoiceSheet> {
+@@ -177,9 +208,11 @@ class ExternalAgentVoiceSheet extends StatefulWidget {
+ 
+ class _ExternalAgentVoiceSheetState extends State<ExternalAgentVoiceSheet> {
+   static const _modePrefKey = 'external_agent_voice_input_mode';
++  static const _wearChannel = MethodChannel('com.omi/wear_companion');
+ 
+   PhoneVoiceInputMode _inputMode = PhoneVoiceInputMode.handsFreeVad;
+   _VoiceSessionState _state = _VoiceSessionState.idle;
++  bool _screenKeepAwake = false;
+   double _amplitude = 0.0;
+   bool _speechDetected = false;
+   String _transcript = '';
+@@ -242,8 +275,32 @@ class _ExternalAgentVoiceSheetState extends State<ExternalAgentVoiceSheet> {
+     }
+   }
+ 
++  void _syncScreenKeepAwake() {
++    final shouldKeepAwake = _state == _VoiceSessionState.listening ||
++        _state == _VoiceSessionState.thinking ||
++        _state == _VoiceSessionState.speaking;
++    if (shouldKeepAwake == _screenKeepAwake) return;
++    _screenKeepAwake = shouldKeepAwake;
++    if (!Platform.isAndroid) return;
++    unawaited(
++      _wearChannel.invokeMethod<bool>('setVoiceKeepScreenOn', {'enabled': shouldKeepAwake}).catchError((Object _) => false),
++    );
++  }
++
++  @override
++  void setState(VoidCallback fn) {
++    super.setState(fn);
++    _syncScreenKeepAwake();
++  }
++
+   @override
+   void dispose() {
++    if (_screenKeepAwake && Platform.isAndroid) {
++      _screenKeepAwake = false;
++      unawaited(
++        _wearChannel.invokeMethod<bool>('setVoiceKeepScreenOn', {'enabled': false}).catchError((Object _) => false),
++      );
++    }
+     _rearmTimer?.cancel();
+     _callbackPollTimer?.cancel();
+     _turnSub?.cancel();
+@@ -290,7 +347,9 @@ class _ExternalAgentVoiceSheetState extends State<ExternalAgentVoiceSheet> {
      _currentListenWasAutoRearm = fromAutoRearm;
      _lastTurnDelegated = false;
      _callActive = _inputMode == PhoneVoiceInputMode.handsFreeVad;
@@ -507,7 +676,7 @@ index b0a8bcf4de..3807aac293 100644
      OmiHaptics.selection();
  
      if (!mounted) return;
-@@ -349,7 +381,11 @@ class _ExternalAgentVoiceSheetState extends State<ExternalAgentVoiceSheet> {
+@@ -349,7 +408,11 @@ class _ExternalAgentVoiceSheetState extends State<ExternalAgentVoiceSheet> {
        if (decision == PhoneVoiceVadDecision.autoSend) {
          unawaited(_finishListeningAndSend());
        } else if (decision == PhoneVoiceVadDecision.noSpeechTimeout) {

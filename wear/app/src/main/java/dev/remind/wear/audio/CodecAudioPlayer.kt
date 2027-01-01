@@ -31,12 +31,13 @@ class CodecAudioPlayer(private val context: Context) {
         onAmplitude: (Float) -> Unit,
         onCompleted: () -> Unit,
         onError: (String) -> Unit,
+        onProgress: (Float) -> Unit = {},
     ) {
         // MediaPlayer binds its internal EventHandler to the creating thread's Looper.
         // Always construct and control it on the main Looper so OnCompletionListener
         // never gets dropped when called from a short-lived GMS WearableListenerService thread.
         mainHandler.post {
-            playOnMainThread(audioFile, onAmplitude, onCompleted, onError)
+            playOnMainThread(audioFile, onAmplitude, onCompleted, onError, onProgress)
         }
     }
 
@@ -45,6 +46,7 @@ class CodecAudioPlayer(private val context: Context) {
         onAmplitude: (Float) -> Unit,
         onCompleted: () -> Unit,
         onError: (String) -> Unit,
+        onProgress: (Float) -> Unit,
     ) {
         cleanupPlaybackOnMain(deleteFile = true)
         if (!audioFile.isFile || audioFile.length() <= 0L) {
@@ -83,7 +85,7 @@ class CodecAudioPlayer(private val context: Context) {
                 mediaPlayer = player
                 activeFile = audioFile
             }
-            startCadenceMeter(onAmplitude)
+            startCadenceMeter(durationMs, onAmplitude, onProgress)
             val watchdog = Runnable {
                 if (!finished.compareAndSet(false, true)) return@Runnable
                 Log.w(TAG, "MediaPlayer completion watchdog fired after ${durationMs}ms")
@@ -117,22 +119,29 @@ class CodecAudioPlayer(private val context: Context) {
         }
     }
 
-    private fun startCadenceMeter(onAmplitude: (Float) -> Unit) {
+    private fun startCadenceMeter(
+        durationMs: Long,
+        onAmplitude: (Float) -> Unit,
+        onProgress: (Float) -> Unit,
+    ) {
         var tick = 0
+        val safeDuration = durationMs.coerceAtLeast(1L).toFloat()
         val scheduled = meterExecutor.scheduleAtFixedRate(
             {
-                val playing = synchronized(lock) {
+                val posMs = synchronized(lock) {
                     try {
-                        mediaPlayer?.isPlaying == true
+                        val p = mediaPlayer
+                        if (p != null && p.isPlaying) p.currentPosition else -1
                     } catch (_: Throwable) {
-                        false
+                        -1
                     }
                 }
-                if (!playing) return@scheduleAtFixedRate
+                if (posMs < 0) return@scheduleAtFixedRate
                 tick++
                 val t = tick * 0.28
                 val envelope = (0.32 + 0.34 * abs(sin(t)) + 0.22 * abs(sin(t * 2.3 + 0.7))).toFloat()
                 onAmplitude(envelope.coerceIn(0.08f, 0.95f))
+                onProgress((posMs.toFloat() / safeDuration).coerceIn(0f, 1f))
             },
             0L,
             65L,

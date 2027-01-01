@@ -140,6 +140,16 @@ object WearCodecStore {
         }
     }
 
+    fun updatePlaybackFrame(level: Float, progress: Float) {
+        _state.update {
+            it.copy(
+                amplitude = level.coerceIn(0f, 1f),
+                amplitudeHistory = CodecTurnReducer.pushAmplitude(it.amplitudeHistory, level),
+                playbackProgress = progress.coerceIn(0f, 1f),
+            )
+        }
+    }
+
     fun updateAmplitude(level: Float) {
         _state.update {
             it.copy(
@@ -175,6 +185,7 @@ object WearCodecStore {
                 turnState = CodecTurnState.SPEAKING,
                 activeTurnId = turnId,
                 awaitingAudioTurnId = null,
+                playbackProgress = 0f,
                 statusText = "",
                 errorMessage = null,
             )
@@ -191,6 +202,7 @@ object WearCodecStore {
                 awaitingAudioTurnId = null,
                 amplitude = 0f,
                 amplitudeHistory = List(CodecUiState.AMPLITUDE_HISTORY_SIZE) { 0f },
+                playbackProgress = 0f,
                 statusText = "",
                 passivePausedForCodec = false,
             )
@@ -229,6 +241,7 @@ object WearCodecStore {
                 speechDetected = false,
                 amplitude = 0f,
                 amplitudeHistory = List(CodecUiState.AMPLITUDE_HISTORY_SIZE) { 0f },
+                playbackProgress = 0f,
                 statusText = "",
                 errorMessage = null,
                 captionText = if (clearCaption) "" else it.captionText,

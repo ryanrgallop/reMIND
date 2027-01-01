@@ -8,6 +8,7 @@ import dev.remind.wear.sync.CodecAgent
 import dev.remind.wear.sync.CodecApprovalParser
 import dev.remind.wear.sync.CodecApprovalReducer
 import dev.remind.wear.sync.CodecApprovalResult
+import dev.remind.wear.sync.CodecCaptionPaginator
 import dev.remind.wear.sync.CodecInputMode
 import dev.remind.wear.sync.CodecRosterParser
 import dev.remind.wear.sync.CodecTurnEvent
@@ -544,5 +545,42 @@ class WearCodecTests {
         assertEquals(CodecTurnState.IDLE, next.turnState)
         assertEquals("Working in background", next.statusText)
         assertEquals("Still checking — I'll ring you.", next.captionText)
+    }
+
+    @Test
+    fun parseTurnEventAndReducerIgnoreJsonNullStatus() {
+        val parsed = CodecRosterParser.parseTurnEvent(
+            """{"turnId":"t1","agentId":"a1","event":"status","statusText":null,"replyText":null}""",
+        )
+        assertNotNull(parsed)
+        assertEquals("", parsed!!.statusText)
+        assertEquals("", parsed.replyText)
+
+        val initial = CodecUiState(
+            turnState = CodecTurnState.THINKING,
+            activeTurnId = "t1",
+            statusText = "Thinking...",
+        )
+        val afterLiteralNull = CodecTurnReducer.applyTurnEvent(
+            initial,
+            CodecTurnEvent(turnId = "t1", agentId = "a1", event = "status", statusText = "null"),
+        )
+        assertEquals("Thinking...", afterLiteralNull.statusText)
+    }
+
+    @Test
+    fun captionPaginatorTracksSpokenProgressAcrossWordBoundedPages() {
+        val reply =
+            "You have two meetings tomorrow morning, one with Alex at nine thirty and another design review right after lunch."
+        val pages = CodecCaptionPaginator.paginate(reply, maxCharsPerPage = 42)
+        assertTrue(pages.size >= 3)
+        for (page in pages) {
+            assertTrue(page.length <= 42)
+        }
+        assertEquals(pages.first(), CodecCaptionPaginator.pageForProgress(reply, 0.0f, maxCharsPerPage = 42))
+        assertEquals(pages.last(), CodecCaptionPaginator.pageForProgress(reply, 0.99f, maxCharsPerPage = 42))
+        val mid = CodecCaptionPaginator.pageForProgress(reply, 0.5f, maxCharsPerPage = 42)
+        assertTrue(mid in pages)
+        assertTrue(mid != pages.first() || pages.size == 1)
     }
 }
