@@ -62,6 +62,8 @@ jobs:
             omi-selfhost-runtime:ci -q -o cache_dir=/tmp/pytest-cache \
             tests/unit/ \
             /opt/scheduler/tests/test_scheduler.py \
+            /opt/scheduler/tests/test_pgvector_pinecone.py \
+            /opt/scheduler/tests/test_pg_search.py \
             /opt/repo-tests/e2e/test_e2e_helpers.py \
             /opt/repo-tests/e2e/test_hybrid_retrieval.py
 

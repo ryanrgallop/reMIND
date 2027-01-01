@@ -175,7 +175,9 @@ def _is_object_not_found(exc: BaseException) -> bool:
 
 
 def typesense_configured() -> bool:
-    """Return True when the shared Typesense env vars are present."""
+    """Return True when Postgres FTS or shared Typesense env vars are configured."""
+    if os.getenv("SEARCH_BACKEND", "").strip().lower() == "postgres":
+        return True
     return bool(os.getenv("TYPESENSE_HOST") and os.getenv("TYPESENSE_API_KEY"))
 
 

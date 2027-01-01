@@ -69,10 +69,9 @@ flowchart LR
   Mobile -->|"HTTP / WebSocket :8000"| Backend["omi-backend (:8080 API + pusher + finalizer + scheduler, :8085 llm-shim, :8090 pgvector)"]
 
   Backend --> Kor["kor (:6565, Firestore wire)"]
-  Kor --> Postgres["postgres:16 + pgvector (:5432)"]
+  Kor --> Postgres["postgres:16 + pgvector + FTS (:5432)"]
   Backend --> Postgres
   Backend --> Redis["redis:7 (:6379)"]
-  Backend --> Typesense["typesense:27.1 (:8108)"]
 
   Backend -->|"OpenAI /v1 chat & embeddings"| BYOLLM["BYO LLM (Ollama / vLLM / OpenRouter / MLX)"]
 
@@ -86,11 +85,10 @@ For service-by-service contracts, data flows, storage layout, and patch details,
 
 | Service | Internal Port | Host Port | Role |
 | --- | --- | --- | --- |
-| `omi-backend` | `8080`, `8085`, `8090` | `127.0.0.1:8000` | Unified FastAPI API, native auth (`/v1/auth/*`), local blob storage (`/_local/storage`), live audio pusher (`/v1/trigger/listen`), loopback finalizer/sync/audio-merge queues, embedded scheduler loops, embedded `llm-shim` (`:8085`), and embedded Pinecone-compatible `pgvector` adapter (`:8090`) |
+| `omi-backend` | `8080`, `8085`, `8090` | `127.0.0.1:8000` | Unified FastAPI API, native auth (`/v1/auth/*`), local blob storage (`/_local/storage`), live audio pusher (`/v1/trigger/listen`), loopback finalizer/sync/audio-merge queues, embedded scheduler loops, embedded `llm-shim` (`:8085`), embedded `pgvector` Pinecone adapter (`:8090`), and Postgres FTS search |
 | `kor` | `6565` | - | Firestore gRPC wire server backed by PostgreSQL with idempotent index bootstrap |
-| `postgres` | `5432` | - | PostgreSQL 16 (`pgvector`) storage for Kor documents, native auth, and vector embeddings |
+| `postgres` | `5432` | - | PostgreSQL 16 (`pgvector` + `pg_trgm` FTS) storage for Kor documents, native auth, vector embeddings, and full-text search |
 | `redis` | `6379` | - | Session state, sync jobs, and locks |
-| `typesense` | `8108` | - | Full-text conversation search |
 | `speech` | `8080` | - | Local or external STT, WeSpeaker speaker embeddings/diarization, Whisper LID, and bundled Kokoro ONNX / external TTS |
 | `desktop-backend` | `8080` | `127.0.0.1:8001` | Optional (`--profile desktop`) FastAPI companion for desktop clients ([docs/DESKTOP.md](docs/DESKTOP.md)) |
 
@@ -103,14 +101,14 @@ For service-by-service contracts, data flows, storage layout, and patch details,
 
 ## Memory & Hardware Sizing
 
-Total memory depends on which AI layers you run locally versus offload. The 13 core Docker services use roughly **2.8 GB** steady (**4–6 GB** peak, including bundled `tts-kokoro` and WeSpeaker).
+Total memory depends on which AI layers you run locally versus offload. The 5 core Docker services (`omi-backend`, `speech`, `postgres`, `kor`, `redis`) use roughly **1.5–2.0 GB** steady (**3–4 GB** peak, including bundled Kokoro TTS and WeSpeaker).
 
 ### Suggested Memory Tiers
 
 | Setup | Suggested RAM / VRAM | What Fits |
 | --- | --- | --- |
-| **Hosted AI APIs** ([docs/BYO_APIS.md](docs/BYO_APIS.md)) | **4–8 GB RAM**, no GPU | All 13 core containers, local storage/search, and `tts-kokoro`; LLM, embeddings, and STT run via OpenAI-compatible APIs |
-| **Lean all-local home box** | **32 GB unified RAM** (or **16 GB VRAM + 16 GB RAM**) | Core stack + lightweight embeddings (`0.5–1.5 GB`) + compact STT (`1.5–2.5 GB`) + `tts-kokoro` (`0.2 GB`) + a **14B–27B 4-bit LLM** (tight at 27B; comfortable at 14B) |
+| **Hosted AI APIs** ([docs/BYO_APIS.md](docs/BYO_APIS.md)) | **4–8 GB RAM**, no GPU | All 5 core containers, local storage/search, and bundled Kokoro TTS; LLM, embeddings, and STT run via OpenAI-compatible APIs |
+| **Lean all-local home box** | **32 GB unified RAM** (or **16 GB VRAM + 16 GB RAM**) | Core stack + lightweight embeddings (`0.5–1.5 GB`) + compact STT (`1.5–2.5 GB`) + bundled Kokoro TTS (`0.2 GB`) + a **14B–27B 4-bit LLM** (tight at 27B; comfortable at 14B) |
 | **Full local home stack (reference)** | **64 GB unified RAM** (or **24–32 GB VRAM + 32 GB RAM**) | Core stack + high-accuracy local STT (`Qwen3-ASR-1.7B`) + `Qwen3-Embedding-8B` (idle-unloaded) + `pyannote` diarizer + optional neural TTS + a **27B–35B 4-bit LLM** (e.g., Qwen 27B/35B or Inkling-2-Mini) |
 | **Heavy context / multi-chat local** | **96–128 GB unified RAM** | Full local stack with 32K–64K context windows, concurrent agent sessions, and zero swap pressure |
 
@@ -120,7 +118,7 @@ Numbers below reflect steady/peak footprints measured on Apple Silicon unified m
 
 | Layer | Reference Home Stack | Steady / Peak | Lighter Local Alternative | Lighter Footprint |
 | --- | --- | --- | --- | --- |
-| **Core Docker stack (13 containers)** | `docker-compose.yml` (`omi-backend`, `kor`, Postgres, Redis, Typesense, Qdrant, `speech`, `tts-kokoro`, etc.) | **~2.8 GB / ~5 GB** | Same (`--low-ram` disables bundled local STT weights) | **~2.5 GB** |
+| **Core Docker stack (5 containers)** | `docker-compose.yml` (`omi-backend`, `speech`, `postgres`, `kor`, `redis`) | **~1.8 GB / ~3.5 GB** | Same (`--low-ram` disables bundled local STT weights) | **~1.5 GB** |
 | **LLM (chat & memory extraction)** | 27B–35B 4-bit consumer LLM (e.g., Qwen 27B/35B, Inkling-2-Mini) | **~16–22 GB / ~24–30 GB** | 14B 4-bit model (e.g., `qwen2.5:14b`, `qwen3:14b`; 14B+ recommended for reliable JSON extraction) | **~9–12 GB** |
 | **STT (transcription)** | `Qwen3-ASR-1.7B` (MLX host bridge) | **~6.1 GB / ~8.6 GB** | `parakeet-tdt-0.6b-v3` (MLX), `whisper-small` (CPU), or `whisper-large-v3-turbo` (GPU) | **~1.5–2.5 GB** |
 | **Embeddings** | `Qwen3-Embedding-8B` FP16 (MLX, idle-unloaded after 10 min) | **~0.4 GB idle / ~16 GB peak** | `nomic-embed-text`, `bge-base-en-v1.5`, or `Qwen3-Embedding-0.6B` / 4-bit quant | **~0.5–4 GB** |

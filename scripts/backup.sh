@@ -184,7 +184,6 @@ QDRANT_CID="$(running_cid qdrant)"
 
 if [ "$SKIP_TYPESENSE" -eq 0 ]; then
   TS_CID="$(running_cid typesense)"
-  [ -n "$TS_CID" ] || die "typesense container is not running in Compose project '$PROJECT' (or pass --skip-typesense)."
 else
   TS_CID=""
 fi
@@ -269,7 +268,10 @@ PG_DOC_COUNT="$(docker exec "$PG_CID" psql -U "$PG_USER" -d "$PG_DB" -Atc \
 PG_VEC_COUNT="$(docker exec "$PG_CID" psql -U "$PG_USER" -d "$PG_DB" -Atc \
   "SELECT CASE WHEN to_regclass('public.omi_vectors') IS NOT NULL THEN (SELECT count(*) FROM omi_vectors) ELSE -1 END" \
   2>/dev/null | tr -d '[:space:]' || echo "-1")"
-log "Postgres/Kor+pgvector dump verified (documents=$PG_DOC_COUNT, vectors=$PG_VEC_COUNT)"
+PG_SEARCH_COUNT="$(docker exec "$PG_CID" psql -U "$PG_USER" -d "$PG_DB" -Atc \
+  "SELECT CASE WHEN to_regclass('public.omi_search_documents') IS NOT NULL THEN (SELECT count(*) FROM omi_search_documents) ELSE -1 END" \
+  2>/dev/null | tr -d '[:space:]' || echo "-1")"
+log "Postgres/Kor+pgvector+FTS dump verified (documents=$PG_DOC_COUNT, vectors=$PG_VEC_COUNT, search_docs=$PG_SEARCH_COUNT)"
 
 # 2. Qdrant (legacy stacks only; pgvector stacks store vectors inside Postgres)
 if [ -n "$QDRANT_CID" ]; then
@@ -340,9 +342,11 @@ else
   rmdir "$STAGE_DIR/qdrant"
 fi
 
-# 3. Typesense (consistent RocksDB snapshot via /operations/snapshot)
+# 3. Typesense (legacy stacks only; Postgres FTS stacks store search docs inside Postgres)
 TYPESENSE_COLLECTIONS_JSON="[]"
-if [ "$SKIP_TYPESENSE" -eq 0 ]; then
+TYPESENSE_INCLUDED="false"
+if [ "$SKIP_TYPESENSE" -eq 0 ] && [ -n "$TS_CID" ]; then
+  TYPESENSE_INCLUDED="true"
   log "Backing up Typesense..."
   TS_API_KEY="$(inspect_typesense_api_key "$TS_CID")"
   [ -n "$TS_API_KEY" ] || die "Could not read TYPESENSE_API_KEY from running typesense container"
@@ -384,7 +388,7 @@ PY
   TS_DOC_TOTAL="$(printf '%s' "$TYPESENSE_COLLECTIONS_JSON" | python3 -c 'import json,sys; print(sum(c["num_documents"] for c in json.load(sys.stdin)))')"
   log "Typesense backup verified (documents=$TS_DOC_TOTAL)"
 else
-  log "Skipping Typesense (--skip-typesense)"
+  log "No Typesense container running or skipped (search docs backed up in Postgres FTS)"
   rmdir "$STAGE_DIR/typesense"
 fi
 
@@ -485,9 +489,9 @@ fi
 GIT_SHA="$(git -C "$ROOT_DIR" rev-parse --short HEAD 2>/dev/null || echo "unknown")"
 
 # 7. Write manifest.json and SHA256SUMS
-python3 - "$STAGE_DIR" "$TIMESTAMP_UTC" "$PROJECT" "$GIT_SHA" "$PG_DB" "$PG_DOC_COUNT" "$PG_VEC_COUNT" \
+python3 - "$STAGE_DIR" "$TIMESTAMP_UTC" "$PROJECT" "$GIT_SHA" "$PG_DB" "$PG_DOC_COUNT" "$PG_VEC_COUNT" "$PG_SEARCH_COUNT" \
   "$EMBED_DIMS" "$PINECONE_INDEX_NAME" "$OMI_STATE_FILES" "$LLM_FILES_COUNT" \
-  "$REDIS_INCLUDED" "$ENV_INCLUDED" "$SKIP_TYPESENSE" <<'PY'
+  "$REDIS_INCLUDED" "$ENV_INCLUDED" "$TYPESENSE_INCLUDED" <<'PY'
 import hashlib, json, os, sys
 
 (
@@ -498,13 +502,14 @@ import hashlib, json, os, sys
     pg_db,
     pg_docs,
     pg_vecs,
+    pg_search_docs,
     embed_dims,
     pinecone_index,
     omi_state_files,
     llm_files_count,
     redis_included,
     env_included,
-    skip_typesense,
+    typesense_included,
 ) = sys.argv[1:]
 
 qdrant_cols = []
@@ -534,14 +539,15 @@ manifest = {
             "dump": "postgres/kor.dump",
             "documents_count": int(pg_docs),
             "vectors_count": int(pg_vecs),
+            "search_docs_count": int(pg_search_docs),
         },
         "qdrant": {
             "included": os.path.isfile(qdrant_meta_path),
             "collections": qdrant_cols,
         },
         "typesense": {
-            "included": skip_typesense == "0",
-            "snapshot": "typesense/snapshot.tar.gz" if skip_typesense == "0" else None,
+            "included": typesense_included == "true",
+            "snapshot": "typesense/snapshot.tar.gz" if typesense_included == "true" else None,
             "collections": ts_cols,
         },
         "redis": {

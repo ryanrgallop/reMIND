@@ -38,7 +38,8 @@ def load_conversations_schema(schema_path: Path | None = None) -> dict[str, Any]
 
 
 def ensure_typesense_conversations(schema_path: Path | None = None) -> str:
-    if not (os.getenv("TYPESENSE_HOST") and os.getenv("TYPESENSE_API_KEY")):
+    pg_search = os.getenv("SEARCH_BACKEND", "").strip().lower() == "postgres"
+    if not pg_search and not (os.getenv("TYPESENSE_HOST") and os.getenv("TYPESENSE_API_KEY")):
         return "unconfigured"
     try:
         from typesense.exceptions import ObjectNotFound

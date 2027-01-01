@@ -19,10 +19,8 @@ x-omi-common-env: &omi-common-env
   GOOGLE_CLOUD_PROJECT: demo-omi-selfhost
   REDIS_DB_HOST: redis
   REDIS_DB_PORT: "6379"
-  TYPESENSE_HOST: typesense
-  TYPESENSE_HOST_PORT: "8108"
-  TYPESENSE_PROTOCOL: http
-  TYPESENSE_API_KEY: ${TYPESENSE_API_KEY:-change-me-typesense-key}
+  SEARCH_BACKEND: postgres
+  PG_SEARCH_DSN: postgres://${POSTGRES_USER:-omi}:${POSTGRES_PASSWORD:-change-me-postgres-password}@postgres:5432/${POSTGRES_DB:-omi}?sslmode=disable
   PINECONE_API_KEY: local
   PINECONE_INDEX_NAME: ${PINECONE_INDEX_NAME:-omi-local}
   PINECONE_CONTROLLER_HOST: http://omi-backend:8090
@@ -198,34 +196,6 @@ services:
       timeout: 3s
       retries: 20
 
-  typesense:
-    image: typesense/typesense:27.1
-    restart: unless-stopped
-    command:
-      [
-        "--data-dir",
-        "/data",
-        "--api-key",
-        "${TYPESENSE_API_KEY:-change-me-typesense-key}",
-        "--enable-cors",
-        "--peering-address",
-        "127.0.0.1",
-      ]
-    volumes:
-      - typesense_data:/data
-    healthcheck:
-      test:
-        [
-          "CMD",
-          "bash",
-          "-c",
-          "exec 3<>/dev/tcp/127.0.0.1/8108 && printf 'GET /health HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n' >&3 && grep -q 'ok' <&3",
-        ]
-      interval: 5s
-      timeout: 3s
-      start_period: 10s
-      retries: 20
-
   speech:
     build:
       context: .
@@ -367,8 +337,6 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
-      typesense:
-        condition: service_healthy
       speech:
         condition: service_healthy
     healthcheck:
@@ -423,7 +391,6 @@ services:
 volumes:
   postgres_data:
   redis_data:
-  typesense_data:
   llm_shim_files:
   kokoro_cache:
   speech_hf_cache:

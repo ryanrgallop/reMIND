@@ -304,6 +304,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             "GOOGLE_CLOUD_PROJECT",
             "REDIS_DB_HOST",
             "REDIS_DB_PORT",
+            "SEARCH_BACKEND",
+            "PG_SEARCH_DSN",
             "TYPESENSE_HOST",
             "TYPESENSE_HOST_PORT",
             "TYPESENSE_PROTOCOL",

@@ -392,7 +392,11 @@ def delete_atom_keyword_doc(uid: str, memory_id: str, *, db_client: Any = None) 
     """Remove one keyword doc and report whether the desired absence was confirmed."""
     if not uid or not memory_id:
         return False
-    if not os.getenv("TYPESENSE_HOST") and not os.getenv("TYPESENSE_API_KEY"):
+    if (
+        os.getenv("SEARCH_BACKEND", "").strip().lower() != "postgres"
+        and not os.getenv("TYPESENSE_HOST")
+        and not os.getenv("TYPESENSE_API_KEY")
+    ):
         # Neither Typesense binding is present, so the deployment is durably
         # unprovisioned for the keyword projection (the Cloud Run ``backend``
         # service and the desktop backend deploy without either binding) and
@@ -623,5 +627,7 @@ def rebuild_atom_keyword_index(uid: str, *, db_client: Any = None) -> AtomKeywor
 
 
 def typesense_configured() -> bool:
-    """Return True when Typesense env vars are present."""
+    """Return True when Postgres FTS or Typesense env vars are present."""
+    if os.getenv("SEARCH_BACKEND", "").strip().lower() == "postgres":
+        return True
     return bool(os.getenv("TYPESENSE_HOST") and os.getenv("TYPESENSE_API_KEY"))

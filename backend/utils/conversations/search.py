@@ -181,23 +181,32 @@ def _typesense_connection_timeout_seconds() -> int:
     return value if 1 <= value <= 30 else 5
 
 
+def _use_postgres_search() -> bool:
+    return os.getenv('SEARCH_BACKEND', '').strip().lower() == 'postgres'
+
+
 def _get_typesense_client() -> Any:
     global _typesense_client
     if _typesense_client is None:
-        _typesense_client = typesense.Client(
-            {
-                'nodes': [
-                    {
-                        'host': os.getenv('TYPESENSE_HOST'),
-                        'port': os.getenv('TYPESENSE_HOST_PORT'),
-                        'protocol': os.getenv('TYPESENSE_PROTOCOL', 'https'),
-                    }
-                ],
-                'api_key': os.getenv('TYPESENSE_API_KEY'),
-                # TYPESENSE_CONNECTION_TIMEOUT_SECONDS defaults to 5; invalid/out-of-bounds values use 5.
-                'connection_timeout_seconds': _typesense_connection_timeout_seconds(),
-            }
-        )
+        if _use_postgres_search():
+            from utils.conversations.pg_search import PgSearchClient
+
+            _typesense_client = PgSearchClient()
+        else:
+            _typesense_client = typesense.Client(
+                {
+                    'nodes': [
+                        {
+                            'host': os.getenv('TYPESENSE_HOST'),
+                            'port': os.getenv('TYPESENSE_HOST_PORT'),
+                            'protocol': os.getenv('TYPESENSE_PROTOCOL', 'https'),
+                        }
+                    ],
+                    'api_key': os.getenv('TYPESENSE_API_KEY'),
+                    # TYPESENSE_CONNECTION_TIMEOUT_SECONDS defaults to 5; invalid/out-of-bounds values use 5.
+                    'connection_timeout_seconds': _typesense_connection_timeout_seconds(),
+                }
+            )
     return _typesense_client
 
 

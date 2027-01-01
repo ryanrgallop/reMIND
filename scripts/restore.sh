@@ -323,11 +323,15 @@ docker exec -i "$PG_CID" pg_restore -U "$PG_USER" -d "$PG_DB" --no-owner --no-pr
 
 EXPECTED_PG_DOCS="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["stores"]["postgres"]["documents_count"])' "$BACKUP_DIR/manifest.json")"
 EXPECTED_PG_VECS="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["stores"]["postgres"].get("vectors_count", -1))' "$BACKUP_DIR/manifest.json")"
+EXPECTED_PG_SEARCH="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["stores"]["postgres"].get("search_docs_count", -1))' "$BACKUP_DIR/manifest.json")"
 RESTORED_PG_DOCS="$(docker exec "$PG_CID" psql -U "$PG_USER" -d "$PG_DB" -Atc \
   "SELECT CASE WHEN to_regclass('public.documents') IS NOT NULL THEN (SELECT count(*) FROM documents) ELSE -1 END" \
   | tr -d '[:space:]')"
 RESTORED_PG_VECS="$(docker exec "$PG_CID" psql -U "$PG_USER" -d "$PG_DB" -Atc \
   "SELECT CASE WHEN to_regclass('public.omi_vectors') IS NOT NULL THEN (SELECT count(*) FROM omi_vectors) ELSE -1 END" \
+  | tr -d '[:space:]')"
+RESTORED_PG_SEARCH="$(docker exec "$PG_CID" psql -U "$PG_USER" -d "$PG_DB" -Atc \
+  "SELECT CASE WHEN to_regclass('public.omi_search_documents') IS NOT NULL THEN (SELECT count(*) FROM omi_search_documents) ELSE -1 END" \
   | tr -d '[:space:]')"
 if [ "$EXPECTED_PG_DOCS" -ge 0 ] && [ "$RESTORED_PG_DOCS" != "$EXPECTED_PG_DOCS" ]; then
   die "Postgres documents count mismatch: expected $EXPECTED_PG_DOCS, restored $RESTORED_PG_DOCS"
@@ -335,7 +339,10 @@ fi
 if [ "$EXPECTED_PG_VECS" -ge 0 ] && [ "$RESTORED_PG_VECS" != "$EXPECTED_PG_VECS" ]; then
   die "Postgres omi_vectors count mismatch: expected $EXPECTED_PG_VECS, restored $RESTORED_PG_VECS"
 fi
-log "Postgres/Kor+pgvector restored and verified (documents=$RESTORED_PG_DOCS, vectors=$RESTORED_PG_VECS)"
+if [ "$EXPECTED_PG_SEARCH" -ge 0 ] && [ "$RESTORED_PG_SEARCH" != "$EXPECTED_PG_SEARCH" ]; then
+  die "Postgres omi_search_documents count mismatch: expected $EXPECTED_PG_SEARCH, restored $RESTORED_PG_SEARCH"
+fi
+log "Postgres/Kor+pgvector+FTS restored and verified (documents=$RESTORED_PG_DOCS, vectors=$RESTORED_PG_VECS, search_docs=$RESTORED_PG_SEARCH)"
 
 # 4. Restore Qdrant collections (legacy stacks only)
 QDRANT_COLS_JSON="$BACKUP_DIR/qdrant/collections.json"
@@ -424,8 +431,8 @@ else
   log "No Qdrant snapshot/service to restore (vectors live in Postgres pgvector)"
 fi
 
-# 5. Restore Typesense (if included in backup)
-if [ -f "$BACKUP_DIR/typesense/snapshot.tar.gz" ]; then
+# 5. Restore Typesense (legacy stacks only)
+if [ -n "$TS_CID_STUB" ] && [ -f "$BACKUP_DIR/typesense/snapshot.tar.gz" ]; then
   log "Restoring Typesense snapshot..."
   compose stop typesense >/dev/null 2>&1 || true
   TS_IMG="$(inspect_image "$TS_CID_STUB")"

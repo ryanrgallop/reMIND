@@ -736,16 +736,26 @@ def proof_4_search_typesense_qdrant(ctx: SuiteContext) -> Dict[str, Any]:
                 conv_hits += 1
         assert conv_hits == len(titled[:3]), f"Conversation search matched {conv_hits}/{len(titled[:3])}"
 
-        # Direct Typesense check to confirm collection actually indexed this user's conversations
-        r_ts = httpx.get(
-            f"{ctx.typesense_url.rstrip('/')}/collections/conversations/documents/search",
-            headers={"X-TYPESENSE-API-KEY": ctx.typesense_api_key},
-            params={"q": "*", "filter_by": f"userId:={ctx.uid}"},
-            timeout=30.0,
-        )
-        assert r_ts.status_code == 200, f"Typesense search failed: {r_ts.status_code} {r_ts.text[:200]}"
-        ts_found = int(r_ts.json().get("found", 0))
-        assert ts_found >= 1, f"Typesense indexed 0 conversations for uid={ctx.uid}"
+        # Direct search-index check to confirm collection actually indexed this user's conversations
+        if os.getenv("SEARCH_BACKEND", "").strip().lower() == "postgres":
+            if "/app" not in sys.path and Path("/app").is_dir():
+                sys.path.insert(0, "/app")
+            from utils.conversations.search import client as search_client
+
+            ts_res = search_client.collections["conversations"].documents.search(
+                {"q": "*", "filter_by": f"userId:={ctx.uid}", "per_page": 1, "page": 1}
+            )
+            ts_found = int(ts_res.get("found", 0))
+        else:
+            r_ts = httpx.get(
+                f"{ctx.typesense_url.rstrip('/')}/collections/conversations/documents/search",
+                headers={"X-TYPESENSE-API-KEY": ctx.typesense_api_key},
+                params={"q": "*", "filter_by": f"userId:={ctx.uid}"},
+                timeout=30.0,
+            )
+            assert r_ts.status_code == 200, f"Typesense search failed: {r_ts.status_code} {r_ts.text[:200]}"
+            ts_found = int(r_ts.json().get("found", 0))
+        assert ts_found >= 1, f"Search index has 0 conversations for uid={ctx.uid}"
 
         # 4b. Qdrant vector search across memories + delete cleanup
         # Settle pending maintenance from earlier proofs before snapshotting Qdrant baseline.
@@ -857,7 +867,7 @@ def proof_4_search_typesense_qdrant(ctx: SuiteContext) -> Dict[str, Any]:
 
     return {
         "conversations_matched": f"{conv_hits}/{len(titled[:3])}",
-        "typesense_docs": ts_found,
+        "search_docs": ts_found,
         "vector_points_indexed": q_after - q_before,
         "vector_points_after_delete": q_after_delete,
         "memory_queries_ranked_first": f"{ranked_ok}/{len(memory_queries)}",
@@ -1053,7 +1063,7 @@ PROOFS: List[Tuple[int, str, Callable[[SuiteContext], Dict[str, Any]]]] = [
     (1, "Live /v4/listen -> finalized conversation (title, summary, memories, tasks)", proof_1_live_listen),
     (2, "Offline /v2/sync-local-files incl. packed Opus ring frame", proof_2_offline_sync_opus_ring),
     (3, "Speaker enrolment + 2-speaker diarization -> wearer tasks", proof_3_speaker_enrolment_diarization),
-    (4, "Typesense + pgvector search across conversations, memories, tasks", proof_4_search_typesense_qdrant),
+    (4, "Postgres FTS + pgvector search across conversations, memories, tasks", proof_4_search_typesense_qdrant),
     (5, "Ask Omi chat + PDF attachment + Kokoro TTS reply", proof_5_chat_pdf_tts),
     (6, "Daily summary + full account storage purge", proof_6_daily_summary_and_purge),
 ]

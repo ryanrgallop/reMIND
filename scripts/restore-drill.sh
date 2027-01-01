@@ -178,10 +178,9 @@ import audio_synth  # noqa: E402
 BACKEND_URL = "http://omi-backend:8080"
 TTS_URL = "http://speech:8080"
 PINECONE_URL = "http://omi-backend:8090"
-TYPESENSE_URL = "http://typesense:8108"
 LLM_SHIM_URL = "http://omi-backend:8085"
 PINECONE_INDEX = os.getenv("PINECONE_INDEX_NAME", "omi-local")
-TYPESENSE_API_KEY = os.getenv("TYPESENSE_API_KEY", "change-me-typesense-key")
+PG_SEARCH_DSN = os.getenv("PG_SEARCH_DSN", "")
 STORAGE_ROOT = Path(os.getenv("OMI_LOCAL_STORAGE_ROOT", "/data/omi-state/storage"))
 
 
@@ -494,21 +493,18 @@ def cmd_snapshot(args: argparse.Namespace) -> None:
     vector_dump, vector_point_count = _dump_all_vectors()
     assert vector_point_count >= 2, f"Expected >= 2 pgvector embeddings, got {vector_point_count}"
 
-    # Direct Typesense full collections + exported documents dump
-    ts_headers = {"X-TYPESENSE-API-KEY": TYPESENSE_API_KEY}
-    r_tscols = httpx.get(f"{TYPESENSE_URL}/collections", headers=ts_headers, timeout=30.0)
-    r_tscols.raise_for_status()
-    ts_dump: Dict[str, List[Dict[str, Any]]] = {}
-    ts_doc_count = 0
-    for col in sorted(r_tscols.json(), key=lambda c: c["name"]):
-        cname = col["name"]
-        r_exp = httpx.get(f"{TYPESENSE_URL}/collections/{cname}/documents/export", headers=ts_headers, timeout=60.0)
-        r_exp.raise_for_status()
-        docs = [json.loads(line) for line in r_exp.text.splitlines() if line.strip()]
-        docs.sort(key=lambda d: str(d.get("id", "")))
-        ts_dump[cname] = docs
-        ts_doc_count += len(docs)
-    assert ts_doc_count >= 1, f"Expected >= 1 Typesense document, got {ts_doc_count}"
+    # Direct Postgres FTS full collections + documents dump
+    import psycopg
+
+    search_dump: Dict[str, List[Dict[str, Any]]] = {}
+    search_doc_count = 0
+    with psycopg.connect(PG_SEARCH_DSN, autocommit=True) as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT collection, doc_id, doc FROM omi_search_documents ORDER BY collection ASC, doc_id ASC")
+            for cname, _did, doc in cur.fetchall():
+                search_dump.setdefault(str(cname), []).append(dict(doc))
+                search_doc_count += 1
+    assert search_doc_count >= 1, f"Expected >= 1 Postgres FTS document, got {search_doc_count}"
 
     # Storage / audio files byte-for-byte SHA-256 inventory
     storage_files = _snapshot_storage_files(STORAGE_ROOT)
@@ -535,9 +531,9 @@ def cmd_snapshot(args: argparse.Namespace) -> None:
         "vector_namespaces": sorted(vector_dump.keys()),
         "vector_points_count": vector_point_count,
         "vector_sha256": _sha256_json(vector_dump),
-        "typesense_collections": sorted(ts_dump.keys()),
-        "typesense_docs_count": ts_doc_count,
-        "typesense_sha256": _sha256_json(ts_dump),
+        "search_collections": sorted(search_dump.keys()),
+        "search_docs_count": search_doc_count,
+        "search_sha256": _sha256_json(search_dump),
         "storage_files_count": len(storage_files),
         "storage_files_sha256": _sha256_json(storage_files),
         "storage_files": storage_files,
@@ -583,9 +579,8 @@ run_in_stack() {
     -e GOOGLE_CLOUD_PROJECT=demo-omi-selfhost \
     -e REDIS_DB_HOST=redis \
     -e REDIS_DB_PORT=6379 \
-    -e TYPESENSE_HOST=typesense \
-    -e TYPESENSE_HOST_PORT=8108 \
-    -e TYPESENSE_PROTOCOL=http \
+    -e SEARCH_BACKEND=postgres \
+    -e PG_SEARCH_DSN="postgres://${POSTGRES_USER:-omi}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-omi}?sslmode=disable" \
     -e PINECONE_API_KEY=local \
     -e PINECONE_CONTROLLER_HOST=http://omi-backend:8090 \
     -e OPENAI_BASE_URL=http://omi-backend:8085/v1 \
@@ -678,8 +673,8 @@ checks = [
     ("memories_sha256", before["memories_sha256"], after["memories_sha256"]),
     ("vector_points_count", before["vector_points_count"], after["vector_points_count"]),
     ("vector_sha256", before["vector_sha256"], after["vector_sha256"]),
-    ("typesense_docs_count", before["typesense_docs_count"], after["typesense_docs_count"]),
-    ("typesense_sha256", before["typesense_sha256"], after["typesense_sha256"]),
+    ("search_docs_count", before["search_docs_count"], after["search_docs_count"]),
+    ("search_sha256", before["search_sha256"], after["search_sha256"]),
     ("search_hit_ids", before["search_hit_ids"], after["search_hit_ids"]),
     ("storage_files_count", before["storage_files_count"], after["storage_files_count"]),
     ("storage_files_sha256", before["storage_files_sha256"], after["storage_files_sha256"]),
@@ -705,7 +700,7 @@ if failures:
 print(
     f"\nRESTORE DRILL PASSED ({len(checks)}/{len(checks)} checks identical byte-for-byte: "
     f"{after['conversations_count']} conversation(s), {after['memories_count']} memories, "
-    f"{after['vector_points_count']} pgvector embeddings, {after['typesense_docs_count']} Typesense docs, "
+    f"{after['vector_points_count']} pgvector embeddings, {after['search_docs_count']} Postgres FTS docs, "
     f"{after['storage_files_count']} storage/audio files, 1 uploaded chat file, Redis RDB->AOF)."
 )
 PY
