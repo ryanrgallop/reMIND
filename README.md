@@ -22,18 +22,19 @@ Self-hosted personal memory backend, Android client (**reMIND**), and Wear OS wa
 
 ## App Preview
 
-<table>
-  <tr>
-    <td align="center" width="50%">
-      <img src="docs/assets/phone-demo.webp" alt="reMIND Android live demo: captured conversations, AI summary, diarized transcript, Voice Mode, and Approvals" width="260" /><br />
-      <sub><b>Phone Live Demo</b><br />Conversations, AI summary, diarized transcript, Voice Mode &amp; Approvals</sub>
-    </td>
-    <td align="center" width="50%">
-      <img src="docs/assets/watch-demo.webp" alt="reMIND Wear OS 5 live demo: continuous Silero VAD capture, Codec voice call, callback ring, and wrist approval" width="240" /><br />
-      <sub><b>Wear OS Live Demo</b><br />Silero VAD capture, Codec voice call, callback ring &amp; wrist approval</sub>
-    </td>
-  </tr>
-</table>
+### Android App
+
+<p align="center">
+  <img src="docs/assets/phone-demo.webp" alt="reMIND Android live demo: captured conversations, AI summary, diarized transcript, Voice Mode, and Approvals" width="280" /><br />
+  <sub>Conversations, AI summary, diarized transcript, Voice Mode &amp; Approvals</sub>
+</p>
+
+### Wear OS Companion
+
+<p align="center">
+  <img src="docs/assets/watch-demo.webp" alt="reMIND Wear OS 5 live demo: continuous Silero VAD capture, Codec voice call, callback ring, and wrist approval" width="260" /><br />
+  <sub>Silero VAD capture, Codec voice call, callback ring &amp; wrist approval</sub>
+</p>
 
 <details>
 <summary>Static screen gallery (Phone &amp; Wear OS)</summary>
