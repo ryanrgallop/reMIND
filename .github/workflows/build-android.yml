@@ -74,7 +74,12 @@ jobs:
           ARCH="${{ inputs.arch || 'arm64' }}"
           APP_NAME="${{ inputs.app_name || 'reMIND' }}"
           API_URL="${{ inputs.api_url || '' }}"
-          BUILD_WEAR="${{ inputs.build_wear == false && 'false' || 'true' }}"
+          RAW_BUILD_WEAR="${{ inputs.build_wear }}"
+          if [[ "$RAW_BUILD_WEAR" == "false" ]]; then
+            BUILD_WEAR="false"
+          else
+            BUILD_WEAR="true"
+          fi
           if [[ "$FLAVOR" == "prod" ]]; then
             APP_ID="com.friend.ios"
           else
