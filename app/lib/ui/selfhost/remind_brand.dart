@@ -35,8 +35,8 @@ class _RemindMarkPainter extends CustomPainter {
   void paint(Canvas canvas, Size size) {
     final w = size.width;
     final h = size.height;
-    final sx = w / 108.0;
-    final sy = h / 108.0;
+    final sx = w / 256.0;
+    final sy = h / 256.0;
     Offset pt(double x, double y) => Offset(x * sx, y * sy);
 
     final rect = Offset.zero & size;
@@ -44,84 +44,132 @@ class _RemindMarkPainter extends CustomPainter {
 
     final glowPaint = Paint()
       ..shader = const RadialGradient(
-        center: Alignment(0, -0.08),
-        radius: 0.62,
+        center: Alignment(0, -0.06),
+        radius: 0.64,
         colors: [
-          Color(0x58E04F9E),
-          Color(0x1FEA6A2A),
+          Color(0x4CA855F7),
+          Color(0x222EE6FF),
           Color(0x00080716),
         ],
-        stops: [0.0, 0.58, 1.0],
+        stops: [0.0, 0.56, 1.0],
       ).createShader(rect);
     canvas.drawRect(rect, glowPaint);
 
-    final spokePaint = Paint()
-      ..color = const Color(0x9E38E8FF)
-      ..strokeWidth = 2.4 * sx
-      ..strokeCap = StrokeCap.round
-      ..style = PaintingStyle.stroke;
+    final leftLobe = Path()
+      ..moveTo(121 * sx, 68 * sy)
+      ..cubicTo(118 * sx, 50 * sy, 90 * sx, 46 * sy, 76 * sx, 62 * sy)
+      ..cubicTo(56 * sx, 66 * sy, 46 * sx, 88 * sy, 55 * sx, 110 * sy)
+      ..cubicTo(42 * sx, 126 * sy, 47 * sx, 156 * sy, 68 * sx, 166 * sy)
+      ..cubicTo(74 * sx, 188 * sy, 102 * sx, 198 * sy, 121 * sx, 182 * sy)
+      ..lineTo(121 * sx, 68 * sy);
 
-    const spokes = [
-      [54.0, 22.0, 54.0, 30.0],
-      [82.0, 38.0, 75.0, 42.0],
-      [82.0, 70.0, 75.0, 66.0],
-      [54.0, 86.0, 54.0, 78.0],
-      [26.0, 70.0, 33.0, 66.0],
-      [26.0, 38.0, 33.0, 42.0],
-    ];
-    for (final s in spokes) {
-      canvas.drawLine(pt(s[0], s[1]), pt(s[2], s[3]), spokePaint);
-    }
+    final rightLobe = Path()
+      ..moveTo(135 * sx, 68 * sy)
+      ..cubicTo(138 * sx, 50 * sy, 166 * sx, 46 * sy, 180 * sx, 62 * sy)
+      ..cubicTo(200 * sx, 66 * sy, 210 * sx, 88 * sy, 201 * sx, 110 * sy)
+      ..cubicTo(214 * sx, 126 * sy, 209 * sx, 156 * sy, 188 * sx, 166 * sy)
+      ..cubicTo(182 * sx, 188 * sy, 154 * sx, 198 * sy, 135 * sx, 182 * sy)
+      ..lineTo(135 * sx, 68 * sy);
 
-    final hexPath = Path()
-      ..moveTo(54 * sx, 30 * sy)
-      ..lineTo(75 * sx, 42 * sy)
-      ..lineTo(75 * sx, 66 * sy)
-      ..lineTo(54 * sx, 78 * sy)
-      ..lineTo(33 * sx, 66 * sy)
-      ..lineTo(33 * sx, 42 * sy)
-      ..close();
+    canvas.drawPath(leftLobe, Paint()..color = const Color(0x172EE6FF));
+    canvas.drawPath(rightLobe, Paint()..color = const Color(0x17FF7A3C));
 
-    final hexPaint = Paint()
+    final leftStroke = Paint()
       ..shader = const LinearGradient(
         begin: Alignment.topLeft,
         end: Alignment.bottomRight,
-        colors: [Color(0xFFEA6A2A), Color(0xFFE04F9E), Color(0xFF38E8FF)],
-        stops: [0.0, 0.55, 1.0],
+        colors: [Color(0xFF2EE6FF), Color(0xFF818CF8), Color(0xFFC084FC)],
+        stops: [0.0, 0.65, 1.0],
       ).createShader(rect)
-      ..strokeWidth = 3.8 * sx
+      ..strokeWidth = 6.2 * sx
+      ..strokeCap = StrokeCap.round
       ..strokeJoin = StrokeJoin.round
       ..style = PaintingStyle.stroke;
-    canvas.drawPath(hexPath, hexPaint);
+    canvas.drawPath(leftLobe, leftStroke);
 
-    final arcRect = Rect.fromCenter(center: pt(54, 54), width: 22 * sx, height: 22 * sy);
-    final arcPaint = Paint()
-      ..color = const Color(0xFFEA6A2A)
-      ..strokeWidth = 2.8 * sx
+    final rightStroke = Paint()
+      ..shader = const LinearGradient(
+        begin: Alignment.topLeft,
+        end: Alignment.bottomRight,
+        colors: [Color(0xFFE879F9), Color(0xFFFB7185), Color(0xFFFF7A3C)],
+        stops: [0.0, 0.55, 1.0],
+      ).createShader(rect)
+      ..strokeWidth = 6.2 * sx
       ..strokeCap = StrokeCap.round
+      ..strokeJoin = StrokeJoin.round
       ..style = PaintingStyle.stroke;
-    canvas.drawArc(arcRect, math.pi, math.pi, false, arcPaint);
+    canvas.drawPath(rightLobe, rightStroke);
 
-    final horizonPaint = Paint()
-      ..color = const Color(0xBF38E8FF)
-      ..strokeWidth = 2.1 * sx
+    final bridgePaint = Paint()
+      ..color = const Color(0xCCE9D5FF)
+      ..strokeWidth = 3.8 * sx
       ..strokeCap = StrokeCap.round;
-    canvas.drawLine(pt(40, 61), pt(68, 61), horizonPaint);
-
-    canvas.drawCircle(pt(54, 54), 5.4 * sx, Paint()..color = const Color(0xFFEA6A2A));
-
-    final pinPaint = Paint()..color = const Color(0xFF38E8FF);
-    const pins = [
-      [54.0, 20.0],
-      [84.0, 37.0],
-      [84.0, 71.0],
-      [54.0, 88.0],
-      [24.0, 71.0],
-      [24.0, 37.0],
-    ];
-    for (final p in pins) {
-      canvas.drawCircle(pt(p[0], p[1]), 2.6 * sx, pinPaint);
+    for (final by in const [104.0, 126.0, 148.0]) {
+      canvas.drawLine(pt(122, by), pt(134, by), bridgePaint);
     }
+
+    void drawSulcus(Path path, Offset node, Color color) {
+      canvas.drawPath(
+        path,
+        Paint()
+          ..color = color
+          ..strokeWidth = 4.2 * sx
+          ..strokeCap = StrokeCap.round
+          ..strokeJoin = StrokeJoin.round
+          ..style = PaintingStyle.stroke,
+      );
+      canvas.drawCircle(node, 5.8 * sx, Paint()..color = color);
+      canvas.drawCircle(node, 3.3 * sx, Paint()..color = const Color(0xFFFFFFFF));
+    }
+
+    drawSulcus(
+      Path()
+        ..moveTo(121 * sx, 86 * sy)
+        ..lineTo(98 * sx, 86 * sy)
+        ..cubicTo(88 * sx, 86 * sy, 82 * sx, 92 * sy, 82 * sx, 101 * sy),
+      pt(82, 101),
+      const Color(0xFF2EE6FF),
+    );
+    drawSulcus(
+      Path()
+        ..moveTo(58 * sx, 118 * sy)
+        ..lineTo(86 * sx, 118 * sy)
+        ..cubicTo(96 * sx, 118 * sy, 101 * sx, 124 * sy, 101 * sx, 134 * sy),
+      pt(101, 134),
+      const Color(0xFF38BDF8),
+    );
+    drawSulcus(
+      Path()
+        ..moveTo(121 * sx, 158 * sy)
+        ..lineTo(94 * sx, 158 * sy)
+        ..cubicTo(84 * sx, 158 * sy, 78 * sx, 152 * sy, 78 * sx, 144 * sy),
+      pt(78, 144),
+      const Color(0xFFA855F7),
+    );
+    drawSulcus(
+      Path()
+        ..moveTo(135 * sx, 86 * sy)
+        ..lineTo(158 * sx, 86 * sy)
+        ..cubicTo(168 * sx, 86 * sy, 174 * sx, 92 * sy, 174 * sx, 101 * sy),
+      pt(174, 101),
+      const Color(0xFFF472B6),
+    );
+    drawSulcus(
+      Path()
+        ..moveTo(198 * sx, 118 * sy)
+        ..lineTo(170 * sx, 118 * sy)
+        ..cubicTo(160 * sx, 118 * sy, 155 * sx, 124 * sy, 155 * sx, 134 * sy),
+      pt(155, 134),
+      const Color(0xFFFF7A3C),
+    );
+    drawSulcus(
+      Path()
+        ..moveTo(135 * sx, 158 * sy)
+        ..lineTo(162 * sx, 158 * sy)
+        ..cubicTo(172 * sx, 158 * sy, 178 * sx, 152 * sy, 178 * sx, 144 * sy),
+      pt(178, 144),
+      const Color(0xFFFB923C),
+    );
   }
 
   @override
