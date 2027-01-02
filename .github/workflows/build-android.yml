@@ -84,6 +84,14 @@ jobs:
           if [[ -z "$WEAR_VERSION" ]]; then
             WEAR_VERSION="0.2.0"
           fi
+          if [[ "$IS_TAG" == "true" && "$WEAR_VERSION" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+) ]]; then
+            WEAR_VERSION_CODE=$(( 10#${BASH_REMATCH[1]} * 10000 + 10#${BASH_REMATCH[2]} * 100 + 10#${BASH_REMATCH[3]} ))
+          else
+            WEAR_VERSION_CODE="${GITHUB_RUN_NUMBER:-1}"
+          fi
+          if (( WEAR_VERSION_CODE < 1 )); then
+            WEAR_VERSION_CODE=1
+          fi
           {
             echo "is_tag=${IS_TAG}"
             echo "tag_name=${TAG_NAME}"
@@ -95,6 +103,7 @@ jobs:
             echo "build_wear=${BUILD_WEAR}"
             echo "app_id=${APP_ID}"
             echo "wear_version=${WEAR_VERSION}"
+            echo "wear_version_code=${WEAR_VERSION_CODE}"
           } >> "$GITHUB_OUTPUT"
 
       - name: Set up JDK 21
@@ -229,6 +238,7 @@ jobs:
           (cd wear && ./gradlew testDebugUnitTest \
             "$([ "$WEAR_MODE" = "debug" ] && echo assembleDebug || echo assembleRelease)" \
             "-PomiAppId=${{ steps.cfg.outputs.app_id }}" \
+            "-PomiVersionCode=${{ steps.cfg.outputs.wear_version_code }}" \
             "-PomiVersionName=${{ steps.cfg.outputs.wear_version }}" \
             "-PomiKeyProperties=${{ steps.sign.outputs.ks_dir }}/wear-key.properties")
           BUILT="wear/app/build/outputs/apk/${WEAR_MODE}/app-${WEAR_MODE}.apk"
@@ -249,13 +259,17 @@ jobs:
           fi
           WEAR_APK="dist/remind-wear-${WEAR_MODE}.apk"
 
-          PHONE_ID="$("$BT_DIR/aapt2" dump badging "$PHONE_APK" | sed -n "s/^package: name='\([^']*\)'.*/\1/p")"
-          WEAR_ID="$("$BT_DIR/aapt2" dump badging "$WEAR_APK" | sed -n "s/^package: name='\([^']*\)'.*/\1/p")"
+          PHONE_BADGING="$("$BT_DIR/aapt2" dump badging "$PHONE_APK")"
+          WEAR_BADGING="$("$BT_DIR/aapt2" dump badging "$WEAR_APK")"
+          PHONE_ID="$(printf '%s\n' "$PHONE_BADGING" | sed -n "s/^package: name='\([^']*\)'.*/\1/p")"
+          WEAR_ID="$(printf '%s\n' "$WEAR_BADGING" | sed -n "s/^package: name='\([^']*\)'.*/\1/p")"
+          PHONE_VC="$(printf '%s\n' "$PHONE_BADGING" | sed -n "s/^package:.*versionCode='\([^']*\)'.*/\1/p")"
+          WEAR_VC="$(printf '%s\n' "$WEAR_BADGING" | sed -n "s/^package:.*versionCode='\([^']*\)'.*/\1/p")"
           PHONE_CERT="$("$BT_DIR/apksigner" verify --print-certs "$PHONE_APK" | awk '/SHA-256 digest:/ {print $NF; exit}')"
           WEAR_CERT="$("$BT_DIR/apksigner" verify --print-certs "$WEAR_APK" | awk '/SHA-256 digest:/ {print $NF; exit}')"
 
-          echo "Phone APK: id=${PHONE_ID} cert=${PHONE_CERT}"
-          echo "Wear  APK: id=${WEAR_ID} cert=${WEAR_CERT}"
+          echo "Phone APK: id=${PHONE_ID} versionCode=${PHONE_VC} cert=${PHONE_CERT}"
+          echo "Wear  APK: id=${WEAR_ID} versionCode=${WEAR_VC} cert=${WEAR_CERT}"
           if [[ -z "$PHONE_ID" || "$PHONE_ID" != "$WEAR_ID" ]]; then
             echo "ERROR: Phone and Wear OS applicationId mismatch (${PHONE_ID} != ${WEAR_ID})" >&2
             exit 1
