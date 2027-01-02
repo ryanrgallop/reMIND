@@ -50,10 +50,11 @@ class _RecordingDevicesSheetBody extends StatelessWidget {
     final phoneRecording = captureProvider.recordingState == RecordingState.record ||
         captureProvider.recordingState == RecordingState.initialising ||
         captureProvider.isPhoneMicPaused;
-    final watchActive = !phoneRecording &&
+    final phoneSelected = phoneRecording || wear.activeDevice == ActiveRecordingDevice.phone;
+    final watchActive = !phoneSelected &&
         wear.isConnected &&
         (wear.activeDevice == ActiveRecordingDevice.wear || !omiConnected);
-    final omiActive = !phoneRecording && omiConnected && !watchActive;
+    final omiActive = !phoneSelected && omiConnected && !watchActive;
     final connectedCount = (wear.isConnected ? 1 : 0) + (omiConnected ? 1 : 0);
 
     final String omiSubtitle;
@@ -103,6 +104,9 @@ class _RecordingDevicesSheetBody extends StatelessWidget {
                 onTap: () {
                   OmiHaptics.selection();
                   if (wear.isConnected) {
+                    if (phoneRecording) {
+                      unawaited(captureProvider.finishCapture());
+                    }
                     unawaited(wear.selectActiveDevice(ActiveRecordingDevice.wear));
                   } else {
                     unawaited(wear.refreshStatus());
@@ -118,6 +122,9 @@ class _RecordingDevicesSheetBody extends StatelessWidget {
                 onTap: () {
                   OmiHaptics.selection();
                   if (omiConnected) {
+                    if (phoneRecording) {
+                      unawaited(captureProvider.finishCapture());
+                    }
                     unawaited(wear.selectActiveDevice(ActiveRecordingDevice.omi));
                   } else {
                     Navigator.pop(context);
@@ -134,10 +141,13 @@ class _RecordingDevicesSheetBody extends StatelessWidget {
                 title: 'Phone Microphone',
                 subtitle: phoneRecording
                     ? (captureProvider.isPhoneMicPaused ? 'Paused' : 'Recording')
-                    : 'Ready · standby',
-                isActive: phoneRecording,
+                    : (phoneSelected ? 'Selected · tap Start or Home record button' : 'Ready · tap to select'),
+                isActive: phoneSelected,
                 isRecording: phoneRecording && !captureProvider.isPhoneMicPaused,
-                onTap: null,
+                onTap: () {
+                  OmiHaptics.selection();
+                  unawaited(wear.selectActiveDevice(ActiveRecordingDevice.phone));
+                },
               ),
             ],
           ),
@@ -165,21 +175,41 @@ class _RecordingDevicesSheetBody extends StatelessWidget {
               ),
             ),
           ],
-          if (wear.isConnected) ...[
+          if (phoneSelected) ...[
             const SizedBox(height: OmiSpacing.md),
             OmiButton(
-              label: wear.isRecording
-                  ? 'Stop Watch Recording'
-                  : (wear.isStartingWatch ? 'Waiting for Watch…' : 'Start Watch Recording'),
-              icon: wear.isRecording ? Icons.stop_rounded : Icons.fiber_manual_record_rounded,
+              label: phoneRecording ? 'Stop Phone Recording' : 'Start Phone Recording',
+              icon: phoneRecording ? Icons.stop_rounded : Icons.fiber_manual_record_rounded,
               expand: true,
-              onPressed: wear.isStartingWatch
+              onPressed: captureProvider.recordingState == RecordingState.initialising
                   ? null
                   : () {
                       OmiHaptics.medium();
-                      unawaited(wear.toggleWatchRecording());
+                      if (phoneRecording) {
+                        unawaited(captureProvider.finishCapture());
+                      } else {
+                        unawaited(captureProvider.streamRecording());
+                      }
                     },
             ),
+          ],
+          if (wear.isConnected) ...[
+            if (!phoneSelected) ...[
+              const SizedBox(height: OmiSpacing.md),
+              OmiButton(
+                label: wear.isRecording
+                    ? 'Stop Watch Recording'
+                    : (wear.isStartingWatch ? 'Waiting for Watch…' : 'Start Watch Recording'),
+                icon: wear.isRecording ? Icons.stop_rounded : Icons.fiber_manual_record_rounded,
+                expand: true,
+                onPressed: wear.isStartingWatch
+                    ? null
+                    : () {
+                        OmiHaptics.medium();
+                        unawaited(wear.toggleWatchRecording());
+                      },
+              ),
+            ],
             const SizedBox(height: OmiSpacing.md),
             OmiSettingsGroup(
               children: [

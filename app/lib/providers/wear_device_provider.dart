@@ -396,6 +396,7 @@ class WearDeviceProvider extends ChangeNotifier {
   }
 
   void _fallbackToOmiAfterWatchStop({bool? omiConnectedOverride}) {
+    if (_activeDevice != ActiveRecordingDevice.wear) return;
     final capture = _captureProvider;
     final omiConnected = omiConnectedOverride ?? (capture?.havingRecordingDevice ?? false);
     if (!omiConnected) return;

@@ -74,7 +74,49 @@ class _BatteryInfoWidgetState extends State<BatteryInfoWidget> {
           builder: (context, data, child) {
             final (batteryLevel, connectedDevice, pairedDevice, isConnecting, isCharging) = data;
             final wear = context.watch<WearDeviceProvider>();
+            final capture = context.watch<CaptureProvider>();
             final l10n = context.l10n;
+            final phoneRecording = capture.recordingState == RecordingState.record ||
+                capture.recordingState == RecordingState.initialising ||
+                capture.isPhoneMicPaused;
+            final phoneSelected = Env.selfhosted &&
+                (phoneRecording || wear.activeDevice == ActiveRecordingDevice.phone);
+            if (phoneSelected) {
+              final phoneLabel = phoneRecording
+                  ? (capture.isPhoneMicPaused ? 'Phone · Paused' : 'Phone REC')
+                  : 'Phone';
+              return _DevicePill(
+                semanticsLabel: 'Phone Microphone, $phoneLabel',
+                onTap: () {
+                  OmiHaptics.selection();
+                  showRecordingDevicesSheet(context, onOpenOmiDevice: () => routeToPage(context, const ConnectedDevice()));
+                },
+                children: [
+                  Icon(
+                    Icons.phone_android_rounded,
+                    size: 16,
+                    color: phoneRecording ? OmiColors.hermes : OmiColors.cyber,
+                  ),
+                  const SizedBox(width: 6.0),
+                  if (phoneRecording && !capture.isPhoneMicPaused) ...[
+                    Container(
+                      width: 7,
+                      height: 7,
+                      decoration: BoxDecoration(color: OmiColors.hermes, shape: BoxShape.circle),
+                    ),
+                    const SizedBox(width: 4.0),
+                  ],
+                  Text(
+                    phoneLabel,
+                    style: OmiType.caption.copyWith(
+                      fontSize: 12,
+                      fontWeight: FontWeight.bold,
+                      color: phoneRecording ? OmiColors.hermes : OmiColors.textPrimary,
+                    ),
+                  ),
+                ],
+              );
+            }
             final showWatchActivePill = Env.selfhosted &&
                 wear.isConnected &&
                 (wear.isRecording ||

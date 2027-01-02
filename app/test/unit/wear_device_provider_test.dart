@@ -226,4 +226,42 @@ void main() {
 
     wearProvider.dispose();
   });
+
+  test('WearDeviceProvider selecting phone mic stops watch and preserves phone selection', () async {
+    const channel = MethodChannel('com.omi/wear_companion_test_phone_select');
+    final calls = <MethodCall>[];
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(
+      channel,
+      (MethodCall call) async {
+        calls.add(call);
+        if (call.method == 'getStatus') {
+          return {'connected': true, 'nodeId': 'watch-1', 'nodeName': 'Galaxy Watch'};
+        }
+        return true;
+      },
+    );
+    addTearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(channel, null);
+    });
+
+    final provider = WearDeviceProvider(
+      methodChannel: channel,
+      isSupportedOverride: true,
+    );
+    provider.setConnectedForTesting(true);
+    provider.applyWatchStateJson(jsonEncode({'isRecording': true}));
+    expect(provider.activeDevice, ActiveRecordingDevice.wear);
+
+    await provider.selectActiveDevice(ActiveRecordingDevice.phone);
+    expect(provider.activeDevice, ActiveRecordingDevice.phone);
+    expect(calls.any((c) => c.method == 'stopWatchRecording'), isTrue);
+
+    // Watch stop confirmation and subsequent status refreshes must not overwrite phone selection.
+    provider.applyWatchStateJson(jsonEncode({'isRecording': false}));
+    provider.handleWatchStopped(omiConnectedOverride: true);
+    await provider.refreshStatus();
+    expect(provider.activeDevice, ActiveRecordingDevice.phone);
+
+    provider.dispose();
+  });
 }
